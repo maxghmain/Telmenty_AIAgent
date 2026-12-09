@@ -4246,6 +4246,7 @@ class AutoTradingEngine {
     const mt5Auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
     const openList = [...(this.ledger.openPositions || [])];
     const pendingList = [...(this.ledger.pendingOrders || [])];
+    const closedRecords = [];
     let closedCount = 0;
     let canceledPendingCount = 0;
 
@@ -4257,7 +4258,8 @@ class AutoTradingEngine {
       const exactPnl = (pos.executionMode === 'MT5_LOCAL' && Number.isFinite(Number(pos.mt5Profit)))
         ? Number(pos.mt5Profit)
         : null;
-      this.closePositionRecord(pos, curPrice, reason, { exactPnlUsd: exactPnl });
+      const rec = this.closePositionRecord(pos, curPrice, reason, { exactPnlUsd: exactPnl });
+      if (rec) closedRecords.push(rec);
       closedCount += 1;
     }
     this.ledger.openPositions = [];
@@ -4271,11 +4273,109 @@ class AutoTradingEngine {
     this.ledger.pendingOrders = [];
 
     if (closedCount > 0 || canceledPendingCount > 0) {
-      this.pushActivity('EXIT_CLOSE_ALL', 'SYSTEM', `ปิดไม้ทั้งหมดก่อนออก (${closedCount} ออเดอร์ / ยกเลิก ${canceledPendingCount} Pending)`);
+      this.pushActivity('EXIT_CLOSE_ALL', 'SYSTEM', `ปิดไม้ทั้งหมด (${closedCount} ออเดอร์ / ยกเลิก ${canceledPendingCount} Pending)`);
       await this.saveLedger().catch(() => {});
       this.onStateUpdate(this.getState());
     }
-    return { ok: true, closedCount, canceledPendingCount };
+    return { ok: true, closedCount, canceledPendingCount, closedRecords };
+  }
+
+  /**
+   * หลังปิดรวบทั้งพอร์ต (Peak Trailing / TP Cascade): ตรวจทุกไม้ที่เพิ่งปิดไป (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+   * - ไม้/คู่เงินไหนปิดเป็นบวก (>= 0) -> ถูกทางแล้ว ไม่ต้องออกไม้ทันที รอจังหวะตาม AI ปกติ
+   * - ไม้/คู่เงินไหนปิดขาดทุน (< 0) -> ออกไม้สวนทิศทางตรงข้ามทันที จนกว่าการปิดรวบรอบต่อไปจะปิดเป็นบวก
+   */
+  async reenterLosingAfterBasketClose(closedRecords = [], mt5Auth = {}) {
+    const list = Array.isArray(closedRecords) ? closedRecords : [];
+    if (list.length === 0) return { reversedCount: 0, skippedProfitCount: 0 };
+
+    let reversedCount = 0;
+    let skippedProfitCount = 0;
+    for (const rec of list) {
+      if (!rec || !rec.marketId) continue;
+      if (Number(rec.pnlUsd || 0) >= 0) {
+        if (this.tempReverseByMarket?.[rec.marketId]) {
+          delete this.tempReverseByMarket[rec.marketId];
+        }
+        skippedProfitCount += 1;
+        continue;
+      }
+
+      const marketId = rec.marketId;
+      const spec = TRADING_MARKETS[marketId] || { decimals: 2, pipSize: 0.1 };
+      const analysis = this.ledger.latestAnalyses?.[marketId] || {};
+      const reverseSide = rec.side === 'BUY' ? 'SELL' : 'BUY';
+      const lot = Math.max(0.01, Number(rec.lot || 0.01));
+      const basePrice = Number(analysis.price || rec.exitPrice || rec.entryPrice);
+      const slDist = Math.max(
+        Math.abs(Number(rec.entryPrice || basePrice) - Number(rec.initialStopLoss || rec.stopLoss || basePrice)),
+        Number(analysis.atr14 || 0) * 1.4,
+        spec.pipSize * 15
+      );
+      const tpDist = Math.max(slDist * 2.0, spec.pipSize * 30);
+      let entryPrice = Number(basePrice.toFixed(spec.decimals));
+      let sl = Number((reverseSide === 'BUY' ? (entryPrice - slDist) : (entryPrice + slDist)).toFixed(spec.decimals));
+      let tp = Number((reverseSide === 'BUY' ? (entryPrice + tpDist) : (entryPrice - tpDist)).toFixed(spec.decimals));
+      let mt5Ticket = null;
+      let brokerSymbol = rec.brokerSymbol || marketId;
+      let canRecord = true;
+
+      if (this.ledger.executionMode === 'MT5_LOCAL') {
+        const mt5Res = await sendMt5Order({
+          symbol: marketId,
+          side: reverseSide,
+          lot,
+          sl,
+          tp,
+          ...mt5Auth
+        }).catch((err) => ({ ok: false, error: err?.message }));
+        if (mt5Res?.ok) {
+          mt5Ticket = mt5Res.ticket;
+          entryPrice = mt5Res.price || entryPrice;
+          sl = mt5Res.sl || sl;
+          tp = mt5Res.tp || tp;
+          brokerSymbol = mt5Res.symbol || brokerSymbol;
+        } else {
+          canRecord = false;
+          this.pushActivity('MT5_ERROR', marketId, `ออกไม้สวนหลังปิดรวบ (${reverseSide} ${lot} lot) ไม่สำเร็จ: ${mt5Res?.error || 'Unknown'}`);
+        }
+      }
+
+      if (canRecord) {
+        this.ledger.openPositions.push({
+          id: `pos_${marketId}_brev_${Date.now()}_${reversedCount}`,
+          marketId,
+          brokerSymbol,
+          mt5Ticket,
+          executionMode: this.ledger.executionMode,
+          timeframe: M5_ONLY_TIMEFRAME,
+          planUsed: 'BASKET_LOSS_IMMEDIATE_REVERSE',
+          side: reverseSide,
+          lot,
+          minProfitTarget: Number(rec.minProfitTarget || this.ledger.minProfitTarget || 100),
+          entryPrice,
+          initialStopLoss: sl,
+          stopLoss: sl,
+          takeProfit: tp,
+          units: Number(rec.units || computePositionUnits(marketId, lot, Boolean(this.ledger.mt5Status?.isCent || this.ledger.accountCurrency === 'USC'))),
+          trailingActivated: false,
+          breakEvenActivated: false,
+          openedAt: new Date().toISOString()
+        });
+        reversedCount += 1;
+      }
+    }
+
+    if (reversedCount > 0) {
+      this.pushActivity(
+        'BASKET_LOSS_IMMEDIATE_REVERSE',
+        'SYSTEM',
+        `หลังปิดรวบ: พบไม้ติดลบ → ออกไม้สวนทันที ${reversedCount} ไม้ (ไม้บวก ${skippedProfitCount} ไม้รอจังหวะ AI ตามปกติ)`
+      );
+      await this.saveLedger().catch(() => {});
+      this.onStateUpdate(this.getState());
+    }
+    return { reversedCount, skippedProfitCount };
   }
 
   /**
@@ -5944,8 +6044,11 @@ class AutoTradingEngine {
       // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ ให้ปิด Order ที่เหลือทั้งหมดทันที
       if (this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
         this.pushActivity('TP_CASCADE_CLOSE_ALL', 'SYSTEM', this._tpCascadeTriggerMsg);
-        await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
+        const tpCloseRes = await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
         this.portfolioPeakPnlUsd = 0;
+        if (tpCloseRes?.closedRecords?.length > 0) {
+          await this.reenterLosingAfterBasketClose(tpCloseRes.closedRecords, mt5Auth);
+        }
       }
       this._tpCascadeTriggerMsg = '';
 
@@ -5977,6 +6080,7 @@ class AutoTradingEngine {
       if (basketEval.closeItems.length > 0) {
         const closeById = new Map(basketEval.closeItems.map((c) => [c.id, c]));
         const keptPositions = [];
+        const basketClosedRecords = [];
         for (const pos of (this.ledger.openPositions || [])) {
           const closeInfo = closeById.get(pos.id);
           if (!closeInfo) {
@@ -5986,9 +6090,17 @@ class AutoTradingEngine {
           if (pos.executionMode === 'MT5_LOCAL' && pos.mt5Ticket) {
             await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
           }
-          this.closePositionRecord(pos, closeInfo.exitPrice, closeInfo.reason);
+          const exactPnl = (pos.executionMode === 'MT5_LOCAL' && Number.isFinite(Number(pos.mt5Profit))) ? Number(pos.mt5Profit) : null;
+          const bRec = this.closePositionRecord(pos, closeInfo.exitPrice, closeInfo.reason, { exactPnlUsd: exactPnl });
+          if (bRec) basketClosedRecords.push(bRec);
         }
         this.ledger.openPositions = keptPositions;
+        const isFullPortfolioClose = basketEval.actions.some(
+          (a) => a.reason === 'PORTFOLIO_PEAK_TRAILING_CLOSE' || a.reason === 'PORTFOLIO_PROFIT_TARGET_CLOSE'
+        );
+        if (isFullPortfolioClose && basketClosedRecords.length > 0) {
+          await this.reenterLosingAfterBasketClose(basketClosedRecords, mt5Auth);
+        }
 
         const cutLossMarkets = new Set();
         for (const act of basketEval.actions) {

@@ -6668,3 +6668,43 @@ test('5% Portfolio Loss Reverse Close & Equal-Count Opposite Re-Entry (v2.161.0)
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Post-Basket-Close Immediate Loss Reverse Only for Losing Legs & Normal AI Wait on Profit (v2.162.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const os = await import('node:os');
+  const req = createRequire(import.meta.url);
+  const { AutoTradingEngine } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-v2162-'));
+  try {
+    const eng = new AutoTradingEngine({ dataDir: tmpDir });
+    eng.ledger.executionMode = 'PAPER';
+    eng.ledger.latestAnalyses = {
+      XAUUSD: { price: 3780, atr14: 2.0 },
+      USDJPY: { price: 160.8, atr14: 0.2 }
+    };
+
+    // ปิดรวบแล้วมี XAUUSD กำไร (+25) และ USDJPY ขาดทุน (-8) -> เฉพาะ USDJPY ต้องออกไม้สวน BUY ทันที, XAUUSD รอ AI ปกติ
+    const r1 = await eng.reenterLosingAfterBasketClose([
+      { marketId: 'XAUUSD', side: 'BUY', lot: 0.05, entryPrice: 3775, exitPrice: 3780, pnlUsd: 25, units: 10 },
+      { marketId: 'USDJPY', side: 'SELL', lot: 0.02, entryPrice: 160.7, exitPrice: 160.8, pnlUsd: -8, units: 100 }
+    ]);
+    assert.equal(r1.reversedCount, 1);
+    assert.equal(r1.skippedProfitCount, 1);
+    assert.equal(eng.ledger.openPositions.length, 1);
+    assert.equal(eng.ledger.openPositions[0].marketId, 'USDJPY');
+    assert.equal(eng.ledger.openPositions[0].side, 'BUY');
+    assert.equal(eng.ledger.openPositions[0].planUsed, 'BASKET_LOSS_IMMEDIATE_REVERSE');
+
+    // รอบถัดไป USDJPY ปิดรวบเป็นบวก (+12) -> ไม่ต้องออกไม้ทันที กลับสู่โหมดรอ AI ปกติ
+    eng.ledger.openPositions = [];
+    const r2 = await eng.reenterLosingAfterBasketClose([
+      { marketId: 'USDJPY', side: 'BUY', lot: 0.02, entryPrice: 160.8, exitPrice: 160.92, pnlUsd: 12, units: 100 }
+    ]);
+    assert.equal(r2.reversedCount, 0);
+    assert.equal(r2.skippedProfitCount, 1);
+    assert.equal(eng.ledger.openPositions.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
