@@ -1,0 +1,3236 @@
+/**
+ * ============================================================================
+ * Renderer View Controller — Antigravity-Style 3-Pane Agent IDE (src/app.js)
+ * ============================================================================
+ * บริบททางธุรกิจ:
+ *   เชื่อม UI 3-Pane Agentic IDE เข้ากับ AgentSessionViewModel (RULE-4)
+ *   - รองรับ Multi-Workspace (เพิ่ม/สลับ/ลบโปรเจกต์ได้หลายโฟลเดอร์ เก็บใน ~/.telmenty)
+ *   - เมนู Settings & Free API Key Hub อยู่ซ้ายล่าง เปิดเป็น Popup Modal
+ *   - รองรับ Ctrl+V วางภาพ, โหมดสร้างภาพ, Auto-Approve Dropdown และปุ่ม Stop
+ *
+ * ประวัติการพัฒนา (Change Log):
+ *   - 2026-11-26 | Thanaphon Phetsuwan | สร้าง View Binding + 3-Pane Antigravity IDE + Ctrl+V Vision
+ *   - 2026-11-27 | Thanaphon Phetsuwan | เพิ่ม Multi-Workspace, Bottom-Left Settings Popup, Noto Sans +10%
+ *   - 2026-11-27 | Thanaphon Phetsuwan | อัปเกรด 2D Flat Vector Icons และ Chat Agent Visual Effects
+ */
+
+import { I18N } from './services/i18n.js';
+import { FREE_PROVIDER_HUB } from './services/providerHub.js';
+import { createIcon2D } from './services/icons2d.js';
+import { formatToolActivity, formatDetailedActivityEvent } from './services/activityFormatter.js';
+import { TRADING_PRESETS, sanitizeMarketSymbol } from './services/tradingAnalyst.js';
+import { renderCandlestickChart } from './services/tradingChart.js';
+import {
+  sliceVisibleChatMessages,
+  capDiffLines,
+  shouldAutoOpenToolCard,
+  DEFAULT_CHAT_WINDOW_SIZE
+} from './services/chatWindow.js';
+import { renderFlowchartSvg } from './services/flowchartRenderer.js';
+import { renderLocalWebmVideo } from './services/videoStudio.js';
+
+let chatWindowLimit = DEFAULT_CHAT_WINDOW_SIZE;
+let liveActivityEvents = [];
+const expandedTraceKeys = new Set();
+let activeRightTab = 'diff';
+let selectedDiffFilePath = '';
+let diffViewMode = 'diff';
+let renderChatRaf = null;
+function scheduleRenderChat() {
+  if (renderChatRaf) return;
+  renderChatRaf = requestAnimationFrame(() => {
+    renderChatRaf = null;
+    renderChat();
+  });
+}
+
+// ป้องกัน XSS และ ReferenceError เวลาแสดงผลข้อความจาก Trading Engine / MT5 (1 ธ.ค. ผู้ใช้แจ้ง)
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// ดัก Error จากฝั่ง Renderer ส่งไปบันทึกใน ~/.telmenty/logs/ ทันทีเพื่อไม่ให้หลุดเงียบๆ (28 พ.ย. ผู้ใช้สั่ง)
+if (typeof window !== 'undefined') {
+  window.addEventListener('error', (event) => {
+    window.promptStudioAPI?.logClientError?.({
+      source: 'renderer:error',
+      message: event?.message || 'Uncaught window error',
+      stack: event?.error?.stack || `${event?.filename || ''}:${event?.lineno || 0}`
+    })?.catch?.(() => {});
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event?.reason;
+    window.promptStudioAPI?.logClientError?.({
+      level: 'ERROR',
+      source: 'renderer:unhandledrejection',
+      message: reason?.message || String(reason || 'Unhandled promise rejection'),
+      stack: reason?.stack || ''
+    })?.catch?.(() => {});
+  });
+  const origConsoleError = console.error.bind(console);
+  const origConsoleWarn = console.warn.bind(console);
+  console.error = (...args) => {
+    origConsoleError(...args);
+    const msg = args.map((a) => (a instanceof Error ? `${a.message}\n${a.stack || ''}` : String(a ?? ''))).join(' ');
+    window.promptStudioAPI?.logClientError?.({ level: 'ERROR', source: 'renderer:console.error', message: msg.slice(0, 1200) })?.catch?.(() => {});
+  };
+  console.warn = (...args) => {
+    origConsoleWarn(...args);
+    const msg = args.map((a) => String(a ?? '')).join(' ');
+    window.promptStudioAPI?.logClientError?.({ level: 'WARN', source: 'renderer:console.warn', message: msg.slice(0, 1200) })?.catch?.(() => {});
+  };
+}
+import { AgentSessionViewModel } from './viewmodels/AgentSessionViewModel.js';
+
+const api = window.promptStudioAPI;
+
+// ส่ง Uncaught Error จากหน้า UI ไปบันทึกลง ~/.telmenty/logs/ อัตโนมัติ (27 พ.ย. ผู้ใช้สั่ง)
+window.addEventListener('error', (ev) => {
+  api?.writeErrorLog?.({
+    source: 'renderer:error',
+    message: ev?.message || 'Window error',
+    stack: ev?.error?.stack || `${ev?.filename || ''}:${ev?.lineno || 0}`
+  }).catch(() => {});
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev?.reason;
+  api?.writeErrorLog?.({
+    source: 'renderer:unhandledrejection',
+    message: reason?.message || String(reason || 'Unhandled rejection'),
+    stack: reason?.stack || ''
+  }).catch(() => {});
+});
+const vmApi = {
+  ...api,
+  createLocalVideo: async (spec = {}) => {
+    const vid = await renderLocalWebmVideo(spec);
+    if (vid.ok && spec.outputPath && api?.saveMediaToPath) {
+      const saved = await api.saveMediaToPath({
+        dataUrl: vid.dataUrl,
+        defaultFileName: `${String(spec.title || 'telmenty-video').replace(/[^a-zA-Z0-9_-]/g, '_')}.webm`,
+        targetPath: spec.outputPath,
+        workspaceRoot: spec.workspaceRoot || currentWorkspaceRoot,
+        srtContent: vid.srt
+      });
+      if (saved?.savedPath) vid.outputPath = saved.savedPath;
+    }
+    return vid;
+  }
+};
+const sessionVM = new AgentSessionViewModel(vmApi);
+let currentLang = 'en';
+let workspaces = [];
+let currentWorkspaceRoot = '';
+let selectedInspectorFile = '';
+let liveAgentStatus = '';
+let liveGatewayTrace = [];
+let liveDropdownOpen = false;
+let liveElapsedTimer = null;
+let editingKeyId = null;
+let pendingPastedImages = [];
+let explorerVisible = false;
+let activeMenuSession = null;
+let pendingConfirmCallback = null;
+let activeTypewriterRaf = null;
+let keyVaultAutoRefreshTimer = null;
+let servicePollTimer = null;
+let turnStartedAt = 0;
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const text = String(msg || '');
+  const el = $('toast');
+  el.textContent = text;
+  el.classList.remove('hidden');
+  setTimeout(() => el.classList.add('hidden'), 2600);
+  if (/⚠️|✖|❌|ผิดพลาด|error|warn|ไม่ผ่าน|ไม่สำเร็จ|ใช้งานไม่ได้|เกิน 5 MB/i.test(text)) {
+    const lvl = /ผิดพลาด|error|✖|❌/i.test(text) ? 'ERROR' : 'WARN';
+    window.promptStudioAPI?.logClientError?.({
+      level: lvl,
+      source: 'renderer:toast',
+      message: text
+    })?.catch?.(() => {});
+  }
+}
+
+function applyLanguage(lang) {
+  currentLang = lang;
+  document.documentElement.lang = lang;
+  const t = I18N[lang];
+  $('txt-app-title').textContent = t.appTitle;
+  $('lbl-settings-title').textContent = lang === 'th'
+    ? 'ตั้งค่า (Settings)'
+    : 'Settings';
+  $('lbl-nav-hub').textContent = lang === 'th' ? 'ศูนย์รวม Key ฟรี' : 'Free API Key Hub';
+  $('lbl-nav-vault').textContent = lang === 'th' ? 'คลัง API Key Pool' : 'API Key Pool';
+  $('lbl-nav-language').textContent = lang === 'th' ? 'ภาษา (Language)' : 'Language';
+  $('lbl-hub-title').textContent = lang === 'th'
+    ? 'ศูนย์รวมสมัคร Free API Key (11 ค่ายฟรี)'
+    : t.hubTitle;
+  $('lbl-hub-desc').textContent = t.hubDesc;
+  $('lbl-vault-title').textContent = t.vaultTitle;
+  $('lbl-lang-title').textContent = lang === 'th' ? 'ภาษาที่แสดงผล (Language)' : 'Display Language';
+  $('lbl-lang-desc').textContent = lang === 'th'
+    ? 'เลือกภาษาหลักสำหรับหน้าจอโปรแกรม Telmenty Agent AI'
+    : 'Select the display language for Telmenty Agent AI.';
+
+  // RULE-20: อัปเดตคำอธิบาย Tooltip (data-tip) แทนการเขียนทับไอคอน SVG
+  $('btn-open-add-key').dataset.tip = t.btnAddKey;
+  $('btn-compact-session').dataset.tip = lang === 'th' ? 'ย่อบริบทสนทนา (Compact)' : 'Compact Session';
+  $('btn-stop-chat').dataset.tip = lang === 'th' ? 'หยุดการทำงานของ Agent (Stop)' : 'Stop Agent';
+  $('btn-send-chat').dataset.tip = t.btnSend;
+  $('btn-open-settings').dataset.tip = lang === 'th' ? 'ตั้งค่า & ศูนย์รวม Free API Key Hub' : 'Settings & Free API Key Hub';
+  $('btn-ide-open-folder').dataset.tip = lang === 'th' ? 'เพิ่มโปรเจกต์ใหม่ (+ Add Project)' : 'Add Workspace Project';
+  $('btn-toggle-explorer').dataset.tip = lang === 'th' ? 'แสดง / ซ่อน Explorer' : 'Show / Hide Explorer';
+  $('btn-ide-refresh-files').dataset.tip = lang === 'th' ? 'รีเฟรชรายการไฟล์' : 'Refresh Explorer';
+  $('btn-clear-session').dataset.tip = lang === 'th' ? 'เริ่ม Session ใหม่' : 'New Session';
+  $('lbl-modal-add-key').textContent = t.modalAddKeyTitle;
+  $('btn-add-key-cancel').dataset.tip = t.modalCancel;
+  $('btn-add-key-confirm').dataset.tip = t.modalConfirm;
+  $('lbl-rename-session-title').textContent = lang === 'th' ? 'เปลี่ยนชื่อ Session' : 'Rename Session';
+  $('lbl-rename-session-input').textContent = lang === 'th' ? 'ชื่อ Session ใหม่' : 'New Session Name';
+  $('menu-session-rename').textContent = lang === 'th' ? '✏️ เปลี่ยนชื่อ' : '✏️ Rename';
+  $('menu-session-delete').textContent = lang === 'th' ? '🗑️ ลบ Session' : '🗑️ Delete';
+
+  $('btn-lang-th').classList.toggle('active', lang === 'th');
+  $('btn-lang-en').classList.toggle('active', lang === 'en');
+  renderProviderHub();
+}
+
+function renderWorkspaceList() {
+  const list = $('ide-workspace-list');
+  list.innerHTML = '';
+
+  // โหมด Default (ไม่ผูกกับโปรเจกต์)
+  const defLi = document.createElement('li');
+  defLi.className = `ws-item ${!currentWorkspaceRoot ? 'active' : ''}`;
+  defLi.textContent = currentLang === 'th' ? '💬 Default (ไม่ต้องเลือกโปรเจกต์)' : '💬 Default (No Project)';
+  defLi.onclick = async () => {
+    currentWorkspaceRoot = '';
+    $('badge-active-ws').textContent = currentLang === 'th' ? 'Default' : 'Default';
+    await api.saveBrainState?.({ lastWorkspaceRoot: '', workspaces }).catch(() => {});
+    renderWorkspaceList();
+    await refreshWorkspaceTree();
+    await renderSessionList();
+  };
+  list.appendChild(defLi);
+
+  $('badge-active-ws').textContent = currentWorkspaceRoot
+    ? `📂 ${currentWorkspaceRoot.split(/[/\\]/).filter(Boolean).pop()}`
+    : 'Default';
+
+  workspaces.forEach((wsPath) => {
+    const li = document.createElement('li');
+    li.className = `ws-item ${wsPath === currentWorkspaceRoot ? 'active' : ''}`;
+    li.title = wsPath;
+
+    const folderName = wsPath.split(/[/\\]/).filter(Boolean).pop() || wsPath;
+    const span = document.createElement('span');
+    span.className = 'truncate';
+    span.textContent = `📂 ${folderName}`;
+    li.onclick = async () => {
+      currentWorkspaceRoot = wsPath;
+      await api.saveBrainState?.({ lastWorkspaceRoot: wsPath, workspaces }).catch(() => {});
+      renderWorkspaceList();
+      await refreshWorkspaceTree();
+      await renderSessionList();
+    };
+
+    const del = document.createElement('button');
+    del.className = 'btn btn-xs btn-danger';
+    del.textContent = '×';
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      workspaces = workspaces.filter((w) => w !== wsPath);
+      if (currentWorkspaceRoot === wsPath) {
+        currentWorkspaceRoot = '';
+      }
+      await api.saveBrainState?.({ lastWorkspaceRoot: currentWorkspaceRoot, workspaces }).catch(() => {});
+      renderWorkspaceList();
+      await refreshWorkspaceTree();
+      await renderSessionList();
+    };
+
+    li.append(span, del);
+    list.appendChild(li);
+  });
+}
+
+async function refreshWorkspaceTree() {
+  const root = currentWorkspaceRoot;
+  const treeEl = $('ide-file-tree');
+  treeEl.innerHTML = '';
+
+  if (!root) return;
+
+  try {
+    const items = await api.listWorkspaceFiles({ workspaceRoot: root, subPath: '.', maxDepth: 3 });
+    items.slice(0, 120).forEach((item) => {
+      const li = document.createElement('li');
+      li.className = 'tree-item';
+      const label = document.createElement('span');
+      label.className = 'truncate';
+      label.textContent = `${item.type === 'dir' ? '📁' : '📄'} ${item.path}`;
+      li.appendChild(label);
+
+      if (item.type === 'file') {
+        li.onclick = async () => {
+          try {
+            const res = await api.readWorkspaceFile({ workspaceRoot: root, filePath: item.path });
+            selectedInspectorFile = item.path;
+            $('inspector-file-title').textContent = item.path;
+            $('inspector-file-content').textContent = res.content;
+            $('btn-insert-file-ref').disabled = false;
+            $('modal-file-viewer').classList.remove('hidden');
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+      treeEl.appendChild(li);
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function renderSessionList() {
+  if (!api.listSessions) return;
+  const allSessions = await api.listSessions();
+  // กรอง Session ตามโปรเจกต์ที่เลือก (หากไม่ได้เลือกโปรเจกต์ ให้แสดงเฉพาะ Default Sessions)
+  const sessions = allSessions.filter((s) =>
+    currentWorkspaceRoot ? s.workspaceRoot === currentWorkspaceRoot : !s.workspaceRoot
+  );
+  const list = $('ide-session-list');
+  list.innerHTML = '';
+  sessions.forEach((s) => {
+    const li = document.createElement('li');
+    li.className = `session-item ${s.id === sessionVM.sessionId ? 'active' : ''} ${s.pinned ? 'pinned' : ''}`;
+    const span = document.createElement('span');
+    span.className = 'truncate';
+    span.textContent = `${s.pinned ? '📌 ' : ''}${s.title || s.id}`;
+    li.onclick = async () => {
+      const full = await api.loadSession(s.id);
+      sessionVM.loadFromData(full);
+      if (full.workspaceRoot) {
+        if (!workspaces.includes(full.workspaceRoot)) workspaces.push(full.workspaceRoot);
+        currentWorkspaceRoot = full.workspaceRoot;
+        renderWorkspaceList();
+        await refreshWorkspaceTree();
+      }
+      await api.saveBrainState?.({ lastSessionId: s.id, lastWorkspaceRoot: currentWorkspaceRoot, workspaces }).catch(() => {});
+      renderChat();
+      renderSteps(sessionVM.steps);
+      await renderSessionList();
+    };
+
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'session-more-btn';
+    moreBtn.dataset.tip = currentLang === 'th' ? 'ตัวเลือก Session' : 'Session Actions';
+    moreBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><circle cx="8" cy="3.2" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="8" cy="12.8" r="1.3"/></svg>';
+    moreBtn.onclick = (e) => {
+      e.stopPropagation();
+      openSessionContextMenu(s, moreBtn);
+    };
+    li.append(span, moreBtn);
+    list.appendChild(li);
+  });
+}
+
+function hideSessionContextMenu() {
+  $('session-context-menu').classList.add('hidden');
+  activeMenuSession = null;
+}
+
+function openSessionContextMenu(sessionMeta, anchorEl) {
+  activeMenuSession = sessionMeta;
+  const menu = $('session-context-menu');
+  $('menu-session-pin').textContent = sessionMeta.pinned
+    ? (currentLang === 'th' ? '📌 เลิกปักหมุด' : '📌 Unpin')
+    : (currentLang === 'th' ? '📌 ปักหมุด' : '📌 Pin');
+  menu.classList.remove('hidden');
+
+  const rect = anchorEl.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const left = Math.min(rect.right - menuRect.width, window.innerWidth - menuRect.width - 8);
+  const top = Math.min(rect.bottom + 4, window.innerHeight - menuRect.height - 8);
+  menu.style.left = `${Math.max(8, left)}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
+}
+
+function openConfirmModal({ title, desc, danger = false, onConfirm }) {
+  $('lbl-confirm-title').textContent = title;
+  $('lbl-confirm-desc').textContent = desc;
+  $('btn-confirm-accept').className = `icon-btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+  pendingConfirmCallback = onConfirm;
+  $('modal-confirm-action').classList.remove('hidden');
+}
+
+function initFloatingTooltips() {
+  const tipEl = $('floating-tooltip');
+  let activeTipTarget = null;
+
+  const hideTip = () => {
+    activeTipTarget = null;
+    tipEl.classList.add('hidden');
+  };
+
+  document.addEventListener('mouseover', (e) => {
+    const target = e.target.closest?.('[data-tip]');
+    if (!target || !target.dataset.tip) {
+      hideTip();
+      return;
+    }
+    activeTipTarget = target;
+    tipEl.textContent = target.dataset.tip;
+    tipEl.classList.remove('hidden');
+
+    const rect = target.getBoundingClientRect();
+    const tipRect = tipEl.getBoundingClientRect();
+    let top = rect.top - tipRect.height - 8;
+    if (top < 8) {
+      top = rect.bottom + 8;
+    }
+    let left = rect.left + (rect.width - tipRect.width) / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - tipRect.width - 8));
+
+    tipEl.style.top = `${top}px`;
+    tipEl.style.left = `${left}px`;
+  });
+
+  document.addEventListener('mouseout', (e) => {
+    if (!activeTipTarget) return;
+    const related = e.relatedTarget?.closest?.('[data-tip]');
+    if (related !== activeTipTarget) {
+      hideTip();
+    }
+  });
+
+  document.addEventListener('mousedown', hideTip);
+  document.addEventListener('scroll', () => {
+    if (activeTipTarget) hideTip();
+  }, { capture: true, passive: true });
+}
+
+function formatElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+}
+
+/**
+ * สร้างแถวสถานะแบบกดเปิด/พับดูรายละเอียดได้ทุก Action (Antigravity-Style Expandable Trace)
+ * รองรับ Thinking, Read File, Run Command, Search, List Files และ Edit/Write File (30 พ.ย. ผู้ใช้สั่ง)
+ */
+function createExpandableTraceRow(key, info = {}, rawArgs = null, ok = true) {
+  const details = document.createElement('details');
+  details.className = 'trace-accordion';
+  if (expandedTraceKeys.has(key)) details.open = true;
+  details.addEventListener('toggle', () => {
+    if (details.open) expandedTraceKeys.add(key);
+    else expandedTraceKeys.delete(key);
+  });
+
+  const summary = document.createElement('summary');
+  summary.className = 'trace-item trace-clickable';
+  summary.title = info.tooltip || `${info.verb || ''} ${info.target || ''}`.trim();
+
+  const iconEl = createIcon2D(info.iconName || 'tool', 12, 'icon-2d');
+  const verb = document.createElement('span');
+  verb.className = 'trace-verb';
+  verb.textContent = info.verb || 'Step';
+
+  const target = document.createElement('span');
+  target.className = 'trace-target';
+  target.textContent = info.target || '';
+
+  summary.append(iconEl, verb, target);
+
+  if (info.isFileEditable && (info.addedCount || info.removedCount)) {
+    const plus = document.createElement('span');
+    plus.className = 'trace-plus';
+    plus.textContent = `+${info.addedCount || 0}`;
+    const minus = document.createElement('span');
+    minus.className = 'trace-minus';
+    minus.textContent = `-${info.removedCount || 0}`;
+    summary.append(plus, minus);
+  } else if (info.badge) {
+    const extra = document.createElement('span');
+    extra.className = 'trace-extra';
+    extra.textContent = info.badge;
+    summary.appendChild(extra);
+  }
+
+  if (info.elapsedBadge) {
+    const timeEl = document.createElement('span');
+    timeEl.className = 'trace-elapsed';
+    timeEl.textContent = info.elapsedBadge;
+    summary.appendChild(timeEl);
+  }
+
+  if (ok === false) {
+    summary.appendChild(createIcon2D('error', 12, 'icon-2d icon-err'));
+  }
+
+  const caret = document.createElement('span');
+  caret.className = 'trace-caret';
+  caret.textContent = '›';
+  summary.appendChild(caret);
+
+  const panel = document.createElement('div');
+  panel.className = 'trace-detail-panel';
+
+  const metaBar = document.createElement('div');
+  metaBar.className = 'trace-detail-meta';
+  const metaTitle = document.createElement('span');
+  metaTitle.className = 'trace-detail-path';
+  metaTitle.textContent = info.filePath || info.tooltip || info.target || '';
+  metaBar.appendChild(metaTitle);
+
+  if (info.isFileEditable && info.filePath) {
+    const diffBtn = document.createElement('button');
+    diffBtn.type = 'button';
+    diffBtn.className = 'btn btn-xs';
+    diffBtn.textContent = currentLang === 'th' ? 'ดู Diff ฝั่งขวา' : 'Open Diff';
+    diffBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openDiffInRightPane(info.filePath);
+    };
+    metaBar.appendChild(diffBtn);
+  }
+  panel.appendChild(metaBar);
+
+  const pre = document.createElement('pre');
+  pre.className = 'trace-detail-pre';
+  const fallbackArgs = rawArgs && Object.keys(rawArgs).length > 0 ? JSON.stringify(rawArgs, null, 2) : '';
+  pre.textContent = info.detailText || fallbackArgs || (currentLang === 'th' ? 'กำลังดำเนินการ...' : 'Working...');
+  panel.appendChild(pre);
+
+  details.append(summary, panel);
+  return details;
+}
+
+function renderSteps(steps = []) {
+  const wrap = $('agent-progress-wrap');
+  const list = $('ide-steps-list');
+  const summary = $('lbl-progress-summary');
+  list.innerHTML = '';
+  const startIdx = Number(sessionVM.turnStartLogIndex || 0);
+  const runTools = sessionVM.toolLogs.slice(startIdx);
+
+  if (!steps.length && !liveAgentStatus && runTools.length === 0) {
+    wrap?.classList.add('hidden');
+    list.classList.add('hidden');
+    return;
+  }
+  wrap?.classList.remove('hidden');
+  const doneCount = steps.filter((s) => s.status === 'done').length;
+  const activeStep = steps.find((s) => s.status === 'in_progress');
+  const elapsed = turnStartedAt ? ` • ${formatElapsed(Date.now() - turnStartedAt)}` : '';
+  const toolBadge = runTools.length > 0 ? ` • ${runTools.length} actions` : '';
+
+  if (summary) {
+    summary.textContent = liveAgentStatus
+      ? `${liveAgentStatus} (${doneCount}/${steps.length || 1})${toolBadge}${elapsed}`
+      : (activeStep ? `${activeStep.title} (${doneCount}/${steps.length})${toolBadge}${elapsed}` : `เสร็จสิ้น (${doneCount}/${steps.length} ขั้นตอน)${toolBadge}${elapsed}`);
+  }
+
+  // แถวแสดงสถานะ 4 ขั้นตอนหลัก (วางแผน -> ลงมือทำ -> ตรวจสอบ -> สรุปผล)
+  if (steps.length > 0) {
+    const phasesRow = document.createElement('li');
+    phasesRow.className = 'progress-phases-row';
+    const iconMap = { pending: 'pending', in_progress: 'sync', done: 'check', failed: 'error' };
+    steps.forEach((s) => {
+      const chip = document.createElement('span');
+      chip.className = `audit-item step-chip step-${s.status || 'pending'}`;
+      chip.appendChild(createIcon2D(iconMap[s.status] || 'pending', 12, s.status === 'in_progress' ? 'icon-2d spin-2d' : 'icon-2d'));
+      const txt = document.createElement('span');
+      txt.textContent = `${s.id}. ${s.title}`;
+      chip.appendChild(txt);
+      phasesRow.appendChild(chip);
+    });
+    list.appendChild(phasesRow);
+  }
+
+  // แสดงรายการย่อยแบบละเอียดทั้งหมด (Antigravity Trace Feed): กดดูได้ทุกขั้นตอนทั้ง Thinking, อ่านไฟล์, รันคำสั่ง, ค้นหา และ Diff (30 พ.ย. ผู้ใช้สั่ง)
+  const thinkingEvents = liveActivityEvents.filter((ev) => ev.kind !== 'tool');
+  thinkingEvents.forEach((ev, idx) => {
+    const info = formatDetailedActivityEvent(ev);
+    const key = `think-${ev.step || idx}-${ev.kind || 'ev'}`;
+    const li = document.createElement('li');
+    li.className = 'trace-accordion-li';
+    li.appendChild(createExpandableTraceRow(key, info, null, true));
+    list.appendChild(li);
+  });
+
+  runTools.forEach((t, idx) => {
+    const info = formatDetailedActivityEvent({
+      kind: 'tool',
+      phase: 'done',
+      tool: t.tool,
+      args: t.args,
+      diff: t.diff,
+      ok: t.ok,
+      elapsedMs: t.elapsedMs,
+      preview: t.preview,
+      detail: t.detail
+    });
+    const key = `tool-${t.step || idx}-${t.tool}`;
+    const li = document.createElement('li');
+    li.className = 'trace-accordion-li';
+    li.appendChild(createExpandableTraceRow(key, info, t.args, t.ok));
+    list.appendChild(li);
+  });
+}
+
+function updateDiffCountBadge() {
+  const badge = $('badge-diff-count');
+  if (!badge) return;
+  const changes = sessionVM.getSessionFileChanges();
+  if (changes.length > 0) {
+    badge.textContent = String(changes.length);
+    badge.classList.remove('hidden');
+  } else {
+    badge.textContent = '0';
+    badge.classList.add('hidden');
+  }
+}
+
+function switchRightTab(tabName = 'diff') {
+  activeRightTab = tabName === 'web' ? 'web' : 'diff';
+  const diffView = $('right-pane-diff-view');
+  const webView = $('right-pane-web-view');
+  const btnDiff = $('btn-right-tab-diff');
+  const btnWeb = $('btn-right-tab-web');
+  const titleEl = $('lbl-right-pane-title');
+  if (activeRightTab === 'web') {
+    diffView?.classList.add('hidden');
+    webView?.classList.remove('hidden');
+    btnDiff?.classList.remove('active');
+    btnWeb?.classList.add('active');
+    if (titleEl) titleEl.textContent = 'WEB TESTER & PREVIEW';
+  } else {
+    webView?.classList.add('hidden');
+    diffView?.classList.remove('hidden');
+    btnWeb?.classList.remove('active');
+    btnDiff?.classList.add('active');
+    if (titleEl) titleEl.textContent = 'CODE CHANGES';
+    renderRightDiffPane();
+  }
+}
+
+function toggleWebPane(show, preferredTab = null) {
+  const pane = $('ide-web-pane');
+  const grid = document.querySelector('.ide-grid');
+  const openBtn = $('btn-open-web-pane');
+  if (!pane || !grid) return;
+  if (preferredTab) switchRightTab(preferredTab);
+  if (show) {
+    pane.classList.remove('hidden');
+    grid.classList.add('with-web-pane');
+    if ($('web-preview-url')?.value) openBtn?.classList.remove('hidden');
+  } else {
+    pane.classList.add('hidden');
+    grid.classList.remove('with-web-pane');
+    if ($('web-preview-url')?.value) {
+      openBtn?.classList.remove('hidden');
+    }
+  }
+}
+
+async function renderRightDiffPane() {
+  const listEl = $('diff-file-list');
+  const barEl = $('diff-active-bar');
+  const nameEl = $('diff-active-filename');
+  const statsEl = $('diff-active-stats');
+  const viewerEl = $('diff-code-viewer');
+  if (!listEl || !viewerEl) return;
+
+  const changes = sessionVM.getSessionFileChanges();
+  updateDiffCountBadge();
+  listEl.innerHTML = '';
+
+  if (changes.length === 0) {
+    barEl?.classList.add('hidden');
+    viewerEl.innerHTML = '<div class="muted" style="padding:14px; text-align:center;">ยังไม่มีไฟล์ที่แก้ไขหรือเพิ่มใน Session นี้ — คลิกที่ชื่อไฟล์ในแชทเพื่อดูโค้ดได้ทันที</div>';
+    return;
+  }
+
+  if (!selectedDiffFilePath || !changes.some((c) => c.path === selectedDiffFilePath)) {
+    selectedDiffFilePath = changes[changes.length - 1].path;
+  }
+
+  changes.forEach((item) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `diff-file-chip ${item.path === selectedDiffFilePath ? 'active' : ''}`;
+    btn.title = item.path;
+    btn.onclick = () => {
+      selectedDiffFilePath = item.path;
+      renderRightDiffPane();
+    };
+
+    const left = document.createElement('span');
+    left.className = 'diff-file-chip-name';
+    const tag = document.createElement('span');
+    tag.className = item.isNewFile ? 'diff-tag-new' : 'diff-tag-edit';
+    tag.textContent = item.isNewFile ? 'NEW' : 'EDIT';
+    const label = document.createElement('span');
+    label.textContent = String(item.path).split(/[\\/]/).pop();
+    left.append(tag, label);
+
+    const right = document.createElement('span');
+    right.className = 'diff-active-stats';
+    right.innerHTML = `<span class="trace-plus">+${item.addedCount}</span><span class="trace-minus">-${item.removedCount}</span>`;
+    btn.append(left, right);
+    listEl.appendChild(btn);
+  });
+
+  const active = changes.find((c) => c.path === selectedDiffFilePath);
+  if (!active) return;
+
+  barEl?.classList.remove('hidden');
+  if (nameEl) {
+    nameEl.textContent = active.path;
+    nameEl.title = active.path;
+  }
+  if (statsEl) {
+    statsEl.innerHTML = `<span class="trace-plus">+${active.addedCount}</span><span class="trace-minus">-${active.removedCount}</span>`;
+  }
+  const rbBtn = $('btn-rollback-diff-file');
+  if (rbBtn) {
+    const snapId = active.lastDiff?.snapshotId || '';
+    if (snapId) {
+      rbBtn.classList.remove('hidden');
+      rbBtn.onclick = async () => {
+        try {
+          const res = await sessionVM.rollbackFileBySnapshot(currentWorkspaceRoot, snapId);
+          showToast(`ย้อนกลับไฟล์ ${res.filePath} (${res.action === 'deleted_new_file' ? 'ลบไฟล์สร้างใหม่แล้ว' : 'คืนค่าเดิมแล้ว'})`);
+          await refreshWorkspaceTree();
+          renderRightDiffPane();
+        } catch (err) {
+          showToast(`Rollback Error: ${err.message}`);
+        }
+      };
+    } else {
+      rbBtn.classList.add('hidden');
+      rbBtn.onclick = null;
+    }
+  }
+
+  viewerEl.innerHTML = '';
+  if (diffViewMode === 'full' && currentWorkspaceRoot && api.readWorkspaceFile) {
+    try {
+      const fileData = await api.readWorkspaceFile({
+        workspaceRoot: currentWorkspaceRoot,
+        filePath: active.path,
+        startLine: 1,
+        endLine: 450
+      });
+      const lines = String(fileData?.content || '').split(/\r?\n/);
+      lines.forEach((lineText, idx) => {
+        const row = document.createElement('div');
+        row.className = 'diff-inspector-row diff-ctx';
+        const ln = document.createElement('span');
+        ln.className = 'diff-ln';
+        ln.textContent = String(idx + 1);
+        const sign = document.createElement('span');
+        sign.className = 'diff-sign';
+        sign.textContent = ' ';
+        const code = document.createElement('span');
+        code.className = 'diff-code';
+        code.textContent = lineText;
+        row.append(ln, sign, code);
+        viewerEl.appendChild(row);
+      });
+      return;
+    } catch {
+      // fallback เป็น Diff View หากอ่านไฟล์เต็มไม่สำเร็จ
+    }
+  }
+
+  const diffLines = Array.isArray(active.lastDiff?.diffLines) ? active.lastDiff.diffLines : [];
+  if (diffLines.length === 0) {
+    viewerEl.innerHTML = '<div class="muted" style="padding:14px; text-align:center;">ไม่มีข้อมูล Diff รายบรรทัดสำหรับไฟล์นี้</div>';
+    return;
+  }
+
+  diffLines.forEach((d) => {
+    const row = document.createElement('div');
+    const cls = d.type === 'add' ? 'diff-add' : (d.type === 'del' ? 'diff-del' : 'diff-ctx');
+    row.className = `diff-inspector-row ${cls}`;
+    const ln = document.createElement('span');
+    ln.className = 'diff-ln';
+    ln.textContent = String(d.line ?? d.newLine ?? d.oldLine ?? '');
+    const sign = document.createElement('span');
+    sign.className = 'diff-sign';
+    sign.textContent = d.type === 'add' ? '+' : (d.type === 'del' ? '-' : ' ');
+    const code = document.createElement('span');
+    code.className = 'diff-code';
+    code.textContent = d.text ?? '';
+    row.append(ln, sign, code);
+    viewerEl.appendChild(row);
+  });
+}
+
+function openDiffInRightPane(filePath) {
+  if (filePath) selectedDiffFilePath = filePath;
+  diffViewMode = 'diff';
+  toggleWebPane(true, 'diff');
+}
+
+function renderWebPreview(snapshot) {
+  if (!snapshot) return;
+  $('web-preview-url').value = snapshot.url || '';
+  $('web-preview-meta').textContent = snapshot.title || '';
+  const imgEl = $('web-preview-img');
+  if (snapshot.screenshotDataUrl) {
+    imgEl.src = snapshot.screenshotDataUrl;
+    imgEl.classList.remove('hidden');
+  }
+  const cErrs = Array.isArray(snapshot.consoleErrors) ? snapshot.consoleErrors : [];
+  const nErrs = Array.isArray(snapshot.networkErrors) ? snapshot.networkErrors : [];
+  const totalErr = cErrs.length + nErrs.length;
+  const badge = $('badge-web-errors');
+  badge.textContent = `${totalErr} Errors`;
+  badge.className = `badge ${totalErr > 0 ? 'badge-warn' : 'badge-ok'}`;
+
+  const lines = [
+    ...cErrs.map((e) => `[Console ${e.level}] ${e.message}`),
+    ...nErrs.map((e) => `[Network ${e.status}] ${e.url} — ${e.message}`)
+  ];
+  $('web-preview-errors').textContent = lines.length > 0 ? lines.join('\n') : 'No console or network errors detected.';
+  toggleWebPane(true, 'web');
+}
+
+async function renderProviderHub(keysList = null) {
+  const container = $('provider-hub-list');
+  if (!container) return;
+  let keys = keysList;
+  if (!Array.isArray(keys)) {
+    try {
+      keys = await api.listApiKeys();
+    } catch {
+      keys = [];
+    }
+  }
+  container.innerHTML = '';
+  FREE_PROVIDER_HUB.forEach((prov) => {
+    const provKeys = keys.filter((k) => k.provider === prov.id);
+    const activeKeys = provKeys.filter((k) => k.enabled !== false && k.status === 'active');
+    const cooldownKeys = provKeys.filter((k) => k.enabled !== false && k.status === 'cooldown');
+
+    const card = document.createElement('div');
+    card.className = 'provider-card';
+    if (activeKeys.length > 0) card.classList.add('provider-card-active');
+    else if (provKeys.length > 0) card.classList.add('provider-card-warn');
+
+    const info = document.createElement('div');
+    const titleRow = document.createElement('div');
+    titleRow.className = 'inline-row';
+    titleRow.style.alignItems = 'center';
+    titleRow.style.gap = '8px';
+
+    const title = document.createElement('strong');
+    title.textContent = `${prov.name} (${prov.region})`;
+
+    const statusBadge = document.createElement('span');
+    if (activeKeys.length > 0) {
+      statusBadge.className = 'hub-status-badge hub-badge-ok';
+      statusBadge.textContent = currentLang === 'th' ? `● กำลังใช้งาน (${activeKeys.length} Key)` : `● Active (${activeKeys.length} Key)`;
+    } else if (cooldownKeys.length > 0) {
+      statusBadge.className = 'hub-status-badge hub-badge-warn';
+      statusBadge.textContent = currentLang === 'th' ? '⚠ ติด Cooldown' : '⚠ Cooldown';
+    } else if (provKeys.length > 0) {
+      statusBadge.className = 'hub-status-badge hub-badge-err';
+      statusBadge.textContent = currentLang === 'th' ? '✖ Key ใช้ไม่ได้' : '✖ Invalid Key';
+    } else {
+      statusBadge.className = 'hub-status-badge hub-badge-idle';
+      statusBadge.textContent = currentLang === 'th' ? '○ ยังไม่ได้สมัคร' : '○ Not Configured';
+    }
+
+    titleRow.append(title, statusBadge);
+    const desc = document.createElement('p');
+    desc.className = 'muted';
+    desc.textContent = currentLang === 'th' ? prov.freeTierTH : prov.freeTierEN;
+    info.append(titleRow, desc);
+
+    const actions = document.createElement('div');
+    actions.className = 'inline-row';
+
+    const portalBtn = document.createElement('button');
+    portalBtn.className = 'icon-btn';
+    portalBtn.appendChild(createIcon2D('globe', 15));
+    portalBtn.dataset.tip = currentLang === 'th' ? 'เปิด Chromium ในแอปเพื่อรับ Key อัตโนมัติ' : 'Open In-App Chromium Key Portal';
+    portalBtn.onclick = async () => {
+      try {
+        await api.openKeyPortal?.({ url: prov.signupUrl, provider: prov.id });
+      } catch (err) {
+        api.openExternalSignup(prov.signupUrl);
+      }
+    };
+
+    const btn = document.createElement('button');
+    btn.className = 'icon-btn';
+    btn.appendChild(createIcon2D('link', 15));
+    btn.dataset.tip = currentLang === 'th' ? 'เปิดในเบราว์เซอร์ภายนอก' : 'Open in External Browser';
+    btn.onclick = () => api.openExternalSignup(prov.signupUrl);
+
+    actions.append(portalBtn, btn);
+    card.append(info, actions);
+    container.appendChild(card);
+  });
+}
+
+async function renderKeyVault() {
+  if (keyVaultAutoRefreshTimer) {
+    clearTimeout(keyVaultAutoRefreshTimer);
+    keyVaultAutoRefreshTimer = null;
+  }
+  const localKeys = await api.listApiKeys();
+  const cloudPoolRaw = currentCloudState?.loggedIn
+    ? (currentCloudState?.isPrivileged && Array.isArray(currentCloudState?.poolKeys)
+        ? currentCloudState.poolKeys
+        : (Array.isArray(currentCloudState?.ownKeys) ? currentCloudState.ownKeys : []))
+    : [];
+  // รวม Key จาก Local Vault และ Cloud Pool (ไม่ซ้ำกันตาม provider + maskedKey) เพื่อให้ Admin เห็น Key ทั้งระบบแม้เปิดบนเครื่องใหม่/VPS (3 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const localSigSet = new Set(localKeys.map((k) => `${String(k.provider || '').toLowerCase()}|${String(k.maskedKey || '')}`));
+  const cloudOnlyKeys = cloudPoolRaw
+    .filter((ck) => !localSigSet.has(`${String(ck.providerId || '').toLowerCase()}|${String(ck.keyMask || '')}`))
+    .map((ck) => ({
+      id: ck.id,
+      provider: String(ck.providerId || '').toLowerCase(),
+      label: `☁ ${ck.ownerUsername || 'Cloud'} (${ck.providerId})`,
+      model: ck.modelId || '-',
+      maskedKey: ck.keyMask || '****',
+      enabled: String(ck.status || 'active').toLowerCase() !== 'disabled',
+      status: String(ck.status || 'active').toLowerCase() === 'active' ? 'active' : String(ck.status || 'active').toLowerCase(),
+      cooldownUntil: null,
+      poolSize: 1,
+      usageCount: Number(ck.usageCount || 0),
+      ownerUsername: ck.ownerUsername || '',
+      isCloudPool: true
+    }));
+  const keys = [...localKeys, ...cloudOnlyKeys];
+  const now = Date.now();
+  const activeCount = keys.filter((k) => k.enabled !== false && k.status === 'active').length;
+  const enabledCount = keys.filter((k) => k.enabled !== false).length;
+  const badge = $('badge-active-key');
+  badge.textContent = `Key Pool: ${activeCount}/${enabledCount} Active`;
+  badge.className = `badge ${activeCount > 0 ? 'badge-ok' : 'badge-warn'}`;
+
+  const sideBadge = $('badge-sidebar-keys');
+  if (sideBadge) {
+    sideBadge.textContent = `${activeCount} Keys`;
+    sideBadge.className = `badge ${activeCount > 0 ? 'badge-ok' : 'badge-warn'}`;
+  }
+
+  // หากมีคีย์ที่กำลังติด Cooldown ชั่วคราว ให้ตั้งเวลา Auto-Refresh เพื่อเปลี่ยนกลับเป็น Active อัตโนมัติเมื่อครบเวลา
+  const coolingTargets = localKeys.filter((k) => k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil > now);
+  if (coolingTargets.length > 0) {
+    const soonestMs = Math.min(...coolingTargets.map((k) => Number(k.cooldownUntil) - now));
+    keyVaultAutoRefreshTimer = setTimeout(() => {
+      renderKeyVault().catch(() => {});
+    }, Math.max(1000, Math.min(soonestMs + 300, 65000)));
+  }
+
+  const container = $('key-vault-list');
+  container.innerHTML = '';
+  renderProviderHub(keys).catch(() => {});
+
+  // แถบสรุปสถานะ Provider ทั้งหมดในหน้า API เพื่อดูทันทีว่าตัวไหนใช้งานได้ / ตัวไหนยังไม่ได้สมัคร (28 พ.ย. ผู้ใช้สั่ง)
+  const coverageBox = document.createElement('div');
+  coverageBox.className = 'vault-coverage-strip';
+  FREE_PROVIDER_HUB.forEach((prov) => {
+    const provKeys = keys.filter((k) => k.provider === prov.id);
+    const hasActive = provKeys.some((k) => k.enabled !== false && k.status === 'active');
+    const pill = document.createElement('span');
+    if (hasActive) {
+      pill.className = 'coverage-pill coverage-ok';
+      pill.textContent = `● ${prov.id}`;
+      pill.title = `${prov.name}: กำลังใช้งานได้ (${provKeys.filter((k) => k.enabled !== false && k.status === 'active').length} Key)`;
+    } else if (provKeys.length > 0) {
+      pill.className = 'coverage-pill coverage-warn';
+      pill.textContent = `⚠ ${prov.id}`;
+      pill.title = `${prov.name}: มี Key แต่ยังไม่พร้อมใช้งาน (${provKeys[0].status})`;
+    } else {
+      pill.className = 'coverage-pill coverage-idle';
+      pill.textContent = `○ ${prov.id}`;
+      pill.title = `${prov.name}: ยังไม่ได้สมัคร / ยังไม่มี Key`;
+    }
+    coverageBox.appendChild(pill);
+  });
+  container.appendChild(coverageBox);
+
+  if (keys.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = currentLang === 'th'
+      ? 'ยังไม่มี API Key ใน Pool — กด "+ เพิ่ม API Key เข้า Pool" เพื่อเริ่มต้น'
+      : 'No API keys in pool yet. Click "+ Add API Key to Pool" to begin.';
+    container.appendChild(empty);
+    return;
+  }
+  keys.forEach((k) => {
+    const isEnabled = k.enabled !== false;
+    const card = document.createElement('div');
+    card.className = `vault-card${isEnabled ? '' : ' key-card-disabled'}`;
+    const left = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = `${k.label} [${k.provider}]${isEnabled ? '' : (currentLang === 'th' ? ' (ปิดใช้งาน)' : ' (Disabled)')}`;
+    const sub = document.createElement('p');
+    sub.className = 'muted';
+    const remSec = k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil > now
+      ? ` (Auto-Reset ${Math.ceil((k.cooldownUntil - now) / 1000)}s)`
+      : '';
+    sub.textContent = k.isCloudPool
+      ? `${k.maskedKey} • ${k.model} • Cloud Pool (owner: ${k.ownerUsername || '-'}) • status: ${k.status} • used: ${k.usageCount}`
+      : `${k.maskedKey} • ${k.model} • Pool: ${k.poolSize || 1} models • status: ${isEnabled ? k.status : 'disabled'}${remSec} • used: ${k.usageCount}`;
+    left.append(title, sub);
+
+    if (k.isCloudPool) {
+      const delCloudBtn = document.createElement('button');
+      delCloudBtn.className = 'icon-btn btn-danger';
+      delCloudBtn.appendChild(createIcon2D('trash', 14));
+      delCloudBtn.dataset.tip = currentLang === 'th' ? 'ลบ Key ออกจาก Cloud Pool' : 'Remove from Cloud Pool';
+      delCloudBtn.onclick = async () => {
+        const res = await api.cloudDeleteKey?.(k.id);
+        if (res?.state) renderCloudAuthState(res.state);
+        await renderKeyVault();
+      };
+      const actions = document.createElement('div');
+      actions.className = 'inline-row';
+      actions.appendChild(delCloudBtn);
+      card.append(left, actions);
+      container.appendChild(card);
+      return;
+    }
+
+    const toggleLabel = document.createElement('label');
+    toggleLabel.className = 'key-toggle-switch';
+    toggleLabel.dataset.tip = currentLang === 'th'
+      ? (isEnabled ? 'ปิดการใช้งาน Key นี้ใน Pool' : 'เปิดใช้งาน Key นี้ใน Pool')
+      : (isEnabled ? 'Disable Key in Pool' : 'Enable Key in Pool');
+    const toggleInput = document.createElement('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.checked = isEnabled;
+    toggleInput.onchange = async () => {
+      toggleInput.disabled = true;
+      try {
+        await api.setApiKeyEnabled?.({ id: k.id, enabled: toggleInput.checked });
+        showToast(toggleInput.checked
+          ? `✅ เปิดใช้งาน ${k.label} ใน Pool แล้ว`
+          : `⏸ ปิดใช้งาน ${k.label} ชั่วคราว (Pool จะข้ามคีย์นี้)`);
+        await renderKeyVault();
+      } finally {
+        toggleInput.disabled = false;
+      }
+    };
+    const toggleSlider = document.createElement('span');
+    toggleSlider.className = 'key-toggle-slider';
+    toggleLabel.append(toggleInput, toggleSlider);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'icon-btn btn-danger';
+    delBtn.appendChild(createIcon2D('trash', 14));
+    delBtn.dataset.tip = currentLang === 'th' ? 'ลบคีย์' : 'Remove Key';
+    delBtn.onclick = async () => {
+      await api.removeApiKey(k.id);
+      await renderKeyVault();
+    };
+
+    const actions = document.createElement('div');
+    actions.className = 'inline-row';
+    actions.appendChild(toggleLabel);
+
+    const testBtn = document.createElement('button');
+    testBtn.className = 'icon-btn';
+    testBtn.appendChild(createIcon2D('check', 14));
+    testBtn.dataset.tip = currentLang === 'th' ? 'ทดสอบการเชื่อมต่อ Key' : 'Test API Key';
+    testBtn.onclick = async () => {
+      testBtn.disabled = true;
+      try {
+        const res = await api.testApiKey?.(k.id);
+        showToast(res?.usable
+          ? `✅ ${k.provider} ใช้งานได้ (${res.testedModel}, ${res.latencyMs}ms)`
+          : `⚠️ ${k.provider} ใช้งานไม่ได้: ${res?.error || 'Error'}`);
+        await renderKeyVault();
+      } finally {
+        testBtn.disabled = false;
+      }
+    };
+    actions.appendChild(testBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.className = 'icon-btn';
+    editBtn.appendChild(createIcon2D('edit', 14));
+    editBtn.dataset.tip = currentLang === 'th' ? 'แก้ไข / ดูคีย์' : 'Edit / View Key';
+    editBtn.onclick = async () => {
+      editingKeyId = k.id;
+      $('lbl-modal-add-key').textContent = currentLang === 'th' ? 'แก้ไข API Key' : 'Edit API Key';
+      $('input-key-provider').value = k.provider;
+      $('input-key-label').value = k.label;
+      $('input-key-model').value = k.model || '';
+      $('input-key-secret').type = 'password';
+      $('btn-toggle-key-visibility').dataset.tip = currentLang === 'th' ? 'แสดงคีย์' : 'Show Key';
+      $('input-key-secret').value = '';
+      try {
+        const revealed = await api.revealApiKey?.(k.id);
+        if (revealed?.apiKey) $('input-key-secret').value = revealed.apiKey;
+      } catch {
+        // ข้ามหาก Main Process ยังไม่รีสตาร์ท
+      }
+      $('modal-add-key').classList.remove('hidden');
+    };
+    actions.appendChild(editBtn);
+
+    if (k.status !== 'active') {
+      const resetBtn = document.createElement('button');
+      resetBtn.className = 'icon-btn';
+      resetBtn.appendChild(createIcon2D('sync', 14));
+      resetBtn.dataset.tip = currentLang === 'th' ? 'รีเซ็ตสถานะเป็น Active' : 'Reset to Active';
+      resetBtn.onclick = async () => {
+        await api.updateKeyStatus({ id: k.id, status: 'active', cooldownUntil: null, lastError: '' });
+        await renderKeyVault();
+      };
+      actions.appendChild(resetBtn);
+    }
+    actions.appendChild(delBtn);
+
+    card.append(left, actions);
+    container.appendChild(card);
+  });
+}
+
+function formatAssistantMeta(meta) {
+  if (!meta) return '';
+  if (currentCloudState?.loggedIn && !currentCloudState?.isPrivileged) {
+    return 'AI Pool: Protected';
+  }
+  const parts = [`Provider: ${meta.provider} (${meta.model}) • Key: ${meta.keyLabel}`];
+  if (meta.verifiedBy?.model) {
+    parts.push(`Verified: ${meta.verifiedBy.provider}/${meta.verifiedBy.model}`);
+  }
+  if (Array.isArray(meta.continuations) && meta.continuations.length > 0) {
+    const contModels = meta.continuations.map((c) => `${c.provider}/${c.model}`).join(', ');
+    parts.push(`Continued (+${meta.continuations.length}): ${contModels}`);
+  }
+  return parts.join(' • ');
+}
+
+function playFastTypewriter(div, bodySpan, fullText, container, metaEl) {
+  if (activeTypewriterRaf) {
+    cancelAnimationFrame(activeTypewriterRaf);
+    activeTypewriterRaf = null;
+  }
+  const cursor = document.createElement('span');
+  cursor.className = 'typing-cursor';
+  cursor.textContent = '▊';
+  div.insertBefore(cursor, metaEl || null);
+
+  let idx = 0;
+  // ปรับความเร็วให้สไลด์พิมพ์เร็วลื่นไหล (~45 เฟรมจบ ไม่ว่าข้อความสั้นหรือยาว)
+  const charsPerFrame = Math.max(4, Math.ceil(fullText.length / 45));
+
+  const step = () => {
+    if (!bodySpan.isConnected) {
+      activeTypewriterRaf = null;
+      return;
+    }
+    idx = Math.min(fullText.length, idx + charsPerFrame);
+    bodySpan.textContent = fullText.slice(0, idx);
+    container.scrollTop = container.scrollHeight;
+
+    if (idx < fullText.length) {
+      activeTypewriterRaf = requestAnimationFrame(step);
+    } else {
+      cursor.remove();
+      if (metaEl) metaEl.classList.remove('hidden');
+      activeTypewriterRaf = null;
+    }
+  };
+  activeTypewriterRaf = requestAnimationFrame(step);
+}
+
+function renderChat() {
+  if (activeTypewriterRaf) {
+    cancelAnimationFrame(activeTypewriterRaf);
+    activeTypewriterRaf = null;
+  }
+  const container = $('chat-messages');
+  container.innerHTML = '';
+
+  if (sessionVM.messages.length === 0) {
+    const welcomeRow = document.createElement('div');
+    welcomeRow.className = 'msg-row msg-row-assistant msg-slide-in';
+    const av = document.createElement('div');
+    av.className = 'msg-avatar-2d avatar-agent';
+    av.appendChild(createIcon2D('agent', 16));
+    const welcome = document.createElement('div');
+    welcome.className = 'msg msg-assistant';
+    welcome.textContent = currentLang === 'th'
+      ? 'สวัสดีครับ! ผมคือ Telmenty Agent AI\n• แชทได้ทันทีในโหมด Default หรือกดเพิ่มโปรเจกต์ด้านซ้ายเพื่อทำงานร่วมกับไฟล์\n• กดปุ่มตั้งค่ามุมซ้ายล่างเพื่อจัดการ Free API Key Pool\n• วางภาพด้วย Ctrl+V หรือพิมพ์สั่งงานด้านล่างได้เลยครับ'
+      : 'Hello! I am Telmenty Agent AI.\n• Chat right away in Default mode or add a Project on the left\n• Click Settings at the bottom-left to manage Free API Keys\n• Paste images with Ctrl+V or send a task below.';
+    welcomeRow.append(av, welcome);
+    container.appendChild(welcomeRow);
+  }
+
+  const { visibleMessages, hiddenCount } = sliceVisibleChatMessages(sessionVM.messages, chatWindowLimit);
+  if (hiddenCount > 0) {
+    const loadMoreBtn = document.createElement('button');
+    loadMoreBtn.type = 'button';
+    loadMoreBtn.className = 'btn btn-secondary chat-load-more-btn';
+    loadMoreBtn.textContent = currentLang === 'th'
+      ? `▲ โหลดข้อความก่อนหน้า (+${hiddenCount} รายการ)`
+      : `▲ Load earlier messages (+${hiddenCount})`;
+    loadMoreBtn.onclick = () => {
+      chatWindowLimit += DEFAULT_CHAT_WINDOW_SIZE;
+      renderChat();
+    };
+    container.appendChild(loadMoreBtn);
+  }
+
+  visibleMessages.forEach((m, idx) => {
+    if (m.isToolRequest || m.hiddenInChat) return;
+    if (m.role === 'tool') {
+      const isFileEdit = m.tool === 'write_file' || m.tool === 'edit_file';
+      const act = formatToolActivity(m);
+      const details = document.createElement('details');
+      details.className = `tool-card activity-row ${m.ok ? 'tool-ok' : 'tool-err'}`;
+      if (shouldAutoOpenToolCard(m, idx, visibleMessages.length)) details.open = true;
+      const summary = document.createElement('summary');
+      summary.className = 'tool-summary-2d activity-summary';
+      summary.title = act.tooltip;
+
+      const verbSpan = document.createElement('span');
+      verbSpan.className = 'activity-verb';
+      verbSpan.textContent = act.verb;
+      summary.appendChild(verbSpan);
+
+      summary.appendChild(createIcon2D(act.iconName, 14, 'icon-2d activity-file-icon'));
+
+      const targetSpan = document.createElement('span');
+      targetSpan.className = 'activity-target';
+      targetSpan.textContent = act.target;
+      summary.appendChild(targetSpan);
+
+      if (act.lineBadge) {
+        const lineBadge = document.createElement('span');
+        lineBadge.className = 'activity-badge activity-line-badge';
+        lineBadge.textContent = act.lineBadge;
+        summary.appendChild(lineBadge);
+      }
+
+      if (act.diffBadge) {
+        const diffBadge = document.createElement('span');
+        diffBadge.className = `activity-badge ${act.hasDeleted ? 'activity-del-badge' : 'activity-add-badge'}`;
+        diffBadge.textContent = act.diffBadge;
+        summary.appendChild(diffBadge);
+      }
+
+      summary.appendChild(createIcon2D(m.ok ? 'check' : 'error', 14, m.ok ? 'icon-2d icon-ok' : 'icon-2d icon-err'));
+
+      if (isFileEdit && m.ok && (m.diff?.path || m.args?.filePath)) {
+        const fp = m.diff?.path || m.args?.filePath;
+        const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.className = 'activity-inspect-btn';
+        inspectBtn.textContent = 'ดูโค้ด';
+        inspectBtn.title = `เปิดดูโค้ดที่แก้ไข/เพิ่มในหน้าต่างฝั่งขวา: ${fp}`;
+        inspectBtn.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openDiffInRightPane(fp);
+        };
+        summary.appendChild(inspectBtn);
+      }
+
+      if (isFileEdit && m.diff?.diffLines?.length) {
+        const diffBox = document.createElement('div');
+        diffBox.className = 'diff-box';
+        const capped = capDiffLines(m.diff.diffLines);
+        capped.lines.forEach((d) => {
+          const lineEl = document.createElement('div');
+          lineEl.className = d.type === 'add' ? 'diff-line diff-add' : (d.type === 'del' ? 'diff-line diff-del' : 'diff-line');
+          const prefix = d.type === 'add' ? '+' : (d.type === 'del' ? '-' : ' ');
+          lineEl.textContent = `${prefix} L${d.line}: ${d.text}`;
+          diffBox.appendChild(lineEl);
+        });
+        if (capped.omittedCount > 0) {
+          const moreEl = document.createElement('div');
+          moreEl.className = 'diff-omitted-note';
+          moreEl.textContent = `... และอีก ${capped.omittedCount} บรรทัด (ซ่อนเพื่อความลื่นไหล)`;
+          diffBox.appendChild(moreEl);
+        }
+        details.append(summary, diffBox);
+      } else {
+        const pre = document.createElement('pre');
+        pre.textContent = m.preview || m.content;
+        details.append(summary, pre);
+      }
+      container.appendChild(details);
+      return;
+    }
+
+    const row = document.createElement('div');
+    const isUser = m.role === 'user';
+    const rawContent = isUser ? m.content : sessionVM.stripToolJsonFromDisplay(m.content);
+    const displayText = String(rawContent || '').trim()
+      ? rawContent
+      : (!m.imageDataUrl && !(Array.isArray(m.images) && m.images.length > 0)
+        ? (currentLang === 'th' ? 'โมเดลไม่ได้ส่งข้อความตอบกลับ กรุณาลองใหม่อีกครั้ง' : 'Model returned an empty response. Please try again.')
+        : '');
+    const shouldAnimate = m.role === 'assistant' && Boolean(m.animateReveal) && !m.imageDataUrl && Boolean(displayText);
+    if (shouldAnimate) {
+      m.animateReveal = false;
+    }
+
+    row.className = `msg-row ${isUser ? 'msg-row-user' : 'msg-row-assistant'}${shouldAnimate ? ' msg-slide-in' : ''}`;
+    const av = document.createElement('div');
+    av.className = `msg-avatar-2d ${isUser ? 'avatar-user' : 'avatar-agent'}`;
+    av.appendChild(createIcon2D(isUser ? 'user' : 'agent', 16));
+
+    const div = document.createElement('div');
+    div.className = `msg ${isUser ? 'msg-user' : 'msg-assistant'}`;
+
+    const flowchartMatches = [...String(displayText || '').matchAll(/```(?:flowchart|mermaid)\s*\n([\s\S]*?)```/gi)];
+    const cleanTextWithoutChart = flowchartMatches.length > 0
+      ? String(displayText || '').replace(/```(?:flowchart|mermaid)\s*\n([\s\S]*?)```/gi, '').trim()
+      : displayText;
+
+    const bodySpan = document.createElement('span');
+    bodySpan.textContent = shouldAnimate ? '' : cleanTextWithoutChart;
+    div.appendChild(bodySpan);
+
+    if (flowchartMatches.length > 0) {
+      flowchartMatches.forEach((fm) => {
+        const svgMarkup = renderFlowchartSvg(fm[1]);
+        if (svgMarkup) {
+          const fcBox = document.createElement('div');
+          fcBox.className = 'flowchart-box';
+          fcBox.innerHTML = svgMarkup;
+          div.appendChild(fcBox);
+        }
+      });
+    }
+
+    if (m.isPlanDraft) {
+      const planBar = document.createElement('div');
+      planBar.className = 'plan-action-bar';
+      const hint = document.createElement('span');
+      hint.className = 'muted';
+      hint.textContent = currentLang === 'th'
+        ? '💬 พิมพ์บอกให้แก้แผนในแชทได้เรื่อยๆ หรือกดปุ่มเพื่อเริ่มทำ'
+        : '💬 Type revisions in chat or click to execute';
+      const proceedBtn = document.createElement('button');
+      proceedBtn.type = 'button';
+      proceedBtn.className = 'btn btn-primary btn-proceed-plan';
+      proceedBtn.textContent = currentLang === 'th' ? '▶ ดำเนินการตามแผน (Proceed)' : '▶ Execute Plan (Proceed)';
+      proceedBtn.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isChatSending) return;
+        proceedBtn.disabled = true;
+        proceedBtn.textContent = currentLang === 'th' ? '⏳ กำลังเริ่มดำเนินการ...' : '⏳ Executing Plan...';
+        handleSendChat('Proceed');
+      };
+      planBar.append(hint, proceedBtn);
+      div.appendChild(planBar);
+    }
+
+    const appendImageWithDownload = (srcUrl, fileName = 'telmenty-image.png') => {
+      const wrap = document.createElement('div');
+      wrap.className = 'chat-media-wrap';
+      const img = document.createElement('img');
+      img.src = srcUrl;
+      img.alt = fileName;
+      img.className = 'generated-img';
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'btn btn-secondary chat-media-dl-btn';
+      dlBtn.textContent = currentLang === 'th' ? '⬇ ดาวน์โหลดภาพ' : '⬇ Download Image';
+      dlBtn.onclick = async () => {
+        if (api?.saveMediaToPath && String(srcUrl).startsWith('data:')) {
+          const res = await api.saveMediaToPath({ dataUrl: srcUrl, defaultFileName: fileName });
+          if (res?.ok) showToast(`✅ บันทึกภาพแล้ว: ${res.savedPath}`);
+        } else {
+          const a = document.createElement('a');
+          a.href = srcUrl;
+          a.download = fileName;
+          a.click();
+        }
+      };
+      wrap.append(img, dlBtn);
+      div.appendChild(wrap);
+    };
+
+    if (m.imageDataUrl) {
+      appendImageWithDownload(m.imageDataUrl, 'telmenty-generated.png');
+    }
+    if (Array.isArray(m.images) && m.images.length > 0) {
+      m.images.forEach((imgObj, idx) => {
+        const srcUrl = imgObj.dataUrl || `data:${imgObj.mimeType};base64,${imgObj.base64}`;
+        appendImageWithDownload(srcUrl, imgObj.name || `telmenty-image-${idx + 1}.png`);
+      });
+    }
+    if (Array.isArray(m.videos) && m.videos.length > 0) {
+      m.videos.forEach((vidObj, idx) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'chat-media-wrap';
+        const videoEl = document.createElement('video');
+        videoEl.controls = true;
+        videoEl.src = vidObj.dataUrl;
+        videoEl.className = 'chat-video-player';
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'btn btn-secondary chat-media-dl-btn';
+        dlBtn.textContent = currentLang === 'th'
+          ? `⬇ บันทึกวิดีโอ (.webm + .srt)${vidObj.outputPath ? ` (${vidObj.outputPath})` : ''}`
+          : '⬇ Save Video (.webm + .srt)';
+        dlBtn.onclick = async () => {
+          if (api?.saveMediaToPath) {
+            const res = await api.saveMediaToPath({
+              dataUrl: vidObj.dataUrl,
+              defaultFileName: `telmenty-video-${idx + 1}.webm`,
+              srtContent: vidObj.srt || ''
+            });
+            if (res?.ok) showToast(`✅ บันทึกวิดีโอแล้ว: ${res.savedPath}`);
+          } else {
+            const a = document.createElement('a');
+            a.href = vidObj.dataUrl;
+            a.download = `telmenty-video-${idx + 1}.webm`;
+            a.click();
+          }
+        };
+        wrap.append(videoEl, dlBtn);
+        div.appendChild(wrap);
+      });
+    }
+    let metaEl = null;
+    if (m.meta) {
+      metaEl = document.createElement('div');
+      metaEl.className = `msg-meta${shouldAnimate ? ' hidden' : ''}`;
+      metaEl.textContent = formatAssistantMeta(m.meta);
+      div.appendChild(metaEl);
+    }
+    row.append(av, div);
+    container.appendChild(row);
+    if (shouldAnimate) {
+      playFastTypewriter(div, bodySpan, String(m.content || ''), container, metaEl);
+    }
+  });
+
+  if (liveAgentStatus) {
+    const statusDetails = document.createElement('details');
+    statusDetails.className = 'live-status-card live-status-dropdown';
+    statusDetails.open = liveDropdownOpen;
+    statusDetails.ontoggle = () => {
+      liveDropdownOpen = statusDetails.open;
+      if (statusDetails.open) {
+        requestAnimationFrame(() => {
+          container.scrollTop = container.scrollHeight;
+        });
+      }
+    };
+
+    const summary = document.createElement('summary');
+    summary.className = 'live-status-summary';
+    summary.appendChild(createIcon2D('brain', 16, 'icon-2d pulse-2d'));
+
+    const statusTxt = document.createElement('span');
+    statusTxt.className = 'live-status-text';
+    statusTxt.textContent = liveAgentStatus;
+
+    const elapsedBadge = document.createElement('span');
+    elapsedBadge.id = 'live-elapsed-badge';
+    elapsedBadge.className = 'live-elapsed-badge';
+    elapsedBadge.textContent = turnStartedAt ? formatElapsed(Date.now() - turnStartedAt) : '0s';
+
+    const bars = document.createElement('span');
+    bars.className = 'thinking-bars';
+    bars.innerHTML = '<i></i><i></i><i></i>';
+
+    const caret = document.createElement('span');
+    caret.className = 'live-dropdown-caret';
+    caret.textContent = '▾';
+    caret.title = currentLang === 'th' ? 'คลิกเพื่อดูรายละเอียดการทำงานปัจจุบัน' : 'Click to inspect live activity';
+
+    summary.append(statusTxt, elapsedBadge, bars, caret);
+
+    const traceList = document.createElement('ul');
+    traceList.className = 'live-status-trace-list';
+    // รวมเหตุการณ์ทั้งหมดแบบไม่ซ้ำ (done แทนที่ start) เพื่อให้กดเปิดดูได้ทุกขั้นตอนระหว่างกำลังรัน (30 พ.ย. ผู้ใช้สั่ง)
+    const mergedEvents = [];
+    const stepIndexMap = new Map();
+    liveActivityEvents.forEach((ev) => {
+      if (ev.kind === 'tool' && ev.step) {
+        const key = `tool-${ev.step}`;
+        if (stepIndexMap.has(key)) {
+          mergedEvents[stepIndexMap.get(key)] = ev;
+        } else {
+          stepIndexMap.set(key, mergedEvents.length);
+          mergedEvents.push(ev);
+        }
+      } else {
+        mergedEvents.push(ev);
+      }
+    });
+
+    if (mergedEvents.length === 0 && liveGatewayTrace.length === 0) {
+      const li = document.createElement('li');
+      li.textContent = `⏳ ${liveAgentStatus}`;
+      traceList.appendChild(li);
+    } else {
+      liveGatewayTrace.slice(-4).forEach((item, idx) => {
+        const li = document.createElement('li');
+        li.className = 'trace-accordion-li';
+        li.appendChild(createExpandableTraceRow(
+          `gw-${idx}`,
+          { iconName: 'globe', verb: 'Gateway', target: item.text, detailText: item.text },
+          null,
+          true
+        ));
+        traceList.appendChild(li);
+      });
+      mergedEvents.forEach((ev, idx) => {
+        const info = formatDetailedActivityEvent(ev);
+        const key = ev.kind === 'tool' ? `live-tool-${ev.step || idx}` : `live-${ev.kind || 'ev'}-${idx}`;
+        const li = document.createElement('li');
+        li.className = 'trace-accordion-li';
+        li.appendChild(createExpandableTraceRow(key, info, ev.args, ev.ok !== false));
+        traceList.appendChild(li);
+      });
+    }
+
+    statusDetails.append(summary, traceList);
+    container.appendChild(statusDetails);
+  }
+
+  container.scrollTop = container.scrollHeight;
+  $('stat-tokens').textContent = `${sessionVM.estimateTokens()} tokens`;
+}
+
+function askToolApprovalModal(toolCall) {
+  return new Promise((resolve) => {
+    const isCritical = toolCall?.safety?.riskLevel === 'CRITICAL';
+    const warns = Array.isArray(toolCall?.safety?.warnings) ? toolCall.safety.warnings : [];
+    const descEl = $('approve-tool-desc');
+    descEl.textContent = isCritical
+      ? `🚨 [CRITICAL SAFETY GATE] เครื่องมือ: ${toolCall.tool} — ${warns.join(' | ')}`
+      : `เครื่องมือ: ${toolCall.tool}`;
+    descEl.style.color = isCritical ? '#fca5a5' : '';
+    $('approve-tool-payload').textContent = JSON.stringify(toolCall.args || {}, null, 2);
+    $('modal-approve-tool').classList.remove('hidden');
+
+    const cleanup = (accepted) => {
+      $('modal-approve-tool').classList.add('hidden');
+      $('btn-approve-accept').onclick = null;
+      $('btn-approve-reject').onclick = null;
+      resolve(accepted);
+    };
+    $('btn-approve-accept').onclick = () => cleanup(true);
+    $('btn-approve-reject').onclick = () => cleanup(false);
+  });
+}
+
+function renderPastedImages() {
+  const box = $('composer-image-preview');
+  box.innerHTML = '';
+  if (pendingPastedImages.length === 0) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  pendingPastedImages.forEach((img, idx) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'pasted-thumb-wrap';
+    const el = document.createElement('img');
+    el.src = img.dataUrl;
+    el.className = 'pasted-thumb';
+    const rm = document.createElement('button');
+    rm.className = 'pasted-remove';
+    rm.textContent = '×';
+    rm.onclick = () => {
+      pendingPastedImages.splice(idx, 1);
+      renderPastedImages();
+    };
+    wrap.append(el, rm);
+    box.appendChild(wrap);
+  });
+}
+
+function renderServiceListUI(services = []) {
+  const bar = $('service-status-bar');
+  const pill = $('btn-service-dropdown');
+  const dot = $('service-pill-dot');
+  const summary = $('lbl-service-summary');
+  const list = $('service-dropdown-list');
+  if (!bar || !list) return;
+
+  if (!Array.isArray(services) || services.length === 0) {
+    bar.classList.add('hidden');
+    $('service-dropdown-panel')?.classList.add('hidden');
+    return;
+  }
+
+  bar.classList.remove('hidden');
+  const running = services.filter((s) => s.status === 'running');
+  if (running.length > 0) {
+    pill.classList.remove('stopped');
+    dot.className = 'service-dot running';
+    summary.textContent = running.length === 1
+      ? `Running: ${running[0].command}`
+      : `${running.length} Services Running`;
+  } else {
+    pill.classList.add('stopped');
+    dot.className = 'service-dot';
+    summary.textContent = `Stopped: ${services[services.length - 1].command}`;
+  }
+
+  list.innerHTML = '';
+  services.slice().reverse().forEach((svc) => {
+    const item = document.createElement('div');
+    item.className = 'service-item';
+    const top = document.createElement('div');
+    top.className = 'service-item-top';
+
+    const cmdWrap = document.createElement('div');
+    cmdWrap.className = 'service-item-cmd';
+    const itemDot = document.createElement('span');
+    itemDot.className = `service-dot ${svc.status === 'running' ? 'running' : ''}`;
+    const cmdText = document.createElement('span');
+    cmdText.textContent = `${svc.command}${svc.pid ? ` (PID ${svc.pid})` : ''}`;
+    cmdWrap.append(itemDot, cmdText);
+
+    top.appendChild(cmdWrap);
+
+    if (svc.status === 'running') {
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'icon-btn btn-danger btn-xs';
+      stopBtn.appendChild(createIcon2D('stop', 12));
+      stopBtn.dataset.tip = currentLang === 'th' ? 'หยุดการทำงานของ Service นี้' : 'Stop Service';
+      stopBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const updated = await api.stopBackgroundService?.(svc.id);
+        renderServiceListUI(updated || []);
+        showToast(currentLang === 'th' ? `หยุด Service: ${svc.command}` : `Stopped: ${svc.command}`);
+      };
+      top.appendChild(stopBtn);
+    }
+    item.appendChild(top);
+
+    if (Array.isArray(svc.logs) && svc.logs.length > 0) {
+      const pre = document.createElement('pre');
+      pre.className = 'service-log-mini';
+      pre.textContent = svc.logs.slice(-4).join('\n');
+      item.appendChild(pre);
+    }
+    list.appendChild(item);
+  });
+}
+
+async function refreshBackgroundServices() {
+  if (servicePollTimer) {
+    clearTimeout(servicePollTimer);
+    servicePollTimer = null;
+  }
+  try {
+    const services = await api.listBackgroundServices?.();
+    renderServiceListUI(services || []);
+    if (Array.isArray(services) && services.some((s) => s.status === 'running')) {
+      servicePollTimer = setTimeout(() => {
+        refreshBackgroundServices();
+      }, 3000);
+    }
+  } catch {
+    // ข้ามหาก Main Process ยังไม่รีสตาร์ท
+  }
+}
+
+if (api?.onAgentTurnStatus) {
+  api.onAgentTurnStatus((ev) => {
+    if (!ev?.text) return;
+    liveAgentStatus = ev.text;
+    liveGatewayTrace.push({ ts: ev.ts || Date.now(), text: ev.text });
+    if (liveGatewayTrace.length > 20) liveGatewayTrace.shift();
+    scheduleRenderChat();
+  });
+}
+
+function startLiveElapsedTicker() {
+  if (liveElapsedTimer) clearInterval(liveElapsedTimer);
+  liveElapsedTimer = setInterval(() => {
+    const badge = document.getElementById('live-elapsed-badge');
+    if (badge && turnStartedAt) {
+      badge.textContent = formatElapsed(Date.now() - turnStartedAt);
+    }
+  }, 1000);
+}
+
+function stopLiveElapsedTicker() {
+  if (liveElapsedTimer) {
+    clearInterval(liveElapsedTimer);
+    liveElapsedTimer = null;
+  }
+}
+
+let isChatSending = false;
+async function handleSendChat(overrideText = null) {
+  if (isChatSending) return;
+  const isDirectOverride = typeof overrideText === 'string' && overrideText.trim().length > 0;
+  const text = isDirectOverride ? overrideText.trim() : $('chat-input').value.trim();
+  const attachedImages = isDirectOverride ? [] : [...pendingPastedImages];
+  if (!text && attachedImages.length === 0) return;
+
+  isChatSending = true;
+  const promptText = text || 'วิเคราะห์รูปภาพนี้และดำเนินการตามบริบทของ Workspace';
+  if (text && !isDirectOverride) sessionVM.recordPromptHistory(text);
+  if (!isDirectOverride) {
+    $('chat-input').value = '';
+    pendingPastedImages = [];
+    renderPastedImages();
+  }
+  $('btn-send-chat').disabled = true;
+  $('btn-stop-chat').disabled = false;
+  turnStartedAt = Date.now();
+  liveAgentStatus = 'กำลังเตรียมคำสั่งและเชื่อมต่อ AI Agent...';
+  liveGatewayTrace = [{ ts: Date.now(), text: liveAgentStatus }];
+  startLiveElapsedTicker();
+  renderChat();
+  try {
+    const mode = $('agent-mode-select').value;
+    if (mode === 'image') {
+      sessionVM.messages.push({ role: 'user', content: `[Image Mode] ${promptText}` });
+      liveAgentStatus = 'กำลังสร้างภาพด้วยโมเดลที่รองรับ (Gemini / HuggingFace / Together)...';
+      renderChat();
+      const imgRes = await api.generateImage({
+        prompt: promptText,
+        preferredProvider: sessionVM.preferredProvider
+      });
+      sessionVM.messages.push({
+        role: 'assistant',
+        content: `สร้างภาพสำเร็จ! บันทึกไว้ที่: ${imgRes.filePath}`,
+        imageDataUrl: imgRes.dataUrl,
+        meta: { provider: imgRes.provider, model: imgRes.model, keyLabel: imgRes.keyLabel }
+      });
+      await sessionVM.persistSession(currentWorkspaceRoot);
+    } else {
+      liveActivityEvents = [];
+      expandedTraceKeys.clear();
+      await sessionVM.sendDirective(promptText, currentWorkspaceRoot, {
+        images: attachedImages,
+        agentMode: mode,
+        tradingOptions: {
+          symbol: sanitizeMarketSymbol($('trading-symbol-input')?.value || 'BTCUSDT'),
+          timeframe: $('trading-tf-select')?.value || '1h'
+        },
+        onProgress: (logEntry) => {
+          scheduleRenderChat();
+          renderSteps(sessionVM.steps);
+          if (logEntry?.tool === 'run_command') refreshBackgroundServices();
+        },
+        onActivityEvent: (ev) => {
+          liveActivityEvents.push(ev);
+          if (liveActivityEvents.length > 60) liveActivityEvents.shift();
+          renderSteps(sessionVM.steps);
+        },
+        onFileDiff: (logEntry) => {
+          if (logEntry?.diff?.path) {
+            selectedDiffFilePath = logEntry.diff.path;
+            updateDiffCountBadge();
+            if (!$('ide-web-pane')?.classList.contains('hidden') && activeRightTab === 'diff') {
+              renderRightDiffPane();
+            }
+          }
+        },
+        onStatusUpdate: (status) => {
+          liveAgentStatus = status;
+          scheduleRenderChat();
+          renderSteps(sessionVM.steps);
+        },
+        onStepsUpdate: (steps) => renderSteps(steps),
+        onWebPreview: (snapshot) => renderWebPreview(snapshot),
+        requestApproval: askToolApprovalModal
+      });
+    }
+    liveAgentStatus = '';
+    stopLiveElapsedTicker();
+    renderChat();
+    updateDiffCountBadge();
+    if (sessionVM.getSessionFileChanges().length > 0 && !$('ide-web-pane')?.classList.contains('hidden') && activeRightTab === 'diff') {
+      renderRightDiffPane();
+    }
+    try {
+      await api.saveBrainState?.({
+        lastSessionId: sessionVM.sessionId,
+        lastWorkspaceRoot: currentWorkspaceRoot,
+        workspaces,
+        promptHistory: sessionVM.promptHistory
+      });
+    } catch {
+      // ข้ามถ้า Main Process ยังไม่ถูกรีสตาร์ท
+    }
+    await renderSessionList();
+    await renderKeyVault();
+    await refreshWorkspaceTree();
+    await refreshBackgroundServices();
+  } catch (err) {
+    liveAgentStatus = '';
+    stopLiveElapsedTicker();
+    const msg = String(err?.message || '').includes('ABORTED_BY_USER')
+      ? '⏹ หยุดการทำงานของ Agent ตามคำสั่งผู้ใช้แล้ว'
+      : `⚠️ Error: ${err.message}`;
+    sessionVM.messages.push({ role: 'assistant', content: msg });
+    await sessionVM.persistSession(currentWorkspaceRoot).catch(() => {});
+    renderChat();
+  } finally {
+    isChatSending = false;
+    $('btn-send-chat').disabled = false;
+    $('btn-stop-chat').disabled = true;
+  }
+}
+
+function wireEvents() {
+  initFloatingTooltips();
+
+  const switchLanguage = async (lang) => {
+    applyLanguage(lang);
+    await api.saveBrainState?.({ lang }).catch(() => {});
+  };
+  $('btn-lang-th').onclick = () => switchLanguage('th');
+  $('btn-lang-en').onclick = () => switchLanguage('en');
+
+  // Settings Left Menu Navigation
+  document.querySelectorAll('.settings-nav-item[data-settings-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      const tab = btn.dataset.settingsTab;
+      document.querySelectorAll('.settings-nav-item').forEach((n) => n.classList.toggle('active', n === btn));
+      document.querySelectorAll('.settings-pane').forEach((p) => p.classList.add('hidden'));
+      $(`settings-pane-${tab}`)?.classList.remove('hidden');
+    };
+  });
+
+  // Toggle Explorer (ซ่อนเป็นค่าเริ่มต้น)
+  $('btn-toggle-explorer').onclick = () => {
+    explorerVisible = !explorerVisible;
+    $('ide-file-tree').classList.toggle('hidden', !explorerVisible);
+  };
+
+  // Session Context Menu (⋮) Actions: Pin / Rename (2-step confirm) / Delete (confirm)
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#session-context-menu') && !e.target.closest('.session-more-btn')) {
+      hideSessionContextMenu();
+    }
+  });
+
+  $('menu-session-pin').onclick = async () => {
+    const target = activeMenuSession;
+    hideSessionContextMenu();
+    if (!target) return;
+    const full = await api.loadSession(target.id);
+    full.pinned = !full.pinned;
+    await api.saveSession(full);
+    await renderSessionList();
+    showToast(full.pinned
+      ? (currentLang === 'th' ? '📌 ปักหมุด Session แล้ว' : '📌 Session pinned')
+      : (currentLang === 'th' ? 'เลิกปักหมุด Session แล้ว' : 'Session unpinned'));
+  };
+
+  $('menu-session-rename').onclick = () => {
+    const target = activeMenuSession;
+    hideSessionContextMenu();
+    if (!target) return;
+    $('input-rename-session').value = target.title || target.id;
+    $('modal-rename-session').dataset.sessionId = target.id;
+    $('modal-rename-session').classList.remove('hidden');
+    $('input-rename-session').focus();
+  };
+
+  $('btn-rename-cancel').onclick = () => $('modal-rename-session').classList.add('hidden');
+  $('btn-rename-next').onclick = () => {
+    const sessionId = $('modal-rename-session').dataset.sessionId;
+    const newTitle = $('input-rename-session').value.trim();
+    if (!newTitle) {
+      showToast(currentLang === 'th' ? 'กรุณากรอกชื่อ Session' : 'Please enter a session name');
+      return;
+    }
+    $('modal-rename-session').classList.add('hidden');
+    openConfirmModal({
+      title: currentLang === 'th' ? 'ยืนยันการเปลี่ยนชื่อ?' : 'Confirm Rename?',
+      desc: currentLang === 'th'
+        ? `คุณแน่ใจหรือไม่ว่าต้องการเปลี่ยนชื่อ Session เป็น "${newTitle}"?`
+        : `Are you sure you want to rename this session to "${newTitle}"?`,
+      danger: false,
+      onConfirm: async () => {
+        const full = await api.loadSession(sessionId);
+        full.title = newTitle;
+        await api.saveSession(full);
+        if (sessionVM.sessionId === sessionId) {
+          sessionVM.sessionTitle = newTitle;
+        }
+        await renderSessionList();
+        showToast(currentLang === 'th' ? 'เปลี่ยนชื่อ Session เรียบร้อย' : 'Session renamed');
+      }
+    });
+  };
+
+  $('menu-session-delete').onclick = () => {
+    const target = activeMenuSession;
+    hideSessionContextMenu();
+    if (!target) return;
+    openConfirmModal({
+      title: currentLang === 'th' ? 'ยืนยันการลบ Session?' : 'Confirm Delete Session?',
+      desc: currentLang === 'th'
+        ? `คุณแน่ใจหรือไม่ว่าต้องการลบ "${target.title || target.id}"? การลบไม่สามารถกู้คืนได้`
+        : `Are you sure you want to delete "${target.title || target.id}"? This cannot be undone.`,
+      danger: true,
+      onConfirm: async () => {
+        await api.deleteSession(target.id);
+        if (target.id === sessionVM.sessionId) {
+          sessionVM.resetSession(currentWorkspaceRoot);
+          renderChat();
+          renderSteps([]);
+        }
+        await renderSessionList();
+        showToast(currentLang === 'th' ? 'ลบ Session เรียบร้อย' : 'Session deleted');
+      }
+    });
+  };
+
+  $('btn-confirm-cancel').onclick = () => {
+    pendingConfirmCallback = null;
+    $('modal-confirm-action').classList.add('hidden');
+  };
+  $('btn-confirm-accept').onclick = async () => {
+    const cb = pendingConfirmCallback;
+    pendingConfirmCallback = null;
+    $('modal-confirm-action').classList.add('hidden');
+    if (cb) await cb();
+  };
+
+  // Frameless Window Controls (Hide / Maximize / Exit)
+  $('btn-win-hide').onclick = () => api.minimizeWindow?.();
+  $('btn-win-max').onclick = () => api.toggleMaximizeWindow?.();
+  $('btn-win-exit').onclick = () => api.closeWindow?.();
+
+  // Bottom-Left Settings & File Viewer Popup Modals
+  $('btn-open-settings').onclick = () => $('modal-settings').classList.remove('hidden');
+  $('btn-close-settings').onclick = () => $('modal-settings').classList.add('hidden');
+  $('btn-close-file-viewer').onclick = () => $('modal-file-viewer').classList.add('hidden');
+
+  $('btn-stop-chat').onclick = async () => {
+    $('btn-stop-chat').disabled = true;
+    liveAgentStatus = '⏹ กำลังสั่งหยุด Agent...';
+    renderChat();
+    await sessionVM.abort();
+  };
+
+  $('btn-ide-open-folder').onclick = async () => {
+    const dir = await api.selectDirectory();
+    if (dir) {
+      if (!workspaces.includes(dir)) workspaces.push(dir);
+      currentWorkspaceRoot = dir;
+      await api.saveBrainState?.({ lastWorkspaceRoot: dir, workspaces }).catch(() => {});
+      renderWorkspaceList();
+      await refreshWorkspaceTree();
+      await renderSessionList();
+    }
+  };
+  $('btn-ide-refresh-files').onclick = refreshWorkspaceTree;
+  $('btn-insert-file-ref').onclick = () => {
+    if (!selectedInspectorFile) return;
+    $('chat-input').value = `${$('chat-input').value} @${selectedInspectorFile} `.trimStart();
+    $('modal-file-viewer').classList.add('hidden');
+    $('chat-input').focus();
+  };
+
+  $('btn-sync-hub-now').onclick = async () => {
+    $('btn-sync-hub-now').disabled = true;
+    try {
+      const res = await api.syncHubNow?.();
+      if (res?.skipped) {
+        showToast('ออฟไลน์อยู่ — ข้ามการ Sync');
+      } else {
+        const count = res?.openrouterFreeModels?.length || 0;
+        $('badge-hub-sync').textContent = `${count} Free`;
+        showToast(`อัปเดต Hub สำเร็จ (${count} OpenRouter :free models)`);
+      }
+    } catch (err) {
+      showToast(`Sync ผิดพลาด: ${err.message}`);
+    } finally {
+      $('btn-sync-hub-now').disabled = false;
+    }
+  };
+
+  $('btn-open-add-key').onclick = () => {
+    editingKeyId = null;
+    $('lbl-modal-add-key').textContent = I18N[currentLang].modalAddKeyTitle;
+    $('input-key-label').value = '';
+    $('input-key-model').value = '';
+    $('input-key-secret').type = 'password';
+    $('btn-toggle-key-visibility').dataset.tip = currentLang === 'th' ? 'แสดงคีย์' : 'Show Key';
+    $('input-key-secret').value = '';
+    $('input-key-secret').placeholder = 'AIza... / gsk_... / sk-or-...';
+    $('modal-add-key').classList.remove('hidden');
+  };
+  $('btn-toggle-key-visibility').onclick = () => {
+    const inp = $('input-key-secret');
+    const isHidden = inp.type === 'password';
+    inp.type = isHidden ? 'text' : 'password';
+    $('btn-toggle-key-visibility').dataset.tip = isHidden
+      ? (currentLang === 'th' ? 'ซ่อนคีย์' : 'Hide Key')
+      : (currentLang === 'th' ? 'แสดงคีย์' : 'Show Key');
+  };
+  $('input-key-provider').onchange = (e) => {
+    const prov = FREE_PROVIDER_HUB.find((p) => p.id === e.target.value);
+    if (prov) $('input-key-model').placeholder = prov.defaultModel;
+  };
+  $('btn-add-key-cancel').onclick = () => {
+    editingKeyId = null;
+    $('modal-add-key').classList.add('hidden');
+  };
+  $('btn-add-key-confirm').onclick = async () => {
+    const confirmBtn = $('btn-add-key-confirm');
+    confirmBtn.disabled = true;
+    try {
+      const payload = {
+        provider: $('input-key-provider').value,
+        label: $('input-key-label').value,
+        model: $('input-key-model').value,
+        apiKey: $('input-key-secret').value
+      };
+      showToast('กำลังทดสอบการเชื่อมต่อ API Key...');
+      let res;
+      if (editingKeyId) {
+        res = await api.updateApiKey({ id: editingKeyId, ...payload });
+      } else {
+        res = await api.addApiKey(payload);
+      }
+      if (res?.usable) {
+        showToast(`✅ บันทึกและทดสอบผ่าน: ${payload.provider} (${res.testedModel || payload.model}) ใช้งานได้`);
+      } else {
+        showToast(`⚠️ บันทึกแล้ว แต่ทดสอบไม่ผ่าน (${res?.status || 'error'}): ${res?.error || 'ตรวจสอบคีย์อีกครั้ง'}`);
+      }
+      editingKeyId = null;
+      $('input-key-secret').value = '';
+      $('modal-add-key').classList.add('hidden');
+      const freshKeysState = await api.cloudListKeys?.().catch(() => null);
+      if (freshKeysState?.state) {
+        currentCloudState = freshKeysState.state;
+      }
+      await renderKeyVault();
+    } catch (err) {
+      showToast(`ผิดพลาด: ${err.message}`);
+    } finally {
+      confirmBtn.disabled = false;
+    }
+  };
+
+  $('agent-provider-select').onchange = (e) => { sessionVM.preferredProvider = e.target.value; };
+  if ($('agent-trust-select')) {
+    $('agent-trust-select').onchange = (e) => {
+      sessionVM.trustMode = e.target.value;
+      api.saveBrainState?.({ trustMode: sessionVM.trustMode }).catch(() => {});
+    };
+  }
+  $('agent-mode-select').onchange = (e) => {
+    const val = e.target.value;
+    sessionVM.autoApprove = val === 'auto';
+    sessionVM.agentMode = val;
+    const tradingBar = $('trading-quick-bar');
+    if (tradingBar) tradingBar.classList.toggle('hidden', val !== 'trading');
+  };
+
+  document.querySelectorAll('.trading-preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const presetId = btn.dataset.preset;
+      const preset = TRADING_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      const sym = sanitizeMarketSymbol($('trading-symbol-input')?.value || 'BTCUSDT');
+      const tf = $('trading-tf-select')?.value || '1h';
+      const input = $('chat-input');
+      if (input) {
+        input.value = `${preset.prompt}${sym} (Timeframe ${tf})`;
+        input.focus();
+      }
+    });
+  });
+
+  // รองรับ Ctrl+V วางภาพเข้าช่องแชท (รอผู้ใช้พิมพ์คำสั่งพ่วงและกดส่งเท่านั้น)
+  $('chat-input').addEventListener('paste', (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type && item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        if (blob.size > 5 * 1024 * 1024) {
+          showToast('รูปภาพมีขนาดเกิน 5 MB');
+          continue;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          const base64 = dataUrl.split(',')[1] || '';
+          if (base64) {
+            pendingPastedImages.push({ mimeType: item.type, base64, dataUrl });
+            renderPastedImages();
+            showToast('แนบภาพแล้ว — พิมพ์คำสั่งพ่วงแล้วกดส่งได้เลย');
+          }
+        };
+        reader.readAsDataURL(blob);
+      }
+    }
+  });
+
+  $('btn-compact-session').onclick = () => {
+    const ok = sessionVM.compactSession();
+    renderChat();
+    showToast(ok ? 'ย่อบริบท Session เรียบร้อย' : 'บริบทยังสั้นอยู่ ไม่จำเป็นต้องย่อ');
+  };
+  $('btn-clear-session').onclick = () => {
+    sessionVM.resetSession(currentWorkspaceRoot);
+    renderChat();
+    renderSteps([]);
+    renderSessionList();
+  };
+  $('btn-toggle-progress').onclick = () => {
+    $('ide-steps-list').classList.toggle('hidden');
+  };
+  $('btn-collapse-web-pane').onclick = () => toggleWebPane(false);
+  $('btn-open-diff-pane').onclick = () => {
+    const pane = $('ide-web-pane');
+    const isHidden = pane.classList.contains('hidden');
+    if (isHidden || activeRightTab !== 'diff') {
+      toggleWebPane(true, 'diff');
+    } else {
+      toggleWebPane(false);
+    }
+  };
+  $('btn-open-web-pane').onclick = () => {
+    const pane = $('ide-web-pane');
+    const isHidden = pane.classList.contains('hidden');
+    if (isHidden || activeRightTab !== 'web') {
+      toggleWebPane(true, 'web');
+    } else {
+      toggleWebPane(false);
+    }
+  };
+  $('btn-right-tab-diff').onclick = () => switchRightTab('diff');
+  $('btn-right-tab-web').onclick = () => switchRightTab('web');
+  $('btn-toggle-full-file').onclick = () => {
+    diffViewMode = diffViewMode === 'diff' ? 'full' : 'diff';
+    renderRightDiffPane();
+  };
+  $('btn-web-reload').onclick = async () => {
+    const url = $('web-preview-url').value.trim();
+    if (!url) return;
+    try {
+      const snap = await api.webVisit?.({ url });
+      if (snap) renderWebPreview(snap);
+    } catch (err) {
+      showToast(`Web Error: ${err.message}`);
+    }
+  };
+  $('btn-send-chat').onclick = () => handleSendChat();
+  api.onHubKeyDetected?.(({ provider, key }) => {
+    if (!key) return;
+    const provSel = $('input-key-provider');
+    const keyInput = $('input-key-secret');
+    const labelInput = $('input-key-label');
+    if (provSel && provider) provSel.value = provider;
+    if (keyInput) keyInput.value = key;
+    if (labelInput && !labelInput.value) labelInput.value = `${provider || 'free'}-key`;
+    $('modal-add-key')?.classList.remove('hidden');
+    showToast(`ตรวจพบ API Key (${provider || 'Free'}) จาก Chromium Portal แล้ว!`);
+  });
+  if ($('btn-translate-th-en')) {
+    $('btn-translate-th-en').onclick = async () => {
+      const input = $('chat-input');
+      const raw = String(input?.value || '').trim();
+      if (!raw || !api?.translateThToEn) return;
+      const btn = $('btn-translate-th-en');
+      btn.disabled = true;
+      try {
+        const res = await api.translateThToEn({ text: raw });
+        if (res?.ok && res.translatedText && !res.skipped) {
+          input.value = res.translatedText;
+          showToast('แปลไทย → อังกฤษเรียบร้อย (ฟรี 0 LLM Token)');
+        } else if (res?.skipped) {
+          showToast('ข้อความนี้เป็นภาษาอังกฤษอยู่แล้ว');
+        } else {
+          showToast(`แปลไม่สำเร็จ (ใช้ข้อความเดิม): ${res?.error || 'Offline'}`);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  $('btn-service-dropdown').onclick = (e) => {
+    e.stopPropagation();
+    $('service-dropdown-panel').classList.toggle('hidden');
+  };
+  $('btn-clear-stopped-services').onclick = async (e) => {
+    e.stopPropagation();
+    const updated = await api.clearStoppedServices?.();
+    renderServiceListUI(updated || []);
+  };
+  document.addEventListener('click', (e) => {
+    const bar = $('service-status-bar');
+    const panel = $('service-dropdown-panel');
+    if (bar && panel && !panel.classList.contains('hidden') && !bar.contains(e.target)) {
+      panel.classList.add('hidden');
+    }
+  });
+  $('chat-input').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSendChat();
+      return;
+    }
+    const el = e.currentTarget;
+    if (e.key === 'ArrowUp') {
+      const atFirstLine = !el.value.slice(0, el.selectionStart).includes('\n');
+      if (atFirstLine) {
+        const nextVal = sessionVM.navigatePromptHistory('up', el.value);
+        if (nextVal !== null) {
+          e.preventDefault();
+          el.value = nextVal;
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      }
+    } else if (e.key === 'ArrowDown' && sessionVM.historyCursor !== -1) {
+      const atLastLine = !el.value.slice(el.selectionEnd).includes('\n');
+      if (atLastLine) {
+        const nextVal = sessionVM.navigatePromptHistory('down', el.value);
+        if (nextVal !== null) {
+          e.preventDefault();
+          el.value = nextVal;
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      }
+    }
+  };
+}
+
+let latestTradingState = null;
+let selectedChartMarketId = 'XAUUSD';
+let tradingRenderRaf = null;
+let pendingTradingState = null;
+let lastTradingRenderSig = '';
+let isUserScrollingTrading = false;
+let tradingScrollResumeTimer = null;
+
+function markTradingScrolling() {
+  isUserScrollingTrading = true;
+  if (tradingScrollResumeTimer) clearTimeout(tradingScrollResumeTimer);
+  tradingScrollResumeTimer = setTimeout(() => {
+    isUserScrollingTrading = false;
+    if (pendingTradingState) {
+      const target = pendingTradingState;
+      pendingTradingState = null;
+      scheduleTradingRender(target);
+    }
+  }, 240);
+}
+
+function buildTradingRenderSig(state) {
+  if (!state) return '';
+  const openSig = (state.openPositions || []).map((p) => `${p.id}:${p.stopLoss}:${p.unrealizedUsd ?? ''}`).join(',');
+  const pendingSig = (state.pendingOrders || []).map((p) => `${p.id}:${p.entryPrice}:${p.stopLoss}:${p.takeProfit}`).join(',');
+  // รวมสถานะวิเคราะห์รายคู่เงิน (ราคา/สัญญาณ/คะแนน/Vision/AI/เวลา) เพื่อให้หน้าการ์ดอัปเดตทันทีทุกรอบที่สแกน (6 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const analysisSig = Object.values(state.latestAnalyses || {})
+    .map((a) => `${a.marketId}:${a.price}:${a.signal}:${a.zoneStatus}:${a.compositeScore}:${a.winProbability}:${a.stopLoss}:${a.takeProfit}:${a.sessionWindow || ''}:${a.visionAnalysis?.checkedAt || ''}:${a.aiAnalysis?.checkedAt || ''}`)
+    .join(';');
+  return [
+    state.lastScanAt || '',
+    state.scanning ? 1 : 0,
+    state.isRunning ? 1 : 0,
+    state.balanceUsd ?? '',
+    state.equityUsd ?? '',
+    state.unrealizedPnlUsd ?? '',
+    state.accountCurrency || '',
+    state.mt5Status?.checkedAt || '',
+    state.mt5Status?.ok ? 1 : 0,
+    state.activityLog?.[0]?.at || '',
+    selectedChartMarketId,
+    openSig,
+    pendingSig,
+    analysisSig
+  ].join('|');
+}
+
+function scheduleTradingRender(state) {
+  if (!state) return;
+  latestTradingState = state;
+  const statusBadge = $('badge-trading-engine-status');
+  if (statusBadge) {
+    statusBadge.textContent = state.scanning ? 'SCANNING...' : (state.isRunning ? 'RUNNING' : 'PAUSED');
+    statusBadge.className = `badge ${state.isRunning ? 'badge-ok' : 'badge-warn'}`;
+  }
+  pendingTradingState = state;
+  if (isUserScrollingTrading) return;
+  if (tradingRenderRaf) return;
+  tradingRenderRaf = requestAnimationFrame(() => {
+    tradingRenderRaf = null;
+    if (isUserScrollingTrading) return;
+    const target = pendingTradingState;
+    pendingTradingState = null;
+    if (target) renderTradingMonitor(target);
+  });
+}
+
+function startTradingRealtimePolling() {
+  // รีเซ็ต Dirty-Check Signature เมื่อเปิด Modal เพื่อบังคับวาดเฟรมแรกทันที และใช้ Push Event จาก Engine แทน setInterval (1 ธ.ค.)
+  lastTradingRenderSig = '';
+}
+
+function stopTradingRealtimePolling() {
+  if (tradingRenderRaf) {
+    cancelAnimationFrame(tradingRenderRaf);
+    tradingRenderRaf = null;
+  }
+}
+
+function renderTradingChartNow(state) {
+  const canvas = $('trading-chart-canvas');
+  if (!canvas || !state) return;
+  const m = state.latestAnalyses?.[selectedChartMarketId];
+  const feedLabel = m?.feedSource === 'MT5_REALTIME' ? 'MT5 REALTIME' : 'YAHOO';
+  renderCandlestickChart(canvas, {
+    candles: m?.recentCandles || [],
+    price: m?.price,
+    stopLoss: m?.stopLoss,
+    takeProfit: m?.takeProfit,
+    supportZone: m?.supportZone,
+    resistanceZone: m?.resistanceZone,
+    decimals: selectedChartMarketId === 'USDJPY' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
+    title: `${m?.name || selectedChartMarketId} • M5 (${feedLabel})`
+  });
+}
+
+function renderTradingMonitor(state) {
+  if (!state) return;
+  latestTradingState = state;
+  const modal = $('modal-trading-monitor');
+  const modalOpen = Boolean(modal && !modal.classList.contains('hidden'));
+  if (modalOpen) {
+    const sig = buildTradingRenderSig(state);
+    if (sig === lastTradingRenderSig) return;
+    lastTradingRenderSig = sig;
+  }
+  const pnlVal = Number(state.totalPnlUsd || 0) + Number(state.unrealizedPnlUsd || 0);
+  const pnlSign = pnlVal >= 0 ? '+' : '';
+  const curUnit = state.accountCurrency === 'USC' ? 'USC' : 'USD';
+  const fmtMoney = (v) => (curUnit === 'USC' ? `${Number(v || 0).toFixed(2)} USC` : `$${Number(v || 0).toFixed(2)}`);
+  const badge = $('badge-trading-pnl');
+  if (badge) {
+    badge.textContent = `${state.isRunning ? 'Auto' : 'Paused'}: ${pnlSign}${fmtMoney(pnlVal)}`;
+    badge.className = `badge ${pnlVal >= 0 ? 'badge-ok' : 'badge-warn'}`;
+  }
+  const statusBadge = $('badge-trading-engine-status');
+  if (statusBadge) {
+    statusBadge.textContent = state.scanning ? 'SCANNING...' : (state.isRunning ? 'RUNNING' : 'PAUSED');
+    statusBadge.className = `badge ${state.isRunning ? 'badge-ok' : 'badge-warn'}`;
+  }
+  const toggleBtn = $('btn-trading-toggle');
+  if (toggleBtn) {
+    const running = Boolean(state.isRunning);
+    toggleBtn.className = `icon-btn btn-trading-lg ${running ? 'btn-danger' : 'btn-primary'}`;
+    toggleBtn.innerHTML = running
+      ? '<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg><span id="lbl-trading-toggle">Stop</span>'
+      : '<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M4.5 3.2L13 8l-8.5 4.8V3.2z"/></svg><span id="lbl-trading-toggle">Start</span>';
+  }
+  const modeSel = $('trading-exec-mode-select');
+  if (modeSel && state.executionMode) {
+    modeSel.value = state.executionMode;
+  }
+  const curSel = $('trading-currency-select');
+  if (curSel && state.accountCurrency) {
+    curSel.value = state.accountCurrency;
+  }
+  const fpInput = $('trading-fractal-period');
+  if (fpInput && document.activeElement !== fpInput && state.fractalPeriod != null) {
+    fpInput.value = String(state.fractalPeriod);
+  }
+  const minLotInput = $('trading-min-lot');
+  if (minLotInput && document.activeElement !== minLotInput && state.minLot != null) {
+    minLotInput.value = Number(state.minLot).toFixed(2);
+  }
+  const maxLotInput = $('trading-max-lot');
+  if (maxLotInput && document.activeElement !== maxLotInput && state.maxLot != null) {
+    maxLotInput.value = Number(state.maxLot).toFixed(2);
+  }
+  const scanSel = $('trading-scan-interval');
+  if (scanSel && document.activeElement !== scanSel && state.scanIntervalMs != null) {
+    scanSel.value = String(state.scanIntervalMs);
+  }
+  const mt5Badge = $('badge-mt5-health');
+  const m = state.mt5Status || {};
+  if (mt5Badge) {
+    mt5Badge.textContent = m.ok ? `MT5: Online (#${m.login || 'OK'})` : `MT5: ${m.code || 'Offline'}`;
+    mt5Badge.className = `badge ${m.ok ? 'badge-ok' : 'badge-warn'}`;
+    mt5Badge.dataset.tip = m.ok
+      ? `Online (ซ่อนพื้นหลัง): ${m.server || 'Exness MT5'} • Balance: ${m.balance || 0} ${m.currency || 'USD'}`
+      : (m.error || 'คลิกไอคอนปลั๊กเพื่อทดสอบเชื่อมต่อ Exness MT5');
+  }
+  const appBadge = $('badge-mt5-app-installed');
+  if (appBadge) {
+    appBadge.textContent = m.mt5Installed ? 'MT5 App: Installed' : 'MT5 App: Not Installed';
+    appBadge.className = `badge ${m.mt5Installed ? 'badge-ok' : 'badge-warn'}`;
+    appBadge.dataset.tip = m.mt5Path || 'ไม่พบ terminal64.exe — กด Auto-Install MT5';
+  }
+  const pkgBadge = $('badge-mt5-pkg-installed');
+  if (pkgBadge) {
+    pkgBadge.textContent = m.pythonPkgInstalled ? 'Python Pkg: Ready' : 'Python Pkg: Missing';
+    pkgBadge.className = `badge ${m.pythonPkgInstalled ? 'badge-ok' : 'badge-warn'}`;
+  }
+  const onlineBadge = $('badge-mt5-conn-online');
+  if (onlineBadge) {
+    const algoTxt = m.tradeAllowed === true ? ' • Algo: ON' : (m.tradeAllowed === false ? ' • Algo: OFF' : '');
+    onlineBadge.textContent = m.online || m.ok ? `Status: Online (${m.currency || 'USD'}${algoTxt})` : 'Status: Offline';
+    onlineBadge.className = `badge ${m.online || m.ok ? 'badge-ok' : 'badge-warn'}`;
+  }
+  const fbEl = $('mt5-connect-feedback');
+  if (fbEl && m.error && m.code !== 'UNCHECKED') {
+    fbEl.style.color = m.ok ? '#34d399' : '#fbbf24';
+    fbEl.textContent = m.error;
+  }
+  if ($('input-mt5-path') && !$('input-mt5-path').value && m.mt5Path) {
+    $('input-mt5-path').value = m.mt5Path;
+  }
+  if (!modalOpen) return;
+
+  const kpi = $('trading-kpi-grid');
+  renderTradingChartNow(state);
+  if (kpi) {
+    kpi.innerHTML = `
+      <div class="trading-kpi-card"><span class="muted">Balance (${curUnit})</span><strong>${fmtMoney(state.balanceUsd)}</strong></div>
+      <div class="trading-kpi-card"><span class="muted">Equity (${curUnit})</span><strong>${fmtMoney(state.equityUsd)}</strong></div>
+      <div class="trading-kpi-card"><span class="muted">Realized P&L</span><strong style="color:${Number(state.totalPnlUsd) >= 0 ? '#34d399' : '#f87171'}">${Number(state.totalPnlUsd) >= 0 ? '+' : ''}${fmtMoney(state.totalPnlUsd)}</strong></div>
+      <div class="trading-kpi-card"><span class="muted">Win Rate</span><strong>${Number(state.winRate || 0)}% (${state.wins || 0}W/${state.losses || 0}L)</strong></div>
+    `;
+  }
+  const allMarkets = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD'];
+  const enabledList = Array.isArray(state.enabledMarkets) ? state.enabledMarkets : allMarkets;
+  const enabledSet = new Set(enabledList);
+  const togglesEl = $('trading-market-toggles');
+  if (togglesEl) {
+    togglesEl.innerHTML = `<span class="muted" style="font-size:11px; margin-right:4px;">เลือกคู่เทรด (${enabledSet.size}/6):</span>` + allMarkets.map((sym) => {
+      const on = enabledSet.has(sym);
+      return `<button type="button" class="icon-btn btn-xs market-toggle-btn ${on ? 'active' : ''}" data-sym="${sym}" data-tip="${on ? 'คลิกเพื่อปิดการเทรด' : 'คลิกเพื่อเปิดการเทรด'} ${sym}" style="opacity:${on ? '1' : '0.45'};">${on ? '✓' : '✕'} ${sym}</button>`;
+    }).join('');
+    togglesEl.querySelectorAll('.market-toggle-btn').forEach((btn) => {
+      btn.onclick = async () => {
+        const sym = btn.dataset.sym;
+        const nextSet = new Set(Array.isArray(latestTradingState?.enabledMarkets) ? latestTradingState.enabledMarkets : allMarkets);
+        if (nextSet.has(sym)) nextSet.delete(sym);
+        else nextSet.add(sym);
+        const st = await api.setTradingEnabledMarkets?.({ enabledMarkets: Array.from(nextSet) });
+        if (st) renderTradingMonitor(st);
+      };
+    });
+  }
+  const marketsGrid = $('trading-markets-grid');
+  if (marketsGrid) {
+    const entries = allMarkets.map((id) => ({ id, data: state.latestAnalyses?.[id] || null })).filter((item) => item.data);
+    marketsGrid.innerHTML = entries.length === 0
+      ? '<div class="muted" style="padding:10px;">กำลังดึงข้อมูลตลาดทั้ง 6 คู่เงิน...</div>'
+      : entries.map(({ id, data: m }) => {
+          const isOn = enabledSet.has(id);
+          const sc = m.sessionContext || {};
+          const ai = m.aiAnalysis || null;
+          const vis = m.visionAnalysis || null;
+          return `
+        <div class="trading-market-card" style="opacity:${isOn ? '1' : '0.48'};">
+          <div class="inline-row" style="justify-content:space-between; align-items:center;">
+            <strong>${escapeHtml(m.name)}</strong>
+            <span class="badge ${!isOn ? '' : (m.signal === 'BUY' ? 'badge-ok' : (m.signal === 'SELL' ? 'badge-warn' : ''))}">${isOn ? `${escapeHtml(m.signal)} (${m.winProbability}%)` : 'PAUSED'}</span>
+          </div>
+          <div style="font-size:16px; font-weight:700; margin:4px 0;">${m.price} <span class="badge" style="font-size:10px;">${escapeHtml(m.zoneStatus || 'FRACTAL_WAIT')}</span> <span class="badge ${m.activePlan === 'STAND_BY' ? 'badge-warn' : 'badge-ok'}" style="font-size:10px;">${escapeHtml(m.activePlan || 'PLAN_A_FRACTALS')}</span></div>
+          ${m.todaySim?.reason ? `<div class="muted" style="font-size:11px; color:#7dd3fc;">🧪 Sim วันนี้ (${m.todaySim.todayBars || 0} แท่ง): ${escapeHtml(m.todaySim.reason)}</div>` : ''}
+          <div class="muted" style="font-size:12px;">แนวรับ: <strong>${m.supportLevel ?? '-'}</strong> • แนวต้าน: <strong>${m.resistanceLevel ?? '-'}</strong></div>
+          <div class="muted" style="font-size:12px;">Score: <strong>${m.compositeScore}/100</strong> • M1 Scalping (P${m.fractal?.period || state.fractalPeriod || 2}) • Lot ${Number(state.minLot || 0.01).toFixed(2)}–${Number(state.maxLot || 1).toFixed(2)}</div>
+          <div class="muted" style="font-size:12px;">SL: ${m.stopLoss} | Trailing Cap: ${m.takeProfit} | RSI: ${m.rsi14}</div>
+          <div class="muted" style="font-size:11px; color:#c4b5fd;">📐 ${escapeHtml(m.patternSummary?.labelTh || 'ไซด์เวย์ปกติ')}</div>
+          ${vis ? `<div class="muted" style="font-size:11px; color:#f9a8d4;">👁️ Vision (${escapeHtml(vis.visionBias)} ${vis.confidence}% • ${escapeHtml(vis.pattern || '')}): ${escapeHtml(vis.reasonTh || '-')}</div>` : ''}
+          <div class="muted" style="font-size:11px; margin-top:4px; color:#93c5fd;">🌐 ${escapeHtml(sc.sessionName || '-')} (${escapeHtml(sc.ictHour || '')})</div>
+          <div class="muted" style="font-size:11px;">📅 ${escapeHtml(ai?.sessionSummary || sc.yesterdaySummary || '-')}</div>
+          <div class="muted" style="font-size:11px; color:#fcd34d;">🧠 ${escapeHtml(ai?.psychologyNote || sc.psychologyNote || '-')}</div>
+          ${ai?.newsImpact ? `<div class="muted" style="font-size:11px; color:#a7f3d0;">📰 AI (${escapeHtml(ai.modelUsed || 'LLM')} • รอบถัดไป ~${Number(m.aiTtlSec || 0)}วิ): ${escapeHtml(ai.newsImpact)}</div>` : ''}
+          <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
+        </div>
+      `;
+        }).join('');
+  }
+  const posList = $('trading-positions-list');
+  if (posList) {
+    const open = state.openPositions || [];
+    const pending = state.pendingOrders || [];
+    const pendingHtml = pending.map((pd) => {
+      const modeBadge = pd.mt5Ticket
+        ? `<span class="badge badge-warn" style="font-size:10px;">PENDING #${escapeHtml(pd.mt5Ticket)}</span>`
+        : `<span class="badge badge-warn" style="font-size:10px;">PENDING ${escapeHtml(pd.orderType || 'LIMIT')}</span>`;
+      return `
+        <div class="trading-ledger-row">
+          <span>${modeBadge} <strong>${escapeHtml(pd.marketId)}</strong> ${escapeHtml(pd.orderType || pd.side)} @ ${pd.pendingPrice} (SL ${pd.stopLoss} / TP ${pd.takeProfit})</span>
+          <span class="muted">รอเกี่ยว OR</span>
+        </div>
+      `;
+    }).join('');
+    posList.innerHTML = (open.length === 0 && pending.length === 0)
+      ? '<div class="muted" style="font-size:12px;">ยังไม่มีออเดอร์ที่เปิดอยู่</div>'
+      : pendingHtml + open.map((p) => {
+          const cur = state.latestAnalyses?.[p.marketId]?.price || p.entryPrice;
+          const diff = p.side === 'BUY' ? cur - p.entryPrice : p.entryPrice - cur;
+          const upnl = diff * p.units;
+          const modeBadge = p.mt5Ticket
+            ? `<span class="badge badge-ok" style="font-size:10px;">MT5 #${escapeHtml(p.mt5Ticket)}</span>`
+            : `<span class="badge badge-warn" style="font-size:10px;">${escapeHtml(p.executionMode || 'PAPER')}</span>`;
+          return `
+            <div class="trading-ledger-row">
+              <span>${modeBadge} <strong>${escapeHtml(p.marketId)}</strong> ${escapeHtml(p.side)} @ ${p.entryPrice} (SL ${p.stopLoss} / TP ${p.takeProfit})</span>
+              <span style="color:${upnl >= 0 ? '#34d399' : '#f87171'}">${upnl >= 0 ? '+' : ''}${fmtMoney(upnl)}</span>
+              <button type="button" class="icon-btn btn-xs btn-close-pos" data-pos-id="${escapeHtml(p.id)}" data-tip="ปิดออเดอร์นี้ทันที">✕</button>
+            </div>
+          `;
+        }).join('');
+    posList.querySelectorAll('.btn-close-pos').forEach((btn) => {
+      btn.onclick = async () => {
+        const res = await api.closeTradingPosition?.({ positionId: btn.dataset.posId });
+        if (res?.state) renderTradingMonitor(res.state);
+      };
+    });
+  }
+  const closedList = $('trading-closed-list');
+  if (closedList) {
+    const closed = (state.closedTrades || []).slice(0, 8);
+    closedList.innerHTML = closed.length === 0
+      ? ''
+      : closed.map((c) => {
+        const modeTag = c.mt5Ticket ? `MT5 #${c.mt5Ticket}` : (c.executionMode || 'PAPER');
+        return `
+        <div class="trading-ledger-row muted">
+          <span>[${escapeHtml(modeTag)}] ${escapeHtml(c.marketId)} ${escapeHtml(c.side)} (${c.entryPrice} → ${c.exitPrice}) • ${escapeHtml(c.closeReason)}</span>
+          <strong style="color:${c.pnlUsd >= 0 ? '#34d399' : '#f87171'}">${c.pnlUsd >= 0 ? '+' : ''}${fmtMoney(c.pnlUsd)}</strong>
+        </div>
+      `;
+      }).join('');
+  }
+  const lastScanLbl = $('lbl-trading-last-scan');
+  if (lastScanLbl) {
+    lastScanLbl.textContent = state.lastScanAt
+      ? `สแกนล่าสุด: ${new Date(state.lastScanAt).toLocaleTimeString('th-TH')}`
+      : 'ยังไม่เคยสแกน';
+  }
+  const logEl = $('trading-activity-log');
+  if (logEl) {
+    const prevScrollTop = logEl.scrollTop;
+    const logs = (state.activityLog || []).slice(0, 15);
+    logEl.innerHTML = logs.length === 0
+      ? '<div class="muted" style="font-size:11px;">ยังไม่มีประวัติการสแกนหรือส่งออเดอร์</div>'
+      : logs.map((entry) => {
+          const t = entry.at ? new Date(entry.at).toLocaleTimeString('th-TH') : '';
+          const color = entry.type === 'MT5_ERROR'
+            ? '#f87171'
+            : (entry.type === 'TRAILING_SL'
+              ? '#38bdf8'
+              : (entry.type === 'OPEN_MT5' || entry.type === 'CLOSE' ? '#34d399' : '#94a3b8'));
+          return `<div class="trading-ledger-row" style="font-size:11px; color:${color};"><span>[${escapeHtml(t)}] ${escapeHtml(entry.message)}</span></div>`;
+        }).join('');
+    if (prevScrollTop > 0) logEl.scrollTop = prevScrollTop;
+  }
+}
+
+async function init() {
+  wireEvents();
+  applyLanguage('en');
+  renderWorkspaceList();
+  renderChat();
+  renderSteps([]);
+
+  // กู้คืนสมองกลาง (~/.telmenty/brain/state.json): Language + Multi-Workspace + Session ล่าสุด
+  try {
+    const brain = await api.getBrainState?.();
+    if (brain?.trustMode && $('agent-trust-select')) {
+      sessionVM.trustMode = brain.trustMode;
+      $('agent-trust-select').value = brain.trustMode;
+    }
+    if (brain?.lang === 'th' || brain?.lang === 'en') {
+      applyLanguage(brain.lang);
+    }
+    if (Array.isArray(brain?.workspaces)) {
+      workspaces = brain.workspaces.filter(Boolean);
+    }
+    if (brain?.lastWorkspaceRoot) {
+      if (!workspaces.includes(brain.lastWorkspaceRoot)) workspaces.push(brain.lastWorkspaceRoot);
+      currentWorkspaceRoot = brain.lastWorkspaceRoot;
+    } else if (workspaces.length > 0) {
+      currentWorkspaceRoot = workspaces[0];
+    }
+    renderWorkspaceList();
+    if (currentWorkspaceRoot) {
+      await refreshWorkspaceTree();
+    }
+    if (Array.isArray(brain?.promptHistory)) {
+      sessionVM.loadPromptHistory(brain.promptHistory);
+    }
+    if (brain?.lastSessionId) {
+      try {
+        const saved = await api.loadSession(brain.lastSessionId);
+        sessionVM.loadFromData(saved);
+        renderChat();
+        renderSteps(sessionVM.steps);
+      } catch {
+        // ข้ามถ้า Session เดิมถูกลบไปแล้ว
+      }
+    }
+  } catch (err) {
+    console.error('getBrainState error:', err);
+  }
+
+  try {
+    await renderKeyVault();
+  } catch (err) {
+    console.error('renderKeyVault error:', err);
+  }
+  try {
+    await renderSessionList();
+  } catch (err) {
+    console.error('renderSessionList error:', err);
+  }
+  await refreshBackgroundServices();
+  if ($('btn-toolbar-trading')) {
+    $('btn-toolbar-trading').onclick = async () => {
+      $('modal-trading-monitor')?.classList.remove('hidden');
+      const [st, mt5Cfg] = await Promise.all([
+        api.getTradingState?.(),
+        api.getMt5Config?.()
+      ]);
+      if (mt5Cfg) {
+        if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
+        if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
+        if ($('input-mt5-server')) $('input-mt5-server').value = mt5Cfg.server || '';
+        if ($('chk-mt5-autolaunch')) $('chk-mt5-autolaunch').checked = mt5Cfg.autoLaunch !== false;
+        if ($('input-mt5-password')) {
+          $('input-mt5-password').placeholder = mt5Cfg.passwordDecryptFailed
+            ? 'กรุณากรอก MT5 Password ใหม่ (ย้ายเครื่อง)'
+            : (mt5Cfg.hasPassword ? '•••••••• (Saved — Leave blank to keep)' : 'MT5 Password');
+        }
+        if (mt5Cfg.passwordDecryptFailed && $('mt5-connect-feedback')) {
+          $('mt5-connect-feedback').style.color = '#fbbf24';
+          $('mt5-connect-feedback').textContent = 'ตรวจพบรหัส MT5 จากเครื่องเดิมที่ไม่สามารถถอดรหัสข้ามเครื่องได้ กรุณากรอกรหัสผ่าน MT5 ใหม่แล้วกด Save & Connect';
+        }
+      }
+      if (st) renderTradingMonitor(st);
+      startTradingRealtimePolling();
+      // รีเฟรชสถานะ MT5 App / Python Pkg / Online สดๆ ทุกครั้งที่เปิดหน้าต่าง Trading (1 ธ.ค. ผู้ใช้แจ้ง)
+      api.checkMt5Status?.().then(async (mt5Res) => {
+        if (mt5Res) {
+          const refreshed = await api.getTradingState?.().catch(() => null);
+          if (refreshed) {
+            renderTradingMonitor(refreshed);
+          } else if (latestTradingState) {
+            latestTradingState.mt5Status = mt5Res;
+            renderTradingMonitor(latestTradingState);
+          }
+        }
+      }).catch(() => {});
+    };
+  }
+  document.querySelectorAll('.chart-sym-btn').forEach((btn) => {
+    btn.onclick = () => {
+      selectedChartMarketId = btn.dataset.sym || 'XAUUSD';
+      document.querySelectorAll('.chart-sym-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (latestTradingState) renderTradingChartNow(latestTradingState);
+    };
+  });
+  if ($('btn-trading-vision-scan')) {
+    $('btn-trading-vision-scan').onclick = async () => {
+      const btn = $('btn-trading-vision-scan');
+      btn.disabled = true;
+      try {
+        const res = await api.scanTradingChartVision?.({ marketId: selectedChartMarketId });
+        if (res?.ok) {
+          showToast(`👁️ Vision (${selectedChartMarketId}): ${res.visionBias} (${res.confidence}%) — ${res.reasonTh || res.pattern}`);
+        } else {
+          showToast(`Vision Scan: ${res?.error || 'ไม่มี Vision API Key หรือกราฟไม่พร้อม'}`);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  if ($('btn-mt5-browse')) {
+    $('btn-mt5-browse').onclick = async () => {
+      const res = await api.browseMt5Path?.();
+      if (res?.ok && res.path && $('input-mt5-path')) $('input-mt5-path').value = res.path;
+    };
+  }
+  if ($('btn-mt5-save-connect')) {
+    $('btn-mt5-save-connect').onclick = async () => {
+      const btn = $('btn-mt5-save-connect');
+      const fb = $('mt5-connect-feedback');
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Connecting...';
+      if (fb) {
+        fb.style.color = '#93c5fd';
+        fb.textContent = 'กำลังบันทึกข้อมูลเข้ารหัสและเชื่อมต่อ Exness MT5 (อาจใช้เวลา 5–20 วินาที)...';
+      }
+      try {
+        const res = await api.saveMt5Config?.({
+          path: $('input-mt5-path')?.value || '',
+          login: $('input-mt5-login')?.value || '',
+          password: $('input-mt5-password')?.value || '',
+          server: $('input-mt5-server')?.value || '',
+          autoLaunch: $('chk-mt5-autolaunch')?.checked !== false
+        });
+        if ($('input-mt5-password')) $('input-mt5-password').value = '';
+        const targetState = await api.getTradingState?.().catch(() => null) || latestTradingState;
+        if (targetState) {
+          targetState.mt5Status = res || targetState.mt5Status;
+          if (res?.ok && Number.isFinite(Number(res.balance))) {
+            targetState.balanceUsd = Number(res.balance);
+            targetState.equityUsd = Number(res.equity ?? res.balance);
+            if (res.currency) targetState.accountCurrency = res.currency;
+          }
+          renderTradingMonitor(targetState);
+        }
+        const msg = res?.ok
+          ? `เชื่อมต่อ Exness MT5 สำเร็จ (#${res.login} • ${res.server || 'Exness'} • ${res.currency || 'USD'})`
+          : (res?.error || 'บันทึกแล้ว แต่ยังเชื่อมต่อ MT5 ไม่ได้');
+        if (fb) {
+          fb.style.color = res?.ok ? '#34d399' : '#fbbf24';
+          fb.textContent = msg;
+        }
+        showToast(msg);
+      } catch (err) {
+        const errMsg = `เกิดข้อผิดพลาดขณะเชื่อมต่อ MT5: ${err?.message || err}`;
+        if (fb) {
+          fb.style.color = '#f87171';
+          fb.textContent = errMsg;
+        }
+        showToast(errMsg);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText || 'Save & Connect';
+      }
+    };
+  }
+  if ($('trading-currency-select')) {
+    $('trading-currency-select').onchange = async (e) => {
+      const st = await api.setTradingCurrency?.({ currency: e.target.value });
+      if (st) renderTradingMonitor(st);
+    };
+  }
+  if ($('btn-trading-save-strategy')) {
+    $('btn-trading-save-strategy').onclick = async () => {
+      const fractalPeriod = Math.max(1, Math.min(5, Math.round(Number($('trading-fractal-period')?.value || 2))));
+      const minLot = Math.max(0.01, Math.min(100, Number($('trading-min-lot')?.value || 0.01)));
+      const maxLot = Math.max(minLot, Math.min(100, Number($('trading-max-lot')?.value || 1.0)));
+      const scanIntervalMs = Math.max(1000, Math.min(60000, Math.round(Number($('trading-scan-interval')?.value || 1000))));
+      const st = await api.setTradingStrategyConfig?.({ fractalPeriod, minLot, maxLot, scanIntervalMs });
+      if (st) renderTradingMonitor(st);
+      showToast(`บันทึก M5 Fractals (P${fractalPeriod}) • Scan ${(st?.scanIntervalMs || scanIntervalMs) / 1000}s • Lot ${minLot.toFixed(2)}–${maxLot.toFixed(2)} เรียบร้อย`);
+    };
+  }
+  const setMt5InstallUiBusy = (busy, label = 'MT5: Installing Python/Pkg...') => {
+    const b1 = $('btn-mt5-auto-setup');
+    const b2 = $('btn-mt5-install-pkg');
+    if (b1) b1.disabled = busy;
+    if (b2) b2.disabled = busy;
+    const badge = $('badge-mt5-health');
+    if (badge && busy) {
+      badge.textContent = label;
+      badge.className = 'badge badge-warn';
+    }
+  };
+  if ($('btn-mt5-auto-setup')) {
+    $('btn-mt5-auto-setup').onclick = async () => {
+      setMt5InstallUiBusy(true, 'MT5: Installing Python/MT5...');
+      showToast('กำลังตรวจสอบ/ดาวน์โหลด Python 64-bit, Exness MT5 และแพ็กเกจ (1–3 นาที)...');
+      try {
+        const res = await api.autoSetupMt5?.();
+        if (res?.path && $('input-mt5-path')) $('input-mt5-path').value = res.path;
+        const targetState = latestTradingState || await api.getTradingState?.();
+        if (res?.health && targetState) {
+          targetState.mt5Status = res.health;
+          renderTradingMonitor(targetState);
+        }
+        showToast(res?.ok ? `ติดตั้ง Exness MT5 พร้อมใช้งาน (${res.path || 'Installed'})` : (res?.error || 'ติดตั้งไม่สำเร็จ'));
+      } finally {
+        setMt5InstallUiBusy(false);
+      }
+    };
+  }
+  if ($('btn-mt5-install-pkg')) {
+    $('btn-mt5-install-pkg').onclick = async () => {
+      setMt5InstallUiBusy(true, 'MT5: Installing Python/Pkg...');
+      showToast('กำลังติดตั้ง Python 64-bit และแพ็กเกจ MetaTrader5 (1–3 นาที)...');
+      try {
+        const res = await api.installMt5Pkg?.();
+        showToast(res?.ok ? 'ติดตั้ง MetaTrader5 สำเร็จ!' : (res?.stderr || res?.error || 'ติดตั้งไม่สำเร็จ'));
+        const targetState = latestTradingState || await api.getTradingState?.();
+        if (res?.health && targetState) {
+          targetState.mt5Status = res.health;
+          renderTradingMonitor(targetState);
+        }
+      } finally {
+        setMt5InstallUiBusy(false);
+      }
+    };
+  }
+  if ($('btn-trading-close')) {
+    $('btn-trading-close').onclick = () => {
+      $('modal-trading-monitor')?.classList.add('hidden');
+      stopTradingRealtimePolling();
+    };
+  }
+  if ($('modal-trading-monitor')) {
+    $('modal-trading-monitor').addEventListener('scroll', markTradingScrolling, { capture: true, passive: true });
+    $('modal-trading-monitor').addEventListener('click', (e) => {
+      if (e.target === $('modal-trading-monitor')) {
+        $('modal-trading-monitor').classList.add('hidden');
+        stopTradingRealtimePolling();
+      }
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('modal-trading-monitor')?.classList.contains('hidden')) {
+      $('modal-trading-monitor')?.classList.add('hidden');
+      stopTradingRealtimePolling();
+    }
+  });
+  if ($('btn-trading-toggle')) {
+    $('btn-trading-toggle').onclick = async () => {
+      if (!latestTradingState) {
+        latestTradingState = await api.getTradingState?.();
+      }
+      const next = !(latestTradingState?.isRunning);
+      const st = await api.toggleTradingEngine?.({ enabled: next });
+      if (st) renderTradingMonitor(st);
+      showToast(next ? 'Auto-Trading เริ่มทำงานแล้ว' : 'หยุด Auto-Trading ชั่วคราวแล้ว');
+    };
+  }
+  if ($('btn-trading-scan')) {
+    $('btn-trading-scan').onclick = async () => {
+      const st = await api.scanTradingNow?.();
+      if (st) renderTradingMonitor(st);
+    };
+  }
+  let latestBacktestReport = null;
+  if ($('btn-trading-backtest-7d')) {
+    $('btn-trading-backtest-7d').onclick = async () => {
+      const btn = $('btn-trading-backtest-7d');
+      const box = $('trading-backtest-result');
+      const days = Number($('trading-backtest-days')?.value || 7);
+      if (btn) btn.disabled = true;
+      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน (Dynamic AI Scalping)...`);
+      try {
+        const res = await api.runTradingBacktest7d?.({ days });
+        latestBacktestReport = res?.ok ? res : null;
+        if (box && res?.ok) {
+          box.classList.remove('hidden');
+          const pnlColor = Number(res.netPnlUsd) >= 0 ? '#34d399' : '#f87171';
+          box.innerHTML = `
+            <div class="inline-row" style="justify-content:space-between; align-items:center;">
+              <strong>ผลทดสอบย้อนหลัง ${Number(res.days || 7)} วัน (${escapeHtml(res.timeframe || 'M5')} • Lot ${Number(res.minLot || 0.01).toFixed(2)}–${Number(res.maxLot || 1).toFixed(2)})</strong>
+              <strong style="color:${pnlColor}">${Number(res.netPnlUsd) >= 0 ? '+' : ''}${Number(res.netPnlUsd || 0).toFixed(2)}</strong>
+            </div>
+            <div class="muted" style="font-size:12px; margin-top:4px;">เทรด ${res.totalTrades} ไม้ • Winrate ${res.winRate}% (${res.wins}W/${res.losses}L) • PF ${res.profitFactor} • MaxDD ${res.maxDrawdownPct}%</div>
+            ${res.dateRange ? `<div class="muted" style="font-size:11px; margin-top:2px;">ช่วงข้อมูล: ${escapeHtml(res.dateRange)} (${Number(res.totalBars || 0).toLocaleString()} แท่ง)</div>` : ''}
+            ${res.planUsage ? `<div class="muted" style="font-size:11px; margin-top:3px; color:#93c5fd;">Dynamic Plans: ${escapeHtml(Object.entries(res.planUsage).map(([k, v]) => `${k}=${v}`).join(' | ') || 'ยังไม่เปิดไม้')}</div>` : ''}
+            ${res.aiReview ? `<div style="font-size:12px; margin-top:6px; white-space:pre-line; color:#cbd5e1;">${escapeHtml(res.aiReview)}</div>` : ''}
+          `;
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+  }
+  if ($('btn-trading-backtest-export')) {
+    $('btn-trading-backtest-export').onclick = async () => {
+      const res = await api.exportTradingBacktest?.({ report: latestBacktestReport, format: 'csv' });
+      if (res?.ok) showToast(`Export Backtest CSV สำเร็จ: ${res.filePath}`);
+      else if (res && !res.canceled) showToast(res.error || 'ยังไม่มีผล Backtest สำหรับ Export');
+    };
+  }
+  if ($('btn-trading-reset')) {
+    $('btn-trading-reset').onclick = async () => {
+      const st = await api.resetTradingLedger?.();
+      if (st) renderTradingMonitor(st);
+    };
+  }
+  if ($('trading-exec-mode-select')) {
+    $('trading-exec-mode-select').onchange = async (e) => {
+      const st = await api.setTradingExecutionMode?.({ mode: e.target.value });
+      if (st) renderTradingMonitor(st);
+    };
+  }
+  if ($('btn-trading-mt5-check')) {
+    $('btn-trading-mt5-check').onclick = async () => {
+      const res = await api.checkMt5Status?.();
+      if (latestTradingState) {
+        latestTradingState.mt5Status = res;
+        renderTradingMonitor(latestTradingState);
+      }
+      showToast(res?.ok ? `เชื่อมต่อ Exness MT5 สำเร็จ (#${res.login})` : (res?.error || 'ไม่สามารถเชื่อมต่อ MT5'));
+    };
+  }
+  api.onTradingStateUpdated?.((st) => scheduleTradingRender(st));
+  api.getTradingState?.().then((st) => { if (st) renderTradingMonitor(st); }).catch(() => {});
+  initCloudAuthUi();
+}
+
+let currentCloudState = null;
+let lastPrivilegedPoolSig = '';
+
+function renderCloudAuthState(cs) {
+  currentCloudState = cs || null;
+  const isNowPrivileged = Boolean(cs?.loggedIn && cs?.isPrivileged);
+  const poolSig = isNowPrivileged
+    ? `${cs.user?.id || ''}:${(Array.isArray(cs.poolKeys) ? cs.poolKeys : []).map((k) => k.id).join(',')}`
+    : '';
+  // เมื่อเข้าสู่ระบบเป็น Admin/SuperAdmin หรือรายการ poolKeys อัปเดต ให้รีเฟรชหน้า คลัง API Key Pool และ Hub ทันที (3 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (isNowPrivileged && poolSig !== lastPrivilegedPoolSig) {
+    lastPrivilegedPoolSig = poolSig;
+    renderKeyVault().catch(() => {});
+  } else if (!isNowPrivileged) {
+    lastPrivilegedPoolSig = '';
+  }
+  const gateScreen = $('auth-gate-screen');
+  const mainWs = $('main-app-workspace');
+  const gateLoginStep = $('gate-step-login');
+  const gateKeyStep = $('gate-step-key');
+  const gateUserBadge = $('gate-user-badge');
+  const gateSrv = $('gate-server-url');
+  const gateLocalChk = $('chk-gate-local-worker');
+  const localKeyBadge = $('badge-active-key');
+
+  const unlocked = Boolean(cs?.loggedIn && cs?.unlocked);
+  if (gateScreen && mainWs) {
+    if (unlocked) {
+      gateScreen.classList.add('hidden');
+      mainWs.classList.remove('hidden');
+    } else {
+      gateScreen.classList.remove('hidden');
+      mainWs.classList.add('hidden');
+    }
+  }
+  if (gateSrv && cs?.serverUrl && document.activeElement !== gateSrv) {
+    gateSrv.value = cs.serverUrl;
+  }
+  if (gateLocalChk) gateLocalChk.checked = Boolean(cs?.localWorkerEnabled);
+  if (gateLoginStep && gateKeyStep) {
+    if (!cs?.loggedIn) {
+      gateLoginStep.classList.remove('hidden');
+      gateKeyStep.classList.add('hidden');
+    } else {
+      gateLoginStep.classList.add('hidden');
+      gateKeyStep.classList.remove('hidden');
+      if (gateUserBadge) {
+        gateUserBadge.textContent = `${cs.user?.username || 'User'} • ขั้นตอนที่ 2: กรุณาใส่ 1 API Key`;
+      }
+    }
+  }
+  if (localKeyBadge) {
+    // ซ่อนจำนวน Key ของเครื่องเมื่อเป็น USER ทั่วไป (ให้เห็นเฉพาะ ADMIN / SUPERADMIN) (2 ธ.ค. ผู้ใช้สั่ง)
+    localKeyBadge.classList.toggle('hidden', Boolean(cs?.loggedIn && !cs?.isPrivileged));
+  }
+  const hidePrivilegedControls = Boolean(cs?.loggedIn && !cs?.isPrivileged);
+  // คงปุ่ม Settings (#btn-open-settings) ให้ User ทั่วไปใช้ตั้งค่าภาษา/บัญชี/ออกจากระบบได้ แต่ซ่อน Hub & Vault ของ Admin (2 ธ.ค. ผู้ใช้สั่ง)
+  $('badge-sidebar-keys')?.classList.toggle('hidden', hidePrivilegedControls);
+  $('nav-settings-hub')?.classList.toggle('hidden', hidePrivilegedControls);
+  $('nav-settings-vault')?.classList.toggle('hidden', hidePrivilegedControls);
+  if (hidePrivilegedControls) {
+    $('nav-settings-language')?.click();
+  }
+  const accLbl = $('lbl-settings-account-user');
+  if (accLbl) {
+    accLbl.textContent = cs?.loggedIn
+      ? `${cs.user?.username || '-'} (${cs.role}) • Agent AI ใช้ Key ของคุณเอง / Trading ใช้ Pool รวม`
+      : 'ยังไม่ได้เข้าสู่ระบบ';
+  }
+  $('btn-sidebar-logout')?.classList.toggle('hidden', !cs?.loggedIn);
+  $('agent-provider-select')?.classList.toggle('hidden', hidePrivilegedControls);
+  $('agent-trust-select')?.classList.toggle('hidden', hidePrivilegedControls);
+
+  const badge = $('badge-cloud-auth');
+  const loginSec = $('cloud-login-section');
+  const accSec = $('cloud-account-section');
+  const summaryEl = $('cloud-user-summary');
+  const adminTelEl = $('cloud-admin-telemetry');
+  const keysList = $('cloud-own-keys-list');
+  const localChk = $('chk-cloud-local-worker');
+  const srvInput = $('cloud-server-url');
+  if (srvInput && cs?.serverUrl && document.activeElement !== srvInput) {
+    srvInput.value = cs.serverUrl;
+  }
+  if (!cs?.loggedIn) {
+    if (badge) {
+      badge.textContent = 'Cloud: Guest';
+      badge.className = 'badge';
+    }
+    loginSec?.classList.remove('hidden');
+    accSec?.classList.add('hidden');
+    return;
+  }
+  loginSec?.classList.add('hidden');
+  accSec?.classList.remove('hidden');
+  if (localChk) localChk.checked = Boolean(cs.localWorkerEnabled);
+  if (badge) {
+    badge.textContent = cs.unlocked
+      ? (cs.isPrivileged ? `Admin: ${cs.user?.username}` : 'AI Pool: Connected')
+      : 'Cloud: Need 1 Key';
+    badge.className = `badge ${cs.unlocked ? 'badge-ok' : 'badge-warn'}`;
+  }
+  if (summaryEl) {
+    summaryEl.textContent = cs.isPrivileged
+      ? `${cs.user?.username} (${cs.role}) • Pool Unlocked`
+      : `${cs.user?.username} • ${cs.unlocked ? 'AI Pool Ready' : 'กรุณาใส่ Key อย่างน้อย 1 Key'}`;
+  }
+  if (adminTelEl) {
+    if (cs.isPrivileged && cs.lastProxyTelemetry) {
+      const t = cs.lastProxyTelemetry;
+      adminTelEl.textContent = `Admin Telemetry [${t.purpose}]: ${t.providerId}/${t.modelId} (${t.keyMask} • owner: ${t.ownerUsername})`;
+      adminTelEl.classList.remove('hidden');
+    } else {
+      adminTelEl.classList.add('hidden');
+    }
+  }
+  if (keysList) {
+    const rows = Array.isArray(cs.ownKeys) ? cs.ownKeys : [];
+    keysList.innerHTML = rows.length === 0
+      ? '<li class="muted" style="padding:6px;">ยังไม่มี API Key ที่ส่งขึ้นระบบ</li>'
+      : rows.map((k) => `
+        <li class="inline-row" style="justify-content:space-between; padding:4px 6px;">
+          <span>${escapeHtml(k.providerId)} (${escapeHtml(k.modelId)}) • <code>${escapeHtml(k.keyMask)}</code> [${escapeHtml(k.status)}]</span>
+          <button type="button" class="icon-btn btn-xs btn-danger btn-cloud-del-key" data-key-id="${escapeHtml(k.id)}">ลบ</button>
+        </li>
+      `).join('');
+  }
+  const poolSec = $('cloud-pool-keys-section');
+  const poolTitle = $('cloud-pool-keys-title');
+  const poolList = $('cloud-pool-keys-list');
+  if (poolSec && poolList) {
+    if (cs.isPrivileged) {
+      poolSec.classList.remove('hidden');
+      const poolRows = Array.isArray(cs.poolKeys) ? cs.poolKeys : [];
+      if (poolTitle) {
+        poolTitle.textContent = `🌐 API Keys ทั้งหมดในระบบ Pool (${poolRows.length} Keys)`;
+      }
+      poolList.innerHTML = poolRows.length === 0
+        ? '<li class="muted" style="padding:6px;">ยังไม่มี API Key ลงทะเบียนในระบบ Pool</li>'
+        : poolRows.map((k) => `
+          <li class="inline-row" style="justify-content:space-between; padding:4px 6px;">
+            <span><strong>${escapeHtml(k.ownerUsername || '-')}</strong> • ${escapeHtml(k.providerId)} (${escapeHtml(k.modelId)}) • <code>${escapeHtml(k.keyMask)}</code> [${escapeHtml(k.status)}] • ใช้ ${Number(k.usageCount || 0)}</span>
+            <button type="button" class="icon-btn btn-xs btn-danger btn-cloud-del-key" data-key-id="${escapeHtml(k.id)}">ลบ</button>
+          </li>
+        `).join('');
+    } else {
+      poolSec.classList.add('hidden');
+      poolList.innerHTML = '';
+    }
+  }
+}
+
+function initCloudAuthUi() {
+  const modal = $('modal-cloud-auth');
+  $('btn-cloud-auth')?.addEventListener('click', async () => {
+    modal?.classList.remove('hidden');
+    const st = await api.cloudGetState?.().catch(() => null);
+    if (st) renderCloudAuthState(st);
+    const live = await api.cloudListKeys?.().catch(() => null);
+    if (live?.state) renderCloudAuthState(live.state);
+  });
+  $('btn-cloud-close')?.addEventListener('click', () => modal?.classList.add('hidden'));
+  $('btn-gate-login-web')?.addEventListener('click', async () => {
+    const btn = $('btn-gate-login-web');
+    if (btn) btn.disabled = true;
+    showToast('กำลังเปิดหน้าเว็บ telment-platform.pages.dev เพื่อเข้าสู่ระบบ...');
+    try {
+      const res = await api.cloudLoginWeb?.({
+        serverUrl: $('gate-server-url')?.value || ''
+      });
+      if (res?.ok && res.state) {
+        renderCloudAuthState(res.state);
+        showToast('เข้าสู่ระบบผ่านเว็บ Telment สำเร็จ!');
+      } else {
+        showToast(res?.error || 'Login ผ่านเว็บไม่สำเร็จ');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $('btn-gate-login')?.addEventListener('click', async () => {
+    const res = await api.cloudLogin?.({
+      serverUrl: $('gate-server-url')?.value || '',
+      username: $('gate-username')?.value || '',
+      password: $('gate-password')?.value || ''
+    });
+    if (res?.ok && res.state) {
+      renderCloudAuthState(res.state);
+      showToast('เข้าสู่ระบบ Telment Cloud สำเร็จ');
+    } else {
+      showToast(res?.error || 'Login ไม่สำเร็จ');
+    }
+  });
+  $('btn-gate-logout')?.addEventListener('click', async () => {
+    const res = await api.cloudLogout?.();
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  $('btn-gate-submit-key')?.addEventListener('click', async () => {
+    const res = await api.cloudSubmitKey?.({
+      providerId: $('gate-key-provider')?.value || 'groq',
+      modelId: $('gate-key-model')?.value || '',
+      apiKey: $('gate-key-secret')?.value || ''
+    });
+    if (res?.ok && res.state) {
+      if ($('gate-key-secret')) $('gate-key-secret').value = '';
+      renderCloudAuthState(res.state);
+      showToast('ปลดล็อกเข้าสู่โปรแกรมหลักสำเร็จ!');
+    } else {
+      showToast(res?.error || 'ส่ง Key ไม่สำเร็จ');
+    }
+  });
+  $('chk-gate-local-worker')?.addEventListener('change', async (e) => {
+    const res = await api.cloudSetLocalWorker?.(e.target.checked);
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  $('btn-cloud-login-web')?.addEventListener('click', async () => {
+    const btn = $('btn-cloud-login-web');
+    if (btn) btn.disabled = true;
+    showToast('กำลังเปิดหน้าเว็บ telment-platform.pages.dev เพื่อเข้าสู่ระบบ...');
+    try {
+      const res = await api.cloudLoginWeb?.({
+        serverUrl: $('cloud-server-url')?.value || ''
+      });
+      if (res?.ok && res.state) {
+        renderCloudAuthState(res.state);
+        showToast('เข้าสู่ระบบผ่านเว็บ Telment สำเร็จ!');
+      } else {
+        showToast(res?.error || 'Login ผ่านเว็บไม่สำเร็จ');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $('btn-cloud-login')?.addEventListener('click', async () => {
+    const res = await api.cloudLogin?.({
+      serverUrl: $('cloud-server-url')?.value || 'http://127.0.0.1:5173',
+      username: $('cloud-username')?.value || '',
+      password: $('cloud-password')?.value || ''
+    });
+    if (res?.ok && res.state) {
+      renderCloudAuthState(res.state);
+      showToast('เข้าสู่ระบบ Telment Cloud สำเร็จ');
+    } else {
+      showToast(res?.error || 'Login ไม่สำเร็จ');
+    }
+  });
+  $('btn-cloud-logout')?.addEventListener('click', async () => {
+    $('modal-cloud-auth')?.classList.add('hidden');
+    const res = await api.cloudLogout?.();
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  $('btn-sidebar-logout')?.addEventListener('click', async () => {
+    const res = await api.cloudLogout?.();
+    if (res?.state) renderCloudAuthState(res.state);
+    showToast('ออกจากระบบเรียบร้อยแล้ว');
+  });
+  $('btn-settings-logout')?.addEventListener('click', async () => {
+    $('modal-settings')?.classList.add('hidden');
+    const res = await api.cloudLogout?.();
+    if (res?.state) renderCloudAuthState(res.state);
+    showToast('ออกจากระบบเรียบร้อยแล้ว');
+  });
+  $('btn-settings-cloud-manage')?.addEventListener('click', async () => {
+    $('modal-settings')?.classList.add('hidden');
+    modal?.classList.remove('hidden');
+    const st = await api.cloudGetState?.().catch(() => null);
+    if (st) renderCloudAuthState(st);
+    const live = await api.cloudListKeys?.().catch(() => null);
+    if (live?.state) renderCloudAuthState(live.state);
+  });
+  $('btn-cloud-submit-key')?.addEventListener('click', async () => {
+    const res = await api.cloudSubmitKey?.({
+      providerId: $('cloud-key-provider')?.value || 'groq',
+      modelId: $('cloud-key-model')?.value || '',
+      apiKey: $('cloud-key-secret')?.value || ''
+    });
+    if (res?.ok && res.state) {
+      if ($('cloud-key-secret')) $('cloud-key-secret').value = '';
+      renderCloudAuthState(res.state);
+      showToast('บันทึก Key เข้าคลังกลางสำเร็จ');
+    } else {
+      showToast(res?.error || 'ส่ง Key ไม่สำเร็จ');
+    }
+  });
+  $('cloud-own-keys-list')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest?.('.btn-cloud-del-key');
+    if (!btn) return;
+    const res = await api.cloudDeleteKey?.(btn.dataset.keyId);
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  $('cloud-pool-keys-list')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest?.('.btn-cloud-del-key');
+    if (!btn) return;
+    const res = await api.cloudDeleteKey?.(btn.dataset.keyId);
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  $('btn-cloud-refresh-keys')?.addEventListener('click', async () => {
+    const live = await api.cloudListKeys?.().catch(() => null);
+    if (live?.state) {
+      renderCloudAuthState(live.state);
+      showToast('อัปเดตรายการ API Key ใน Pool แล้ว');
+    }
+  });
+  $('chk-cloud-local-worker')?.addEventListener('change', async (e) => {
+    const res = await api.cloudSetLocalWorker?.(e.target.checked);
+    if (res?.state) renderCloudAuthState(res.state);
+  });
+  api.onCloudStateChanged?.((st) => {
+    if (st) {
+      renderCloudAuthState(st);
+      if (!st.loggedIn && st.revokedReason) {
+        showToast(st.revokedReason);
+      }
+    }
+  });
+  api.onCloudTelemetry?.((tel) => {
+    const badge = $('badge-cloud-auth');
+    const adminTelEl = $('cloud-admin-telemetry');
+    if (!tel) return;
+    if (!tel.masked && badge) {
+      badge.textContent = `Admin: ${tel.providerId}/${tel.keyMask}`;
+      badge.className = 'badge badge-ok';
+      if (adminTelEl) {
+        adminTelEl.textContent = `Admin Telemetry [${tel.purpose}]: ${tel.providerId}/${tel.modelId} (${tel.keyMask} • owner: ${tel.ownerUsername})`;
+        adminTelEl.classList.remove('hidden');
+      }
+    } else if (badge) {
+      badge.textContent = tel.label || 'AI Pool: Connected';
+      badge.className = 'badge badge-ok';
+      adminTelEl?.classList.add('hidden');
+    }
+  });
+  api.cloudGetState?.().then((st) => {
+    if (st) renderCloudAuthState(st);
+    // ซิงค์รายการ Key จาก Cloud ทันทีตอนเปิดแอปทั้งหน้า Admin (poolKeys) และหน้า User (ownKeys) (3 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (st?.loggedIn) {
+      api.cloudListKeys?.().then((live) => {
+        if (live?.state) renderCloudAuthState(live.state);
+      }).catch(() => {});
+    }
+  }).catch(() => {});
+}
+
+init();

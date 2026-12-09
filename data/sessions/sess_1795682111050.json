@@ -1,0 +1,46 @@
+{
+  "id": "sess_1795682111050",
+  "title": "สวัสดี",
+  "workspaceRoot": "D:\\Thanaphon_Phetsuwan\\Project\\Personal\\Telment_Ecom",
+  "messages": [
+    {
+      "role": "user",
+      "content": "สวัสดี"
+    },
+    {
+      "role": "assistant",
+      "content": "สวัสดีครับ! มีอะไรให้ช่วยเหลือหรือให้คำแนะนำเกี่ยวกับโค้ดในโปรเจกต์ของคุณบ้างไหมครับ?",
+      "meta": {
+        "text": "สวัสดีครับ! มีอะไรให้ช่วยเหลือหรือให้คำแนะนำเกี่ยวกับโค้ดในโปรเจกต์ของคุณบ้างไหมครับ?",
+        "model": "openai/gpt-oss-120b",
+        "provider": "groq",
+        "keyLabel": "API Aigent_Telment",
+        "keyId": "9a576ab0-9653-4b0c-bffd-aa03c0be77cb",
+        "failoverLog": []
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "⚠️ Error: Error invoking remote method 'brain:saveState': Error: No handler registered for 'brain:saveState'"
+    },
+    {
+      "role": "user",
+      "content": "สร้างโปรเจค React มาหน่อยทำเกี่ยวกับคล้าย Shopee"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "meta": {
+        "text": "",
+        "model": "openai/gpt-oss-120b",
+        "provider": "groq",
+        "keyLabel": "API Aigent_Telment",
+        "keyId": "9a576ab0-9653-4b0c-bffd-aa03c0be77cb",
+        "failoverLog": []
+      }
+    }
+  ],
+  "compactedSummary": "",
+  "toolLogs": [],
+  "updatedAt": "2026-11-26T08:35:31.497Z"
+}

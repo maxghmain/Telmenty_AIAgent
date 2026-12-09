@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-*/
+data/vault/
+electron/__pycache__/
+*.log
+*.exe
+*.blockmap
+.DS_Store

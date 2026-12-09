@@ -1,0 +1,50 @@
+{
+  "name": "telmenty-agent-ai",
+  "version": "2.152.0",
+  "description": "Telmenty Agent AI - Electron MVVM Prompt Studio, Global Free API Key Hub & Antigravity-Style Session Orchestrator",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/security-and-mvvm.test.mjs",
+    "build:win": "electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "com.telmenty.agentai",
+    "productName": "Telmenty Agent AI",
+    "asar": true,
+    "asarUnpack": [
+      "electron/mt5Bridge.py"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "public/**/*",
+      "data/presets/**/*",
+      "data/brain/**/*",
+      "package.json",
+      "!data/vault/**/*"
+    ],
+    "win": {
+      "icon": "public/img/logo-nobg.png",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
+  "author": "Thanaphon Phetsuwan",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^26.18.0"
+  }
+}

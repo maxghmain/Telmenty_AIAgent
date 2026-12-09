@@ -1,0 +1,488 @@
+// Service Layer: เชื่อมต่อ Telment Cloud Server (Login, 1-Key Gate, AI Proxy, Local AI Worker Pull, Role-Based Masking)
+// บันทึก Session Token เข้ารหัสผ่าน Electron safeStorage ลงใน ~/.telmenty (2 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+function isPrivilegedRole(role) {
+  const r = String(role || '').toUpperCase().trim();
+  return r === 'ADMIN' || r === 'SUPERADMIN';
+}
+
+function normalizeServerUrl(url) {
+  const clean = String(url || 'https://telment-platform.pages.dev').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(clean)) {
+    throw new Error('Server URL ต้องขึ้นต้นด้วย http:// หรือ https://');
+  }
+  return clean;
+}
+
+function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
+  const authFile = path.join(dataRoot, 'cloud-auth.enc.json');
+  const deviceFile = path.join(dataRoot, 'device-id.json');
+  let cachedDevice = null;
+  let state = {
+    serverUrl: 'https://telment-platform.pages.dev',
+    token: '',
+    expiresAt: 0,
+    user: null,
+    hasSubmittedKey: false,
+    ownKeys: [],
+    poolKeys: [],
+    localWorkerEnabled: false,
+    lastProxyTelemetry: null,
+    revokedReason: ''
+  };
+
+  async function getDeviceIdentity() {
+    if (cachedDevice) return cachedDevice;
+    try {
+      const raw = await fs.readFile(deviceFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed?.deviceId) {
+        cachedDevice = { deviceId: String(parsed.deviceId), deviceName: os.hostname() || 'Desktop' };
+        return cachedDevice;
+      }
+    } catch {
+      // สร้าง deviceId ประจำเครื่องครั้งแรก
+    }
+    const created = { deviceId: crypto.randomUUID(), deviceName: os.hostname() || 'Desktop' };
+    await fs.mkdir(dataRoot, { recursive: true });
+    await fs.writeFile(deviceFile, JSON.stringify(created, null, 2), 'utf8').catch(() => {});
+    cachedDevice = created;
+    return created;
+  }
+
+  function encryptToken(plain) {
+    if (!plain) return '';
+    if (safeStorage?.isEncryptionAvailable?.()) {
+      return `safe:${safeStorage.encryptString(plain).toString('base64')}`;
+    }
+    return `b64:${Buffer.from(plain, 'utf8').toString('base64')}`;
+  }
+
+  function decryptToken(stored) {
+    if (!stored) return '';
+    if (stored.startsWith('safe:') && safeStorage?.isEncryptionAvailable?.()) {
+      return safeStorage.decryptString(Buffer.from(stored.slice(5), 'base64'));
+    }
+    if (stored.startsWith('b64:')) {
+      return Buffer.from(stored.slice(4), 'base64').toString('utf8');
+    }
+    return '';
+  }
+
+  async function save() {
+    const payload = {
+      serverUrl: state.serverUrl,
+      tokenEnc: encryptToken(state.token),
+      expiresAt: state.expiresAt,
+      user: state.user,
+      hasSubmittedKey: state.hasSubmittedKey,
+      ownKeys: state.ownKeys,
+      poolKeys: state.poolKeys,
+      localWorkerEnabled: state.localWorkerEnabled
+    };
+    await fs.mkdir(dataRoot, { recursive: true });
+    await fs.writeFile(authFile, JSON.stringify(payload, null, 2), 'utf8');
+  }
+
+  async function load() {
+    try {
+      const raw = await fs.readFile(authFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      const token = decryptToken(parsed.tokenEnc || '');
+      // คง Token และ User ไว้เสมอแม้ expiresAt ผ่านไปแล้ว (เช่น หลัง Sleep/เปิดเครื่องใหม่) เพื่อให้ Heartbeat ต่ออายุอัตโนมัติได้ (9 ธ.ค. 2026) [RULE-17]
+      const hasSession = Boolean(token && parsed.user?.id);
+      state = {
+        serverUrl: parsed.serverUrl || 'https://telment-platform.pages.dev',
+        token: hasSession ? token : '',
+        expiresAt: hasSession ? Number(parsed.expiresAt || 0) : 0,
+        user: hasSession ? parsed.user : null,
+        hasSubmittedKey: Boolean(hasSession && parsed.hasSubmittedKey),
+        ownKeys: hasSession && Array.isArray(parsed.ownKeys) ? parsed.ownKeys : [],
+        poolKeys: hasSession && Array.isArray(parsed.poolKeys) ? parsed.poolKeys : [],
+        localWorkerEnabled: Boolean(parsed.localWorkerEnabled),
+        lastProxyTelemetry: null,
+        revokedReason: ''
+      };
+    } catch {
+      // ยังไม่เคย Login
+    }
+    return getPublicState();
+  }
+
+  function getPublicState() {
+    const hasToken = Boolean(state.token && state.user?.id);
+    const loggedIn = Boolean(hasToken && state.expiresAt > Date.now());
+    const role = String(state.user?.role || 'USER').toUpperCase();
+    const privileged = isPrivilegedRole(role);
+    const unlocked = loggedIn && (state.hasSubmittedKey || state.localWorkerEnabled || privileged);
+    return {
+      hasToken,
+      loggedIn,
+      unlocked,
+      serverUrl: state.serverUrl,
+      user: loggedIn ? state.user : null,
+      role: loggedIn ? role : 'GUEST',
+      isPrivileged: privileged,
+      hasSubmittedKey: Boolean(state.hasSubmittedKey),
+      ownKeys: Array.isArray(state.ownKeys) ? state.ownKeys : [],
+      // เฉพาะ ADMIN / SUPERADMIN เท่านั้นที่เห็น API Key ทั้งหมดใน Pool ส่วนกลาง (2 ธ.ค. ผู้ใช้สั่ง)
+      poolKeys: privileged && Array.isArray(state.poolKeys) ? state.poolKeys : [],
+      localWorkerEnabled: Boolean(state.localWorkerEnabled),
+      revokedReason: state.revokedReason || '',
+      // เฉพาะ ADMIN / SUPERADMIN เท่านั้นที่เห็นว่า Proxy ใช้ Key/Provider/Model ใด
+      lastProxyTelemetry: privileged ? state.lastProxyTelemetry : null
+    };
+  }
+
+  async function apiFetch(routePath, { method = 'GET', body = null, skipRevokeOn401 = false } = {}) {
+    const url = `${normalizeServerUrl(state.serverUrl)}${routePath}`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const resp = await fetch(url, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+
+    // ต่ออายุ Session อัตโนมัติ (Sliding Expiration) เมื่อ Server ยืนยันว่า Token ยังใช้งานได้ (9 ธ.ค. 2026)
+    if (resp.ok && data?.ok && state.token) {
+      const nextExp = Number(data.expiresAt || 0);
+      if (routePath === '/api/agent/auth/me') {
+        const refreshedExp = Math.max(nextExp, Date.now() + 12 * 3600_000);
+        const expChanged = refreshedExp > state.expiresAt || state.expiresAt <= Date.now();
+        state.expiresAt = refreshedExp;
+        state.revokedReason = '';
+        if (typeof data.hasSubmittedKey === 'boolean') state.hasSubmittedKey = data.hasSubmittedKey;
+        if (Array.isArray(data.ownKeys)) state.ownKeys = data.ownKeys;
+        if (Array.isArray(data.poolKeys)) state.poolKeys = data.poolKeys;
+        if (expChanged) await save().catch(() => {});
+      } else if (nextExp > state.expiresAt) {
+        state.expiresAt = nextExp;
+        await save().catch(() => {});
+      }
+    }
+
+    if (resp.status === 401 && state.token && !skipRevokeOn401) {
+      // ยืนยันกับ /api/agent/auth/me เฉพาะกรณี 401/403 จริงเท่านั้น ห้าม Revoke จาก Error 429/5xx ชั่วคราว (9 ธ.ค. 2026)
+      const isHardAuthReject = (resObj) => {
+        if (!resObj || resObj.ok) return false;
+        const st = Number(resObj._httpStatus || 0);
+        if (st === 401 || st === 403) return true;
+        return ['SESSION_REVOKED', 'INVALID_TOKEN', 'UNAUTHORIZED', 'TELMENTY_ACCESS_DENIED'].includes(String(resObj.code || '').toUpperCase());
+      };
+      let confirmedRevoked = false;
+      try {
+        if (routePath !== '/api/agent/auth/me') {
+          const check = await apiFetch('/api/agent/auth/me', { skipRevokeOn401: true });
+          confirmedRevoked = isHardAuthReject(check);
+        } else {
+          await new Promise((r) => setTimeout(r, 800));
+          const recheck = await apiFetch('/api/agent/auth/me', { skipRevokeOn401: true });
+          confirmedRevoked = isHardAuthReject(recheck);
+        }
+      } catch {
+        confirmedRevoked = false; // หากเน็ตสะดุดชั่วคราว อย่าเพิ่งล้าง Token ทิ้ง
+      }
+
+      if (confirmedRevoked) {
+        state.token = '';
+        state.user = null;
+        state.expiresAt = 0;
+        state.revokedReason = data?.error || 'Session หมดอายุหรือถูกเชื่อมต่อจากเครื่องอื่นแล้ว';
+        await save().catch(() => {});
+        if (typeof onSessionRevoked === 'function') {
+          onSessionRevoked(state.revokedReason, getPublicState());
+        }
+      }
+    }
+    if (skipRevokeOn401 && data && typeof data === 'object') {
+      data._httpStatus = resp.status;
+    }
+    return data;
+  }
+
+  async function login({ serverUrl, username, password }) {
+    state.serverUrl = normalizeServerUrl(serverUrl || state.serverUrl);
+    const dev = await getDeviceIdentity();
+    const data = await apiFetch('/api/agent/auth/login', {
+      method: 'POST',
+      body: { username, password, deviceId: dev.deviceId, deviceName: dev.deviceName }
+    });
+    if (!data?.ok) return data;
+    state.token = String(data.token || '');
+    state.expiresAt = Number(data.expiresAt || 0);
+    state.user = data.user || null;
+    state.hasSubmittedKey = Boolean(data.hasSubmittedKey);
+    state.ownKeys = Array.isArray(data.ownKeys) ? data.ownKeys : [];
+    state.poolKeys = Array.isArray(data.poolKeys) ? data.poolKeys : [];
+    state.lastProxyTelemetry = null;
+    state.revokedReason = '';
+    await save();
+    return { ok: true, state: getPublicState() };
+  }
+
+  async function logout() {
+    state.token = '';
+    state.expiresAt = 0;
+    state.user = null;
+    state.hasSubmittedKey = false;
+    state.ownKeys = [];
+    state.poolKeys = [];
+    state.lastProxyTelemetry = null;
+    await save();
+    return { ok: true, state: getPublicState() };
+  }
+
+  async function listKeys() {
+    if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+    const data = await apiFetch('/api/agent/keys');
+    if (data?.ok) {
+      state.hasSubmittedKey = Boolean(data.hasSubmittedKey);
+      state.ownKeys = Array.isArray(data.ownKeys) ? data.ownKeys : [];
+      state.poolKeys = Array.isArray(data.poolKeys) ? data.poolKeys : [];
+      await save().catch(() => {});
+    }
+    return { ...data, state: getPublicState() };
+  }
+
+  async function submitKey({ providerId, modelId, apiKey }) {
+    if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+    const data = await apiFetch('/api/agent/keys', {
+      method: 'POST',
+      body: { providerId, modelId, apiKey }
+    });
+    if (data?.ok) {
+      state.hasSubmittedKey = Boolean(data.hasSubmittedKey);
+      state.ownKeys = Array.isArray(data.ownKeys) ? data.ownKeys : [];
+      state.poolKeys = Array.isArray(data.poolKeys) ? data.poolKeys : [];
+      await save().catch(() => {});
+    }
+    return { ...data, state: getPublicState() };
+  }
+
+  async function deleteKey(keyId) {
+    if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+    const data = await apiFetch('/api/agent/keys', {
+      method: 'DELETE',
+      body: { keyId }
+    });
+    if (data?.ok) {
+      state.hasSubmittedKey = Boolean(data.hasSubmittedKey);
+      state.ownKeys = Array.isArray(data.ownKeys) ? data.ownKeys : [];
+      state.poolKeys = Array.isArray(data.poolKeys) ? data.poolKeys : [];
+      await save().catch(() => {});
+    }
+    return { ...data, state: getPublicState() };
+  }
+
+  async function setLocalWorkerEnabled(enabled) {
+    state.localWorkerEnabled = Boolean(enabled);
+    await save();
+    return { ok: true, state: getPublicState() };
+  }
+
+  async function callAiProxy({ messages, systemPrompt = '', purpose = 'AGENT_CHAT' }) {
+    if (!state.token) return { ok: false, error: 'ยังไม่ได้ Login เข้าสู่ Telment Cloud' };
+    const data = await apiFetch('/api/agent/ai/proxy', {
+      method: 'POST',
+      body: {
+        messages,
+        systemPrompt,
+        purpose,
+        hasLocalWorker: state.localWorkerEnabled
+      }
+    });
+    if (data?.ok && isPrivilegedRole(state.user?.role) && data.telemetry) {
+      state.lastProxyTelemetry = { ...data.telemetry, purpose, at: new Date().toISOString() };
+    }
+    return data;
+  }
+
+  async function pollAndRunLocalWorkerOnce(localAiRunner) {
+    if (!state.token || !state.localWorkerEnabled || typeof localAiRunner !== 'function') return null;
+    const pollRes = await apiFetch('/api/agent/local-worker/poll', { method: 'POST', body: {} }).catch(() => null);
+    if (!pollRes?.ok || !pollRes?.job) return null;
+    const job = pollRes.job;
+    try {
+      const output = await localAiRunner(job.payload);
+      await apiFetch('/api/agent/local-worker/complete', {
+        method: 'POST',
+        body: { jobId: job.id, ok: true, result: { content: output } }
+      }).catch(() => {});
+      return { ok: true, jobId: job.id };
+    } catch (err) {
+      await apiFetch('/api/agent/local-worker/complete', {
+        method: 'POST',
+        body: { jobId: job.id, ok: false, result: { error: err?.message || String(err) } }
+      }).catch(() => {});
+      return { ok: false, jobId: job.id };
+    }
+  }
+
+  async function loginViaWebBrowser({ serverUrl, openExternalFn, onStateChanged } = {}) {
+    state.serverUrl = normalizeServerUrl(serverUrl || state.serverUrl);
+    const nonce = crypto.randomBytes(16).toString('hex');
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try { srv.close(); } catch {}
+        resolve(res);
+      };
+
+      const srv = http.createServer(async (req, res) => {
+        try {
+          const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          if (reqUrl.pathname !== '/callback') {
+            res.writeHead(404);
+            res.end('Not found');
+            return;
+          }
+          const code = String(reqUrl.searchParams.get('code') || '').trim();
+          const retState = String(reqUrl.searchParams.get('state') || '').trim();
+          if (!code || retState !== nonce) {
+            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<h2>Invalid login state</h2>');
+            finish({ ok: false, error: 'State ไม่ตรงกัน (CSRF Check Failed)' });
+            return;
+          }
+          const dev = await getDeviceIdentity();
+          const exRes = await apiFetch('/api/agent/auth/exchange', {
+            method: 'POST',
+            body: { code, state: retState, deviceId: dev.deviceId, deviceName: dev.deviceName }
+          });
+          if (!exRes?.ok) {
+            res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(`<h2>Login failed</h2><p>${String(exRes?.error || '')}</p>`);
+            finish({ ok: false, error: exRes?.error || 'Exchange code failed' });
+            return;
+          }
+          state.token = String(exRes.token || '');
+          state.expiresAt = Number(exRes.expiresAt || 0);
+          state.user = exRes.user || null;
+          state.hasSubmittedKey = Boolean(exRes.hasSubmittedKey);
+          state.ownKeys = Array.isArray(exRes.ownKeys) ? exRes.ownKeys : [];
+          state.poolKeys = Array.isArray(exRes.poolKeys) ? exRes.poolKeys : [];
+          state.lastProxyTelemetry = null;
+          await save();
+          const pub = getPublicState();
+          if (typeof onStateChanged === 'function') onStateChanged(pub);
+
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;height:100vh;margin:0;"><div style="text-align:center;"><h2>✅ เข้าสู่ระบบ Telmenty Agent AI สำเร็จ</h2><p>คุณสามารถปิดหน้าต่างนี้และกลับไปใช้งานโปรแกรมได้เลย</p></div></body></html>');
+          finish({ ok: true, state: pub });
+        } catch (err) {
+          res.writeHead(500);
+          res.end('Internal Error');
+          finish({ ok: false, error: err?.message || 'Web callback error' });
+        }
+      });
+
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = addr && typeof addr === 'object' ? addr.port : 0;
+        if (!port) {
+          finish({ ok: false, error: 'ไม่สามารถเปิด Local Callback Port ได้' });
+          return;
+        }
+        const authUrl = `${state.serverUrl}/auth/desktop-callback?desktop_port=${port}&state=${encodeURIComponent(nonce)}`;
+        if (typeof openExternalFn === 'function') {
+          openExternalFn(authUrl);
+        }
+        timer = setTimeout(() => {
+          finish({ ok: false, error: 'หมดเวลารอการ Login ผ่านเว็บ (Timeout 3 นาที)' });
+        }, 180_000);
+      });
+
+      srv.on('error', (err) => {
+        finish({ ok: false, error: err?.message || 'Loopback server error' });
+      });
+    });
+  }
+
+  let heartbeatInFlight = null;
+  async function refreshSessionHeartbeat() {
+    if (!state.token) return null;
+    if (heartbeatInFlight) return heartbeatInFlight;
+    heartbeatInFlight = apiFetch('/api/agent/auth/me').finally(() => {
+      heartbeatInFlight = null;
+    });
+    return heartbeatInFlight;
+  }
+
+  async function fetchBrain() {
+    if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+    return apiFetch('/api/agent/brain');
+  }
+
+  async function recordBrainOutcome({ marketId, planId, sessionWindow = 'GLOBAL', pnlUsd = 0, closedMs = Date.now() }) {
+    if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+    return apiFetch('/api/agent/brain', {
+      method: 'POST',
+      body: { action: 'record', marketId, planId, sessionWindow, pnlUsd, closedMs }
+    });
+  }
+
+  async function seedBrain(buckets) {
+    if (!state.token || !buckets || typeof buckets !== 'object') return { ok: false };
+    return apiFetch('/api/agent/brain', {
+      method: 'POST',
+      body: { action: 'seed', buckets }
+    });
+  }
+
+  /**
+   * บันทึกประวัติทุก Order (แพ้/ชนะ) ลง Cloud D1 แยกตามคู่เงิน พร้อม Score และหลักการที่ใช้ (7 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async function recordTradeOrder(order) {
+    if (!state.token || !order || !order.marketId) return { ok: false };
+    const dev = await getDeviceIdentity().catch(() => ({ deviceId: '' }));
+    return apiFetch('/api/agent/trades', {
+      method: 'POST',
+      body: { ...order, deviceId: dev.deviceId || '' }
+    });
+  }
+
+  async function listTradeOrders({ marketId = '', limit = 200 } = {}) {
+    if (!state.token) return { ok: false, orders: [], byMarket: {} };
+    const q = new URLSearchParams();
+    if (marketId) q.set('marketId', String(marketId).toUpperCase());
+    q.set('limit', String(limit));
+    return apiFetch(`/api/agent/trades?${q.toString()}`);
+  }
+
+  return {
+    load,
+    getPublicState,
+    login,
+    loginViaWebBrowser,
+    refreshSessionHeartbeat,
+    logout,
+    listKeys,
+    submitKey,
+    deleteKey,
+    fetchBrain,
+    recordBrainOutcome,
+    seedBrain,
+    recordTradeOrder,
+    listTradeOrders,
+    setLocalWorkerEnabled,
+    callAiProxy,
+    pollAndRunLocalWorkerOnce
+  };
+}
+
+module.exports = {
+  createCloudClient,
+  isPrivilegedRole
+};

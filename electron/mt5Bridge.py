@@ -1,0 +1,817 @@
+# -*- coding: utf-8 -*-
+"""
+============================================================================
+สะพานเชื่อมต่อ Exness MT5 แบบ Headless ผ่าน Python (electron/mt5Bridge.py)
+============================================================================
+บริบททางธุรกิจ:
+  - รับคำสั่ง JSON ผ่าน stdin จาก Electron Main Process (mt5Bridge.cjs)
+    เพื่อส่งออเดอร์ BUY/SELL/SL/TP และตรวจสอบสถานะพอร์ต Exness MT5
+    โดยผู้ใช้ไม่จำเป็นต้องเปิดหน้าจอ UI ของ MT5 ค้างไว้ (ย่อลง Tray ได้)
+  - รองรับการจับคู่ชื่อ Symbol ของ Exness อัตโนมัติ (เช่น XAUUSDm / XAUUSD, USDJPYm / USDJPY)
+  - หากยังไม่ได้ติดตั้งแพ็กเกจ MetaTrader5 หรือยังไม่ได้เปิด MT5 จะคืน JSON แจ้งสถานะชัดเจน
+
+ประวัติการพัฒนา (Change Log):
+  - 2026-11-30 | Thanaphon Phetsuwan | สร้าง Exness MT5 Python Bridge (v2.33.0)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+
+def _ensure_utf8_stdio() -> None:
+    """บังคับ stdin/stdout เป็น UTF-8 เพื่อไม่ให้ภาษาไทยหรือข้อความ Error เพี้ยนบน Windows (RULE-8)"""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+
+def _get_mt5_pids() -> set[int]:
+    """ค้นหา PID ของ Process MetaTrader 5 (terminal64.exe) ทั้งหมดบน Windows (1 ธ.ค. ผู้ใช้สั่ง)"""
+    pids: set[int] = set()
+    if sys.platform != "win32":
+        return pids
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == -1:
+            return pids
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                exe = str(entry.szExeFile or "").lower()
+                if exe in ("terminal64.exe", "terminal.exe", "metatrader64.exe"):
+                    pids.add(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+    except Exception:
+        pass
+    return pids
+
+
+def _hide_mt5_windows() -> int:
+    """บังคับซ่อนหน้าต่าง MetaTrader 5 (SW_HIDE = 0) ตาม PID และ Class เพื่อไม่ให้เด้งโชว์บนหน้าจอ (1 ธ.ค. อัปเกรด)"""
+    if sys.platform != "win32":
+        return 0
+    hidden_count = 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        mt5_pids = _get_mt5_pids()
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal hidden_count
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            matched = int(pid_val.value) in mt5_pids
+            if not matched:
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, buf, 256)
+                cls_name = buf.value or ""
+                title_buf = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title_buf, 512)
+                title = title_buf.value or ""
+                matched = (
+                    "MetaQuotes::MetaTrader" in cls_name
+                    or "MetaTrader 5" in title
+                    or ("Exness" in title and "MetaTrader" in title)
+                )
+            if matched:
+                user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                user32.SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                hidden_count += 1
+            return True
+
+        user32.EnumWindows(enum_proc(_cb), 0)
+    except Exception:
+        pass
+    return hidden_count
+
+
+_last_algo_enable_attempt_ts: float = 0.0
+_last_zombie_kill_ts: float = 0.0
+
+
+def _kill_zombie_mt5_pids(pids: set[int]) -> int:
+    """ปิดเฉพาะ PID ของ terminal64.exe ที่ค้างไม่ตอบ IPC ด้วย Win32 TerminateProcess (ไม่ผ่าน Shell) (4 ธ.ค. ผู้ใช้สั่ง)"""
+    if sys.platform != "win32" or not pids:
+        return 0
+    killed = 0
+    try:
+        import ctypes
+        PROCESS_TERMINATE = 0x0001
+        kernel32 = ctypes.windll.kernel32
+        for pid in pids:
+            if pid <= 0:
+                continue
+            handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if handle:
+                try:
+                    if kernel32.TerminateProcess(handle, 1):
+                        killed += 1
+                finally:
+                    kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return killed
+
+
+def _enable_algo_trading_via_win32(mt5: Any) -> bool:
+    """เปิดปุ่ม Algo Trading บน MT5 ที่ซ่อนอยู่เบื้องหลังอัตโนมัติด้วย WM_COMMAND 32851 (1 ธ.ค. ผู้ใช้สั่ง)"""
+    global _last_algo_enable_attempt_ts
+    term_info = mt5.terminal_info()
+    if term_info is not None and bool(getattr(term_info, "trade_allowed", False)):
+        return True
+    if sys.platform != "win32":
+        return False
+    # หน่วงเวลาขั้นต่ำ 10 วินาทีต่อการพยายามเปิดปุ่ม Algo Trading เพื่อไม่ให้วน Sleep 0.35s ทุกคำสั่ง Daemon (3 ธ.ค. แก้ Timeout VPS)
+    now_ts = time.monotonic()
+    if now_ts - _last_algo_enable_attempt_ts < 10.0:
+        return False
+    _last_algo_enable_attempt_ts = now_ts
+    hdesk = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        WM_COMMAND = 0x0111
+        CMD_ALGO_TRADING = 32851
+        mt5_pids = set(_get_mt5_pids())
+        targets: List[int] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def _collect_cb(hwnd: int, _lparam: int) -> bool:
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            if "MetaQuotes::MetaTrader::5" in (buf.value or ""):
+                if not mt5_pids:
+                    targets.append(hwnd)
+                else:
+                    pid_val = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+                    if int(pid_val.value) in mt5_pids:
+                        targets.append(hwnd)
+            return True
+
+        user32.EnumWindows(_collect_cb, 0)
+
+        for hwnd in dict.fromkeys(targets):
+            user32.PostMessageW(hwnd, WM_COMMAND, CMD_ALGO_TRADING, 0)
+            time.sleep(0.35)
+            ti = mt5.terminal_info()
+            if ti is not None and bool(getattr(ti, "trade_allowed", False)):
+                return True
+    except Exception:
+        pass
+    finally:
+        if hdesk:
+            try:
+                import ctypes
+                ctypes.windll.user32.CloseDesktop(hdesk)
+            except Exception:
+                pass
+    ti = mt5.terminal_info()
+    return bool(getattr(ti, "trade_allowed", False)) if ti is not None else False
+
+
+def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
+    """เปิด terminal64.exe แบบ Minimized+Hide บน Desktop ปกติ เพื่อให้ MetaTrader5 Python IPC เชื่อมต่อบน Windows Server/RDP ได้ (3 ธ.ค. แก้ TIMEOUT_KILL)"""
+    if not terminal_path:
+        return {"ok": False, "error": "ไม่พบ path ของ terminal64.exe"}
+    if _get_mt5_pids():
+        _hide_mt5_windows()
+        return {"ok": True, "alreadyRunning": True, "mode": "hidden_existing"}
+    if sys.platform != "win32":
+        return {"ok": False, "error": "รองรับเฉพาะ Windows"}
+    try:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: ไม่แย่ง Focus และไม่ค้าง Desktop แยก
+        proc = subprocess.Popen(
+            [terminal_path],
+            startupinfo=si,
+            creationflags=0x00000008,  # DETACHED_PROCESS
+            close_fds=True,
+        )
+        _hide_mt5_windows()
+        return {"ok": True, "pid": int(proc.pid), "mode": "minimized_hidden"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _extract_broker_cap(sym_info: Any, tick: Any) -> Dict[str, Any]:
+    """คำนวณ Broker Cap (Stops Level, Freeze Level, Spread, Volume Step) เพื่อกัน Invalid Stops / ติด Cap (2 ธ.ค. ผู้ใช้สั่ง)"""
+    digits = int(getattr(sym_info, "digits", 2) or 2)
+    point = float(getattr(sym_info, "point", 0.01) or 0.01)
+    stops_pts = int(getattr(sym_info, "trade_stops_level", 0) or 0)
+    freeze_pts = int(getattr(sym_info, "trade_freeze_level", 0) or 0)
+    spread = max(0.0, float(tick.ask) - float(tick.bid)) if tick else 0.0
+    cap_pts = max(stops_pts, freeze_pts)
+    min_stop_dist = round(max((cap_pts * point) + spread * 1.5, point * 50), digits)
+    return {
+        "digits": digits,
+        "point": point,
+        "stopsLevelPts": stops_pts,
+        "freezeLevelPts": freeze_pts,
+        "spread": round(spread, digits),
+        "minStopDist": min_stop_dist,
+        "volumeMin": float(getattr(sym_info, "volume_min", 0.01) or 0.01),
+        "volumeMax": float(getattr(sym_info, "volume_max", 100.0) or 100.0),
+        "volumeStep": float(getattr(sym_info, "volume_step", 0.01) or 0.01),
+    }
+
+
+def _resolve_exness_symbol(mt5: Any, base_symbol: str, is_cent: bool = False) -> Optional[str]:
+    """ค้นหาชื่อ Symbol ที่โบรกเกอร์ Exness เปิดให้เทรดจริง (บัญชี Cent มักลงท้ายด้วย c เช่น XAUUSDc)"""
+    clean = str(base_symbol or "").upper().strip()
+    candidates: List[str] = (
+        [f"{clean}c", clean, f"{clean}m", f"{clean}.r"]
+        if is_cent
+        else [clean, f"{clean}m", f"{clean}c", f"{clean}.r"]
+    )
+    for sym in candidates:
+        info = mt5.symbol_info(sym)
+        if info is not None:
+            if not info.visible:
+                mt5.symbol_select(sym, True)
+            return sym
+    return None
+
+
+def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[str, Any]:
+    """ประมวลผลคำสั่งจาก Main Process และคืนผลลัพธ์แบบ JSON เสมอ"""
+    action = str(payload.get("action", "ping"))
+    if action == "hide_mt5":
+        hidden = _hide_mt5_windows()
+        return {"ok": True, "hiddenCount": hidden}
+    if action == "launch_hidden":
+        return _launch_mt5_on_hidden_desktop(str(payload.get("path", "") or "").strip())
+    try:
+        import MetaTrader5 as mt5  # type: ignore
+    except ImportError:
+        return {
+            "ok": False,
+            "code": "MT5_PKG_MISSING",
+            "error": "ยังไม่ได้ติดตั้งแพ็กเกจ MetaTrader5 ใน Python (กดปุ่มติดตั้งอัตโนมัติใน Telmenty ได้เลย)",
+        }
+
+    init_kwargs: Dict[str, Any] = {}
+    mt5_path = str(payload.get("path", "") or "").strip()
+    mt5_login = payload.get("login")
+    mt5_password = str(payload.get("password", "") or "")
+    mt5_server = str(payload.get("server", "") or "").strip()
+    allow_launch = bool(payload.get("allowLaunch", True))
+    has_credentials = bool(mt5_login and str(mt5_login).strip().isdigit() and mt5_password)
+    if mt5_path and (has_credentials or action != "ping" or allow_launch or bool(_get_mt5_pids())):
+        init_kwargs["path"] = mt5_path
+    if mt5_login and str(mt5_login).strip().isdigit():
+        init_kwargs["login"] = int(str(mt5_login).strip())
+    if mt5_password:
+        init_kwargs["password"] = mt5_password
+    if mt5_server:
+        init_kwargs["server"] = mt5_server
+    # กำหนด timeout 10 วินาทีต่อรอบ (สูงสุด 3 รอบ = ~30s) เพื่อรอ MT5 Cold-Start บนเครื่องใหม่โดยไม่โดน Node TIMEOUT_KILL (3 ธ.ค. แก้ Bug ข้ามเครื่อง)
+    init_kwargs["timeout"] = 10000
+
+    # ในโหมด --daemon ถ้า MT5 เชื่อมต่อบัญชีเดิม (login/server ตรงกัน) และ terminal_info().connected ยังเป็น True จึงจะข้าม initialize (3 ธ.ค. แก้หลุดแล้วไม่ต่อใหม่)
+    already_connected = False
+    term_info = mt5.terminal_info() if keep_alive else None
+    if keep_alive and term_info is not None and bool(getattr(term_info, "connected", False)):
+        if not has_credentials:
+            already_connected = True
+        else:
+            cur_acc = mt5.account_info()
+            if cur_acc is not None and int(getattr(cur_acc, "login", 0) or 0) == int(str(mt5_login).strip()):
+                cur_server = str(getattr(cur_acc, "server", "") or "").strip().lower()
+                if not mt5_server or cur_server == mt5_server.lower():
+                    already_connected = True
+    if not already_connected:
+        just_launched = False
+        if mt5_path and not _get_mt5_pids() and (has_credentials or action != "ping" or allow_launch):
+            _launch_mt5_on_hidden_desktop(mt5_path)
+            just_launched = True
+            _hide_mt5_windows()
+        initialized = False
+        max_attempts = 3 if (just_launched or has_credentials) else 2
+        if just_launched:
+            time.sleep(2.5)
+        global _last_zombie_kill_ts
+        for attempt in range(max_attempts):
+            initialized = mt5.initialize(**init_kwargs)
+            if initialized:
+                break
+            last_err = mt5.last_error()
+            err_code = int(last_err[0]) if isinstance(last_err, tuple) and len(last_err) > 0 else 0
+            # ถ้า terminal64.exe ค้างซ่อนอยู่ (PID มีแต่ Pipe ไม่ตอบ -10003/-10005 และ terminal_info เป็น None) ให้ Auto-Kill PID เก่าแล้วเปิดใหม่ 1 ครั้ง (Cooldown 60s)
+            existing_pids = _get_mt5_pids()
+            if (
+                attempt == 0
+                and allow_launch
+                and mt5_path
+                and existing_pids
+                and mt5.terminal_info() is None
+                and err_code in (-10005, -10003)
+                and (time.monotonic() - _last_zombie_kill_ts) >= 60.0
+            ):
+                _last_zombie_kill_ts = time.monotonic()
+                if _kill_zombie_mt5_pids(existing_pids) > 0:
+                    time.sleep(1.0)
+                    _launch_mt5_on_hidden_desktop(mt5_path)
+                    just_launched = True
+                    time.sleep(2.5)
+                    continue
+            # รอเฉพาะ Error ที่เกิดจาก IPC/Terminal กำลังบูต (-10005, -10003, -10001) ถ้าเป็นรหัสผิด/ไม่พบไฟล์ให้ออกทันที
+            if attempt + 1 < max_attempts and (just_launched or err_code in (-10005, -10003, -10001)):
+                time.sleep(2.0)
+            else:
+                break
+        if just_launched or not keep_alive:
+            _hide_mt5_windows()
+        if not initialized:
+            err = mt5.last_error()
+            return {
+                "ok": False,
+                "code": "MT5_NOT_RUNNING",
+                "error": f"ไม่สามารถเชื่อมต่อ/เปิด Exness MT5 ได้ (ตรวจสอบ Path, Login, Password, Server): {err}",
+            }
+
+    try:
+        trade_allowed = _enable_algo_trading_via_win32(mt5)
+
+        if action == "ping":
+            acc = mt5.account_info()
+            currency = str(acc.currency) if acc and acc.currency else "USD"
+            is_cent = currency.upper() == "USC"
+            xau = _resolve_exness_symbol(mt5, "XAUUSD", is_cent=is_cent)
+            jpy = _resolve_exness_symbol(mt5, "USDJPY", is_cent=is_cent)
+            btc = _resolve_exness_symbol(mt5, "BTCUSD", is_cent=is_cent)
+            return {
+                "ok": True,
+                "connected": True,
+                "tradeAllowed": trade_allowed,
+                "login": acc.login if acc else None,
+                "server": acc.server if acc else "",
+                "balance": float(acc.balance) if acc else 0.0,
+                "equity": float(acc.equity) if acc else 0.0,
+                "currency": currency,
+                "isCent": is_cent,
+                "symbols": {"XAUUSD": xau, "USDJPY": jpy, "BTCUSD": btc},
+            }
+
+        if action == "candles":
+            acc = mt5.account_info()
+            is_cent = bool(acc and str(acc.currency or "").upper() == "USC")
+            base_sym = str(payload.get("symbol", "XAUUSD"))
+            tf_str = str(payload.get("timeframe", "M5")).upper()
+            count = max(25, min(100000, int(payload.get("count", 60))))
+            tf_map = {
+                "M1": mt5.TIMEFRAME_M1,
+                "M5": mt5.TIMEFRAME_M5,
+                "M15": mt5.TIMEFRAME_M15,
+                "H1": mt5.TIMEFRAME_H1,
+            }
+            tf_val = tf_map.get(tf_str, mt5.TIMEFRAME_M5)
+            sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
+            if not sym:
+                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym}"}
+            rates = mt5.copy_rates_from_pos(sym, tf_val, 0, count)
+            tick = mt5.symbol_info_tick(sym)
+            if rates is None or len(rates) == 0:
+                return {"ok": False, "code": "NO_RATES", "error": f"ไม่มีข้อมูลแท่งเทียน {sym}"}
+            from datetime import datetime, timezone
+            candles: List[Dict[str, Any]] = []
+            for r in rates:
+                o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+                if o > 0 and h > 0 and l > 0 and c > 0 and h >= l:
+                    candles.append({
+                        "openTime": datetime.fromtimestamp(int(r["time"]), tz=timezone.utc).isoformat(),
+                        "open": o,
+                        "high": h,
+                        "low": l,
+                        "close": c,
+                        "volume": int(r["tick_volume"]),
+                    })
+            live_price = float(tick.bid) if tick and tick.bid > 0 else (candles[-1]["close"] if candles else 0.0)
+            return {"ok": True, "symbol": sym, "timeframe": tf_str, "livePrice": live_price, "candles": candles}
+
+        if action == "market_snapshot":
+            # ดึง Balance + Positions + แท่งเทียนทุกคู่เงินในคำสั่งเดียวเพื่อลดความหน่วง (1 ธ.ค. ผู้ใช้สั่ง)
+            acc = mt5.account_info()
+            currency = str(acc.currency) if acc and acc.currency else "USD"
+            is_cent = currency.upper() == "USC"
+            symbols_req = payload.get("symbols") or ["XAUUSD", "USDJPY", "EURUSD", "GBPUSD", "BTCUSD"]
+            tf_str = str(payload.get("timeframe", "M5")).upper()
+            count = max(25, min(350, int(payload.get("count", 300))))
+            tf_map = {"M1": mt5.TIMEFRAME_M1, "M5": mt5.TIMEFRAME_M5, "M15": mt5.TIMEFRAME_M15, "H1": mt5.TIMEFRAME_H1}
+            tf_val = tf_map.get(tf_str, mt5.TIMEFRAME_M5)
+
+            positions = mt5.positions_get() or []
+            pos_items: List[Dict[str, Any]] = [{
+                "ticket": int(p.ticket),
+                "symbol": str(p.symbol),
+                "side": "BUY" if p.type == 0 else "SELL",
+                "volume": float(p.volume),
+                "priceOpen": float(p.price_open),
+                "sl": float(p.sl),
+                "tp": float(p.tp),
+                "profit": float(p.profit),
+            } for p in positions]
+
+            from datetime import datetime, timezone
+            markets_out: Dict[str, Any] = {}
+            for base_sym in symbols_req:
+                sym = _resolve_exness_symbol(mt5, str(base_sym), is_cent=is_cent)
+                if not sym:
+                    continue
+                rates = mt5.copy_rates_from_pos(sym, tf_val, 0, count)
+                sym_info = mt5.symbol_info(sym)
+                tick = mt5.symbol_info_tick(sym)
+                if rates is None or len(rates) == 0:
+                    continue
+                c_list: List[Dict[str, Any]] = []
+                for r in rates:
+                    o, h, l, c = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])
+                    if o > 0 and h > 0 and l > 0 and c > 0 and h >= l:
+                        c_list.append({
+                            "openTime": datetime.fromtimestamp(int(r["time"]), tz=timezone.utc).isoformat(),
+                            "open": o, "high": h, "low": l, "close": c,
+                            "volume": int(r["tick_volume"]),
+                        })
+                live_p = float(tick.bid) if tick and tick.bid > 0 else (c_list[-1]["close"] if c_list else 0.0)
+                broker_cap = _extract_broker_cap(sym_info, tick) if sym_info is not None else None
+                markets_out[str(base_sym)] = {"symbol": sym, "livePrice": live_p, "candles": c_list, "brokerCap": broker_cap}
+
+            orders = mt5.orders_get() or []
+            pending_items = [{
+                "ticket": int(o.ticket),
+                "symbol": str(o.symbol),
+                "type": int(o.type),
+                "volume": float(o.volume_current),
+                "priceOpen": float(o.price_open),
+                "sl": float(o.sl),
+                "tp": float(o.tp),
+            } for o in orders]
+
+            return {
+                "ok": True,
+                "connected": True,
+                "tradeAllowed": trade_allowed,
+                "login": acc.login if acc else None,
+                "server": acc.server if acc else "",
+                "balance": float(acc.balance) if acc else 0.0,
+                "equity": float(acc.equity) if acc else 0.0,
+                "currency": currency,
+                "isCent": is_cent,
+                "positions": pos_items,
+                "pendingOrders": pending_items,
+                "markets": markets_out,
+            }
+
+        if action == "positions_get":
+            positions = mt5.positions_get() or []
+            items: List[Dict[str, Any]] = []
+            for p in positions:
+                items.append({
+                    "ticket": int(p.ticket),
+                    "symbol": str(p.symbol),
+                    "side": "BUY" if p.type == 0 else "SELL",
+                    "volume": float(p.volume),
+                    "priceOpen": float(p.price_open),
+                    "sl": float(p.sl),
+                    "tp": float(p.tp),
+                    "profit": float(p.profit),
+                })
+            return {"ok": True, "positions": items}
+
+        if action == "order_send":
+            acc = mt5.account_info()
+            is_cent = bool(acc and str(acc.currency or "").upper() == "USC")
+            base_sym = str(payload.get("symbol", "XAUUSD"))
+            side = str(payload.get("side", "BUY")).upper()
+            raw_lot = float(payload.get("lot", 0.01))
+            sl = float(payload.get("sl", 0.0))
+            tp = float(payload.get("tp", 0.0))
+
+            sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
+            if not sym:
+                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym} บน Exness MT5"}
+
+            sym_info = mt5.symbol_info(sym)
+            vol_min = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+            vol_max = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+            vol_step = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
+            steps = max(1, round(raw_lot / vol_step))
+            lot = round(min(vol_max, max(vol_min, steps * vol_step)), 2)
+
+            tick = mt5.symbol_info_tick(sym)
+            if tick is None:
+                return {"ok": False, "code": "NO_TICK", "error": f"ไม่มีราคาตลาดล่าสุดสำหรับ {sym}"}
+
+            order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+            price = float(tick.ask if side == "BUY" else tick.bid)
+            # ปรับระยะ SL/TP จากราคาเข้าจริง (Ask/Bid) ให้ผ่าน trade_stops_level + trade_freeze_level + Spread ของ Exness ป้องกัน Invalid stops / ติด CAP (2 ธ.ค.)
+            bcap = _extract_broker_cap(sym_info, tick)
+            digits = int(bcap["digits"])
+            min_stop_dist = float(bcap["minStopDist"])
+            if sl > 0:
+                req_sl_dist = abs(price - sl)
+                eff_sl_dist = max(req_sl_dist, min_stop_dist)
+                sl = round(price - eff_sl_dist if side == "BUY" else price + eff_sl_dist, digits)
+            if tp > 0:
+                req_tp_dist = abs(tp - price)
+                eff_tp_dist = max(req_tp_dist, min_stop_dist)
+                tp = round(price + eff_tp_dist if side == "BUY" else price - eff_tp_dist, digits)
+            request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": sym,
+                "volume": lot,
+                "type": order_type,
+                "price": price,
+                "sl": sl,
+                "tp": tp,
+                "deviation": 30,
+                "magic": 20261130,
+                "comment": "TelmentyAI",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_IOC,
+            }
+            res = mt5.order_send(request)
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                retcode = getattr(res, "retcode", None)
+                comment = getattr(res, "comment", "Order rejected by MT5")
+                if retcode == 10027:
+                    comment = "MT5 ปฏิเสธออเดอร์ (10027): กรุณากดเปิดปุ่ม Algo Trading (สีเขียว) ในโปรแกรม MetaTrader 5 ก่อน"
+                return {
+                    "ok": False,
+                    "code": "ORDER_REJECTED",
+                    "retcode": retcode,
+                    "error": comment,
+                }
+            return {
+                "ok": True,
+                "ticket": int(res.order),
+                "symbol": sym,
+                "side": side,
+                "lot": lot,
+                "price": float(res.price or price),
+                "sl": sl,
+                "tp": tp,
+            }
+
+        if action == "modify_position":
+            ticket = int(payload.get("ticket", 0))
+            pos_list = mt5.positions_get(ticket=ticket)
+            if not pos_list:
+                return {"ok": False, "code": "POSITION_NOT_FOUND", "error": f"ไม่พบ Ticket #{ticket}"}
+            pos = pos_list[0]
+            sym_info = mt5.symbol_info(pos.symbol)
+            tick = mt5.symbol_info_tick(pos.symbol)
+            bcap = _extract_broker_cap(sym_info, tick)
+            digits = int(bcap["digits"])
+            min_dist = float(bcap["minStopDist"])
+
+            new_sl = float(payload.get("sl", pos.sl) or pos.sl)
+            new_tp = float(payload.get("tp", pos.tp) or pos.tp)
+            is_buy = pos.type == 0
+            cur_ref = float(tick.bid if is_buy else tick.ask) if tick else float(pos.price_current)
+            if is_buy and new_sl > cur_ref - min_dist:
+                new_sl = cur_ref - min_dist
+            elif (not is_buy) and new_sl < cur_ref + min_dist:
+                new_sl = cur_ref + min_dist
+            new_sl = round(new_sl, digits)
+            new_tp = round(new_tp, digits) if new_tp > 0 else float(pos.tp)
+
+            res = mt5.order_send({
+                "action": mt5.TRADE_ACTION_SLTP,
+                "position": ticket,
+                "symbol": pos.symbol,
+                "sl": new_sl,
+                "tp": new_tp,
+            })
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                return {
+                    "ok": False,
+                    "code": "MODIFY_REJECTED",
+                    "retcode": getattr(res, "retcode", None),
+                    "error": getattr(res, "comment", "Modify SL/TP rejected"),
+                }
+            return {"ok": True, "ticket": ticket, "sl": new_sl, "tp": new_tp}
+
+        if action == "send_pending_order":
+            base_sym = str(payload.get("symbol", "XAUUSD"))
+            order_kind = str(payload.get("orderType", "BUY_LIMIT")).upper()
+            lot = float(payload.get("lot", 0.01))
+            req_price = float(payload.get("price", 0) or 0)
+            sl = float(payload.get("sl", 0) or 0)
+            tp = float(payload.get("tp", 0) or 0)
+
+            acc = mt5.account_info()
+            is_cent = bool(acc and str(acc.currency).upper() == "USC")
+            sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
+            if not sym:
+                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym}"}
+            mt5.symbol_select(sym, True)
+            sym_info = mt5.symbol_info(sym)
+            tick = mt5.symbol_info_tick(sym)
+            if not sym_info or not tick:
+                return {"ok": False, "code": "NO_TICK", "error": f"ไม่มีราคา Bid/Ask สำหรับ {sym}"}
+
+            bcap = _extract_broker_cap(sym_info, tick)
+            digits = int(bcap["digits"])
+            min_dist = float(bcap["minStopDist"])
+
+            type_map = {
+                "BUY_LIMIT": mt5.ORDER_TYPE_BUY_LIMIT,
+                "SELL_LIMIT": mt5.ORDER_TYPE_SELL_LIMIT,
+                "BUY_STOP": mt5.ORDER_TYPE_BUY_STOP,
+                "SELL_STOP": mt5.ORDER_TYPE_SELL_STOP,
+            }
+            mt5_order_type = type_map.get(order_kind, mt5.ORDER_TYPE_BUY_LIMIT)
+            is_buy = order_kind.startswith("BUY")
+            ref_price = float(tick.ask if is_buy else tick.bid)
+            if req_price <= 0:
+                req_price = ref_price
+
+            # ปรับราคา Pending Entry ให้อยู่นอกระยะ Broker Cap เสมอ (2 ธ.ค. ผู้ใช้สั่ง)
+            if order_kind == "BUY_LIMIT":
+                entry_price = min(req_price, ref_price - min_dist)
+            elif order_kind == "BUY_STOP":
+                entry_price = max(req_price, ref_price + min_dist)
+            elif order_kind == "SELL_LIMIT":
+                entry_price = max(req_price, ref_price + min_dist)
+            else:  # SELL_STOP
+                entry_price = min(req_price, ref_price - min_dist)
+            entry_price = round(entry_price, digits)
+
+            if sl > 0:
+                eff_sl = max(abs(entry_price - sl), min_dist)
+                sl = round(entry_price - eff_sl if is_buy else entry_price + eff_sl, digits)
+            if tp > 0:
+                eff_tp = max(abs(tp - entry_price), min_dist)
+                tp = round(entry_price + eff_tp if is_buy else entry_price - eff_tp, digits)
+
+            res = mt5.order_send({
+                "action": mt5.TRADE_ACTION_PENDING,
+                "symbol": sym,
+                "volume": lot,
+                "type": mt5_order_type,
+                "price": entry_price,
+                "sl": sl,
+                "tp": tp,
+                "deviation": 30,
+                "magic": 20261130,
+                "comment": "TelmentyAI_Pending",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_RETURN,
+            })
+            if res is None or res.retcode not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
+                return {
+                    "ok": False,
+                    "code": "PENDING_REJECTED",
+                    "retcode": getattr(res, "retcode", None),
+                    "error": getattr(res, "comment", "Pending order rejected"),
+                }
+            return {"ok": True, "ticket": int(res.order), "symbol": sym, "orderType": order_kind, "price": entry_price, "sl": sl, "tp": tp}
+
+        if action == "cancel_pending_order":
+            ticket = int(payload.get("ticket", 0))
+            res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": ticket})
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                return {"ok": False, "code": "CANCEL_REJECTED", "error": getattr(res, "comment", "Cancel pending rejected")}
+            return {"ok": True, "ticket": ticket}
+
+        if action == "close_position":
+            ticket = int(payload.get("ticket", 0))
+            pos_list = mt5.positions_get(ticket=ticket)
+            if not pos_list:
+                return {"ok": False, "code": "POSITION_NOT_FOUND", "error": f"ไม่พบ Ticket #{ticket}"}
+            pos = pos_list[0]
+            tick = mt5.symbol_info_tick(pos.symbol)
+            is_buy = pos.type == 0
+            close_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
+            close_price = float(tick.bid if is_buy else tick.ask)
+            res = mt5.order_send({
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": pos.symbol,
+                "volume": float(pos.volume),
+                "type": close_type,
+                "position": ticket,
+                "price": close_price,
+                "deviation": 30,
+                "magic": 20261130,
+                "comment": "TelmentyAI_Close",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_IOC,
+            })
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                return {"ok": False, "code": "CLOSE_REJECTED", "error": getattr(res, "comment", "Close rejected")}
+            return {"ok": True, "ticket": ticket, "closePrice": float(res.price or close_price)}
+
+        if action == "closed_deal_info":
+            # ดึงประวัติ Deal ที่ปิดจริงจาก MT5 เพื่อรู้ราคาปิด, กำไร/ขาดทุนจริง และสาเหตุ (SL/TP/Stop-Out/Client) (8 ธ.ค. 2026)
+            ticket = int(payload.get("ticket", 0))
+            if ticket <= 0:
+                return {"ok": False, "code": "INVALID_TICKET", "error": "Ticket ไม่ถูกต้อง"}
+            deals = mt5.history_deals_get(position=ticket)
+            if not deals:
+                return {"ok": False, "code": "DEAL_NOT_FOUND", "error": f"ไม่พบประวัติปิดของ Ticket #{ticket}"}
+            out_deal = None
+            for d in reversed(deals):
+                if getattr(d, "entry", None) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT, mt5.DEAL_ENTRY_OUT_BY):
+                    out_deal = d
+                    break
+            if out_deal is None:
+                out_deal = deals[-1]
+            reason_code = getattr(out_deal, "reason", -1)
+            reason_map = {
+                getattr(mt5, "DEAL_REASON_CLIENT", 0): "CLIENT",
+                getattr(mt5, "DEAL_REASON_MOBILE", 1): "MOBILE",
+                getattr(mt5, "DEAL_REASON_WEB", 2): "WEB",
+                getattr(mt5, "DEAL_REASON_EXPERT", 3): "EXPERT",
+                getattr(mt5, "DEAL_REASON_SL", 4): "SL",
+                getattr(mt5, "DEAL_REASON_TP", 5): "TP",
+                getattr(mt5, "DEAL_REASON_SO", 6): "STOP_OUT",
+            }
+            deal_reason = reason_map.get(reason_code, f"OTHER_{reason_code}")
+            net_profit = float(getattr(out_deal, "profit", 0.0)) + float(getattr(out_deal, "swap", 0.0)) + float(getattr(out_deal, "commission", 0.0))
+            return {
+                "ok": True,
+                "ticket": ticket,
+                "closePrice": float(getattr(out_deal, "price", 0.0)),
+                "netProfit": round(net_profit, 2),
+                "dealReason": deal_reason,
+                "comment": str(getattr(out_deal, "comment", "") or ""),
+            }
+
+        return {"ok": False, "code": "UNKNOWN_ACTION", "error": f"ไม่รู้จักคำสั่ง: {action}"}
+    finally:
+        if not keep_alive:
+            mt5.shutdown()
+
+
+def main() -> None:
+    _ensure_utf8_stdio()
+    if "--daemon" in sys.argv:
+        for line in sys.stdin:
+            raw_line = line.strip()
+            if not raw_line:
+                continue
+            try:
+                payload = json.loads(raw_line)
+                result = handle_command(payload, keep_alive=True)
+            except Exception as exc:
+                result = {"ok": False, "code": "DAEMON_ERROR", "error": str(exc)}
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        try:
+            import MetaTrader5 as mt5  # type: ignore
+            mt5.shutdown()
+        except Exception:
+            pass
+        return
+
+    raw = sys.stdin.read().strip() or "{}"
+    try:
+        payload_one: Dict[str, Any] = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(json.dumps({"ok": False, "code": "INVALID_JSON", "error": str(exc)}, ensure_ascii=False))
+        return
+    result = handle_command(payload_one, keep_alive=False)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
