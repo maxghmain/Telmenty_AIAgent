@@ -687,6 +687,25 @@
     </div>
   </div>
 
+  <!-- CUSTOM HTML MODAL: CONFIRM APP EXIT & OPTIONAL CLOSE ALL TRADES -->
+  <div id="modal-confirm-exit" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3 id="lbl-exit-title">ยืนยันการออกจากโปรแกรม</h3>
+      <p class="muted" id="lbl-exit-desc">คุณต้องการออกจากโปรแกรม Telmenty Agent AI จริงหรือไม่?</p>
+      <div id="exit-close-all-wrap" class="hidden" style="margin:12px 0; padding:10px 12px; border-radius:8px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35);">
+        <div id="lbl-exit-open-summary" style="font-size:13px; color:#fbbf24; margin-bottom:6px; font-weight:600;"></div>
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px;">
+          <input type="checkbox" id="chk-exit-close-all" />
+          <span>ปิดไม้ทั้งหมดที่เปิดค้างอยู่ก่อนออกจากโปรแกรม</span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button class="icon-btn btn-ghost" id="btn-exit-cancel" data-tip="อยู่ต่อ / Cancel">✕</button>
+        <button class="icon-btn btn-danger" id="btn-exit-confirm" data-tip="ออกจากโปรแกรม / Exit">✓</button>
+      </div>
+    </div>
+  </div>
+
   <!-- CUSTOM HTML MODAL: TELMENT CLOUD AUTH & 1-KEY GATE -->
   <div id="modal-cloud-auth" class="modal-backdrop hidden">
     <div class="modal modal-wide">

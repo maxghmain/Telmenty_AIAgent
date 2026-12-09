@@ -955,6 +955,7 @@ function evaluateBasketRiskAndClose({
   pairProfitGivebackRatio = 0.6,
   pairCutLossPct = -3.0,
   portfolioCutLossPct = -6.0,
+  portfolioProfitTargetPct = 0,
   gracePeriodMs = 20_000
 } = {}) {
   const safeBal = Math.max(10, Number(balance || 500));
@@ -970,7 +971,8 @@ function evaluateBasketRiskAndClose({
     const curPrice = Number(latestAnalyses?.[pos.marketId]?.price || entry);
     const diff = pos.side === 'BUY' ? (curPrice - entry) : (entry - curPrice);
     const units = Number(pos.units || 0);
-    const pnlUsd = Number((diff * units).toFixed(2));
+    const hasMt5Profit = pos.executionMode === 'MT5_LOCAL' && pos.mt5Profit !== undefined && pos.mt5Profit !== null && Number.isFinite(Number(pos.mt5Profit));
+    const pnlUsd = hasMt5Profit ? Number(Number(pos.mt5Profit).toFixed(2)) : Number((diff * units).toFixed(2));
     const openedMs = pos.openedAt ? Date.parse(pos.openedAt) : 0;
     const ageMs = openedMs > 0 ? (Date.now() - openedMs) : 999_999;
     const inGracePeriod = ageMs >= 0 && ageMs < Math.max(0, Number(gracePeriodMs || 0));
@@ -983,6 +985,40 @@ function evaluateBasketRiskAndClose({
   const closedMarketIds = new Set();
   const actions = [];
   const pairSummaries = {};
+
+  // Portfolio Global Profit Close (9 ธ.ค. 2026 ผู้ใช้สั่ง): เมื่อผลรวมกำไรสุทธิทั้งพอร์ต >= +1% ของ Balance ให้ปิดรวบทุกไม้ทุกคู่เงินพร้อมกันทันที
+  const totalPortfolioPct = Number(((portfolioNetPnlUsd / safeBal) * 100).toFixed(2));
+  if (portfolioProfitTargetPct > 0 && list.length > 0 && portfolioNetPnlUsd > 0 && totalPortfolioPct >= portfolioProfitTargetPct) {
+    for (const [marketId, items] of Object.entries(byMarket)) {
+      closedMarketIds.add(marketId);
+      delete nextBasketPeakByMarket[marketId];
+      for (const it of items) {
+        closeItems.push({ id: it.pos.id, marketId, exitPrice: it.exitPrice, pnlUsd: it.pnlUsd, reason: 'PORTFOLIO_PROFIT_TARGET_CLOSE' });
+      }
+      pairSummaries[marketId] = {
+        count: items.length,
+        netPnlUsd: Number(items.reduce((s, it) => s + it.pnlUsd, 0).toFixed(2)),
+        netPnlPct: Number(((items.reduce((s, it) => s + it.pnlUsd, 0) / safeBal) * 100).toFixed(2)),
+        peakPnlUsd: 0
+      };
+    }
+    actions.push({
+      type: 'PORTFOLIO_PROFIT_TARGET',
+      marketId: 'ALL',
+      reason: 'PORTFOLIO_PROFIT_TARGET_CLOSE',
+      count: closeItems.length,
+      netPnlUsd: portfolioNetPnlUsd,
+      netPnlPct: totalPortfolioPct
+    });
+    return {
+      closeItems,
+      actions,
+      nextBasketPeakByMarket,
+      portfolioNetPnlUsd,
+      portfolioNetPnlPct: totalPortfolioPct,
+      pairSummaries
+    };
+  }
 
   for (const [marketId, items] of Object.entries(byMarket)) {
     const netPnlUsd = Number(items.reduce((s, it) => s + it.pnlUsd, 0).toFixed(2));
@@ -4069,7 +4105,17 @@ class AutoTradingEngine {
       this.lastLossCooldownUntil[pos.marketId] = Date.now() + 90_000;
       if (pnlUsd < 0) {
         this.lastLossDirection[pos.marketId] = { side: pos.side, untilMs: Date.now() + 180_000 };
+        // โหมดลงตรงกันข้ามชั่วคราวหลังปิดติดลบ: แพ้ BUY -> รอบหน้าออก SELL, ถ้าแพ้ SELL -> สลับกลับ BUY (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if (!this.tempReverseByMarket) this.tempReverseByMarket = {};
+        this.tempReverseByMarket[pos.marketId] = {
+          side: pos.side === 'BUY' ? 'SELL' : 'BUY',
+          fromLossSide: pos.side,
+          at: Date.now()
+        };
       }
+    } else if (pnlUsd >= 0 && this.tempReverseByMarket?.[pos.marketId]) {
+      // ปิดกำไรแล้ว -> ยกเลิกโหมดสลับฝั่งชั่วคราว กลับสู่การวิเคราะห์ปกติ (9 ธ.ค. 2026)
+      delete this.tempReverseByMarket[pos.marketId];
     }
     // สะสม PnL รายวันและราย Session เพื่อใช้ Session Drawdown Circuit Breaker (-5% ต่อรอบการรัน) (8 ธ.ค. 2026)
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -4103,6 +4149,45 @@ class AutoTradingEngine {
     await this.saveLedger();
     this.onStateUpdate(this.getState());
     return { ok: true, closed, state: this.getState() };
+  }
+
+  /**
+   * ปิดไม้ที่เปิดอยู่และยกเลิก Pending Orders ทั้งหมด (ใช้เมื่อผู้ใช้ยืนยันปิดไม้ก่อนออกจากโปรแกรม) (9 ธ.ค. 2026)
+   */
+  async closeAllPositionsAndPending({ reason = 'USER_EXIT_CLOSE_ALL' } = {}) {
+    const mt5Auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
+    const openList = [...(this.ledger.openPositions || [])];
+    const pendingList = [...(this.ledger.pendingOrders || [])];
+    let closedCount = 0;
+    let canceledPendingCount = 0;
+
+    for (const pos of openList) {
+      if (pos.mt5Ticket && this.ledger.executionMode === 'MT5_LOCAL') {
+        await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+      const curPrice = this.ledger.latestAnalyses?.[pos.marketId]?.price || pos.entryPrice;
+      const exactPnl = (pos.executionMode === 'MT5_LOCAL' && Number.isFinite(Number(pos.mt5Profit)))
+        ? Number(pos.mt5Profit)
+        : null;
+      this.closePositionRecord(pos, curPrice, reason, { exactPnlUsd: exactPnl });
+      closedCount += 1;
+    }
+    this.ledger.openPositions = [];
+
+    for (const pd of pendingList) {
+      if (pd.mt5Ticket && this.ledger.executionMode === 'MT5_LOCAL') {
+        await cancelMt5PendingOrder(pd.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+      canceledPendingCount += 1;
+    }
+    this.ledger.pendingOrders = [];
+
+    if (closedCount > 0 || canceledPendingCount > 0) {
+      this.pushActivity('EXIT_CLOSE_ALL', 'SYSTEM', `ปิดไม้ทั้งหมดก่อนออก (${closedCount} ออเดอร์ / ยกเลิก ${canceledPendingCount} Pending)`);
+      await this.saveLedger().catch(() => {});
+      this.onStateUpdate(this.getState());
+    }
+    return { ok: true, closedCount, canceledPendingCount };
   }
 
   async setExecutionMode(mode) {
@@ -5083,6 +5168,16 @@ class AutoTradingEngine {
           analysis.reasons = [`ออกไม้ตามเทรนด์ (${trendFallback.reasonCode})`, ...(analysis.reasons || [])];
           this.pushActivity('TREND_FOLLOW_ENTRY', marketId, `ออกไม้ตามเทรนด์ตลาด (${trendFallback.reasonCode}) @ ${analysis.price}`);
         }
+        // โหมดลงตรงกันข้ามชั่วคราวหลังปิดติดลบ (9 ธ.ค. 2026 ผู้ใช้สั่ง): แพ้ BUY -> รอบหน้าออก SELL, แพ้ SELL -> สลับกลับ BUY
+        const tempRev = this.tempReverseByMarket?.[marketId] || null;
+        if (tempRev && !recoveryFlipSignal && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL') && effectiveSignal !== tempRev.side) {
+          effectiveSignal = tempRev.side;
+          analysis.signal = tempRev.side;
+          analysis.confirmedSignal = tempRev.side;
+          analysis.activePlan = 'TEMP_LOSS_REVERSE';
+          analysis.reasons = [`โหมดสลับฝั่งชั่วคราวหลังแพ้ (${tempRev.fromLossSide} → ${tempRev.side})`, ...(analysis.reasons || [])];
+          this.pushActivity('TEMP_LOSS_REVERSE_MODE', marketId, `ไม้ล่าสุดติดลบ → สลับฝั่งชั่วคราวเป็น ${tempRev.side} @ ${analysis.price}`);
+        }
         const marketMinKey = `${analysis.activePlan}_${effectiveSignal}_${Math.floor(Date.now() / 30_000)}`;
         const isMarketPlan = HYBRID_MARKET_PLANS.has(analysis.activePlan);
         const isNewSignal = forceRecalcPending || Boolean(recoveryFlipSignal) || (this.lastMarketMinuteKeys[marketId] !== marketMinKey);
@@ -5661,7 +5756,8 @@ class AutoTradingEngine {
         pairProfitArmPct: 2.5,
         pairProfitTargetPct: 4.0,
         pairCutLossPct: -8.0,
-        portfolioCutLossPct: -12.0
+        portfolioCutLossPct: -12.0,
+        portfolioProfitTargetPct: 1.0
       });
       this.basketPeakPnlByMarket = basketEval.nextBasketPeakByMarket;
       if (basketEval.closeItems.length > 0) {

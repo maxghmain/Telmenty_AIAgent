@@ -6479,3 +6479,68 @@ test('v2.158.0 Scan-Loop Crash Fix, Risk Budget per Order & Auto-Release Session
   assert.equal(released.locked, false);
   assert.equal(released.resetSession, true);
 });
+
+test('Clean App Exit + Confirm Modal, Portfolio +1% Close All & Temp Loss-Reverse Mode (v2.159.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const os = await import('node:os');
+  const req = createRequire(import.meta.url);
+  const {
+    AutoTradingEngine,
+    evaluateBasketRiskAndClose
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) Portfolio Global Profit Close (>= +1.0% ของ Balance ปิดรวบทุกไม้ทุกคู่เงินทันที)
+  const mixedPositions = [
+    { id: 'p1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3760, units: 10, openedAt: new Date().toISOString() },
+    { id: 'p2', marketId: 'USDJPY', side: 'SELL', entryPrice: 160.5, units: 100, openedAt: new Date().toISOString() }
+  ];
+  const basketWin = evaluateBasketRiskAndClose({
+    openPositions: mixedPositions,
+    latestAnalyses: { XAUUSD: { price: 3762.2 }, USDJPY: { price: 160.54 } }, // +22 - 4 = +18 (>= 1% ของ 1600 = 16)
+    balance: 1600,
+    portfolioProfitTargetPct: 1.0,
+    gracePeriodMs: 120_000
+  });
+  assert.equal(basketWin.closeItems.length, 2, 'ต้องปิดรวบทุกไม้ทั้งพอร์ตทันทีเมื่อกำไรรวม >= +1%');
+  assert.equal(basketWin.closeItems[0].reason, 'PORTFOLIO_PROFIT_TARGET_CLOSE');
+  assert.equal(basketWin.closeItems[1].reason, 'PORTFOLIO_PROFIT_TARGET_CLOSE');
+
+  // 2) Temp Reverse Mode on Loss (แพ้ BUY -> รอบหน้า SELL; แพ้ SELL -> สลับกลับ BUY; ชนะ -> ล้างโหมด) & closeAllPositionsAndPending
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-v2159-'));
+  try {
+    const eng = new AutoTradingEngine({ dataDir: tmpDir });
+    eng.closePositionRecord({ id: 'l1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10 }, 3768, 'SL_HIT');
+    assert.equal(eng.tempReverseByMarket.XAUUSD.side, 'SELL');
+    eng.closePositionRecord({ id: 'l2', marketId: 'XAUUSD', side: 'SELL', entryPrice: 3768, units: 10 }, 3770, 'SL_HIT');
+    assert.equal(eng.tempReverseByMarket.XAUUSD.side, 'BUY');
+    eng.closePositionRecord({ id: 'w1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10 }, 3775, 'TP_HIT');
+    assert.equal(eng.tempReverseByMarket.XAUUSD, undefined);
+
+    eng.ledger.openPositions = [
+      { id: 'o1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10, executionMode: 'PAPER' }
+    ];
+    eng.ledger.pendingOrders = [
+      { id: 'pd1', marketId: 'USDJPY', side: 'SELL', pendingPrice: 161.0, executionMode: 'PAPER' }
+    ];
+    eng.ledger.latestAnalyses = { XAUUSD: { price: 3772 } };
+    const exitRes = await eng.closeAllPositionsAndPending({ reason: 'USER_EXIT_CLOSE_ALL' });
+    assert.equal(exitRes.closedCount, 1);
+    assert.equal(exitRes.canceledPendingCount, 1);
+    assert.equal(eng.ledger.openPositions.length, 0);
+    assert.equal(eng.ledger.pendingOrders.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) ตรวจ Exit Cleanup & Confirm Modal ใน main.cjs, preload.cjs, index.html, app.js
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
+  assert.match(mainSrc, /chartVisionWin\.destroy\(\)/);
+  assert.match(mainSrc, /ipcMain\.handle\('app:confirmExit'/);
+  assert.match(mainSrc, /app:confirmExitRequest/);
+  const preloadSrc = fs.readFileSync(path.join(ROOT, 'electron/preload.cjs'), 'utf8');
+  assert.match(preloadSrc, /confirmAppExit/);
+  assert.match(preloadSrc, /onConfirmExitRequest/);
+  const htmlSrc = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
+  assert.match(htmlSrc, /modal-confirm-exit/);
+  assert.match(htmlSrc, /chk-exit-close-all/);
+});

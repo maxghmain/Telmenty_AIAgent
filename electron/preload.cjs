@@ -17,6 +17,13 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:maximizeToggle'),
   closeWindow: () => ipcRenderer.invoke('window:close'),
+  confirmAppExit: (payload) => ipcRenderer.invoke('app:confirmExit', payload),
+  onConfirmExitRequest: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('app:confirmExitRequest', handler);
+    return () => ipcRenderer.removeListener('app:confirmExitRequest', handler);
+  },
 
   // 1. Native Windows File & Directory Dialogs
   selectFile: (options) => ipcRenderer.invoke('dialog:selectFile', options),

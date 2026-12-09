@@ -576,6 +576,34 @@ function maskKey(plain) {
 // ============================================================================
 // สร้างหน้าต่างหลักพร้อม Security Hardening (RULE-5, RULE-9, Section 5.1)
 // ============================================================================
+let mainWindowRef = null;
+let allowAppQuit = false;
+const appTimers = [];
+
+function cleanupAllWindowsAndTimers() {
+  for (const t of appTimers) {
+    try { clearInterval(t); } catch { /* ignore */ }
+  }
+  appTimers.length = 0;
+  try {
+    if (tradingEngine && typeof tradingEngine.stopLoop === 'function') {
+      tradingEngine.stopLoop();
+    }
+  } catch { /* ignore */ }
+  try { stopMt5Daemon('APP_QUIT'); } catch { /* ignore */ }
+  for (const id of backgroundServices.keys()) {
+    stopBackgroundService(id);
+  }
+  if (webTesterWin && !webTesterWin.isDestroyed()) {
+    webTesterWin.destroy();
+    webTesterWin = null;
+  }
+  if (chartVisionWin && !chartVisionWin.isDestroyed()) {
+    chartVisionWin.destroy();
+    chartVisionWin = null;
+  }
+}
+
 function createMainWindow() {
   Menu.setApplicationMenu(null);
   const win = new BrowserWindow({
@@ -596,6 +624,19 @@ function createMainWindow() {
       webSecurity: true,
       allowRunningInsecureContent: false,
       devTools: !app.isPackaged
+    }
+  });
+  mainWindowRef = win;
+
+  // ดักคำสั่งปิดหน้าต่างหลักเพื่อให้แสดง Popup ยืนยันและปิด Process ใน Task Manager 100% (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+  win.on('close', (event) => {
+    if (allowAppQuit) return;
+    event.preventDefault();
+    const st = tradingEngine ? tradingEngine.getState() : { openPositions: [], pendingOrders: [] };
+    const openCount = Array.isArray(st.openPositions) ? st.openPositions.length : 0;
+    const pendingCount = Array.isArray(st.pendingOrders) ? st.pendingOrders.length : 0;
+    if (!win.isDestroyed()) {
+      win.webContents.send('app:confirmExitRequest', { openCount, pendingCount });
     }
   });
 
@@ -688,6 +729,26 @@ ipcMain.handle('window:maximizeToggle', (event) => {
 ipcMain.handle('window:close', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   win?.close();
+});
+
+ipcMain.handle('app:confirmExit', async (_event, { closeAllTrades = false } = {}) => {
+  try {
+    const eng = ensureTradingEngine();
+    eng.stopLoop();
+    if (closeAllTrades) {
+      await eng.ensureInitialized().catch(() => {});
+      await eng.closeAllPositionsAndPending({ reason: 'USER_EXIT_CLOSE_ALL' }).catch(() => {});
+    }
+  } catch { /* ignore */ }
+  allowAppQuit = true;
+  cleanupAllWindowsAndTimers();
+  if (mainWindowRef && !mainWindowRef.isDestroyed()) {
+    mainWindowRef.destroy();
+    mainWindowRef = null;
+  }
+  app.quit();
+  setTimeout(() => app.exit(0), 150).unref();
+  return { ok: true };
 });
 
 // ============================================================================
@@ -1378,19 +1439,8 @@ function stopBackgroundService(serviceId) {
 
 app.on('before-quit', () => {
   logTrace('app:before-quit', { activeServices: backgroundServices.size });
-  try {
-    if (tradingEngine && typeof tradingEngine.stopLoop === 'function') {
-      tradingEngine.stopLoop();
-    }
-  } catch { /* ignore */ }
-  try { stopMt5Daemon('APP_QUIT'); } catch { /* ignore */ }
-  for (const id of backgroundServices.keys()) {
-    stopBackgroundService(id);
-  }
-  if (webTesterWin && !webTesterWin.isDestroyed()) {
-    webTesterWin.destroy();
-    webTesterWin = null;
-  }
+  allowAppQuit = true;
+  cleanupAllWindowsAndTimers();
 });
 
 app.on('will-quit', () => {
@@ -4124,7 +4174,7 @@ app.whenReady().then(async () => {
   }
 
   // แยก Heartbeat (ทุก 60s ป้องกันชน Rate Limit) ออกจาก Local-AI Worker Poller (ทุก 8s) และ Auto-Resume เมื่อสิทธิ์กลับมา (9 ธ.ค. 2026)
-  setInterval(async () => {
+  const hbTimer = setInterval(async () => {
     const prevPub = cloudClient.getPublicState();
     if (!prevPub.hasToken) return;
     const hb = await cloudClient.refreshSessionHeartbeat().catch(() => null);
@@ -4138,8 +4188,10 @@ app.whenReady().then(async () => {
       }
     }
   }, 60_000);
+  hbTimer.unref?.();
+  appTimers.push(hbTimer);
 
-  setInterval(() => {
+  const workerTimer = setInterval(() => {
     const st = cloudClient.getPublicState();
     if (!st.loggedIn || !st.localWorkerEnabled) return;
     cloudClient.pollAndRunLocalWorkerOnce(async (jobPayload) => {
@@ -4151,6 +4203,8 @@ app.whenReady().then(async () => {
       return res?.text || '';
     }).catch(() => {});
   }, 8_000);
+  workerTimer.unref?.();
+  appTimers.push(workerTimer);
   try {
     const raw = await fs.readFile(HUB_DYNAMIC_FILE, 'utf8');
     const saved = JSON.parse(raw);
@@ -4161,7 +4215,7 @@ app.whenReady().then(async () => {
     // ยังไม่มีไฟล์ cache
   }
 
-  setInterval(() => {
+  const hubTimer = setInterval(() => {
     syncFreeModelsHub({
       hubFile: HUB_DYNAMIC_FILE,
       PROVIDER_ENDPOINTS,
@@ -4170,4 +4224,6 @@ app.whenReady().then(async () => {
       callProviderApi
     }).catch(() => {});
   }, 10 * 60 * 1000);
+  hubTimer.unref?.();
+  appTimers.push(hubTimer);
 });

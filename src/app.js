@@ -3273,6 +3273,47 @@ function initCloudAuthUi() {
   });
   updateBtn?.addEventListener('click', () => runAppUpdateCheck(true));
   setTimeout(() => runAppUpdateCheck(false), 3000);
+
+  // Popup ยืนยันก่อนออกจากโปรแกรม + ตัวเลือกปิดไม้ทั้งหมด (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const exitModal = $('modal-confirm-exit');
+  const exitCloseWrap = $('exit-close-all-wrap');
+  const exitOpenSummary = $('lbl-exit-open-summary');
+  const chkExitCloseAll = $('chk-exit-close-all');
+  const btnExitCancel = $('btn-exit-cancel');
+  const btnExitConfirm = $('btn-exit-confirm');
+
+  api.onConfirmExitRequest?.(({ openCount = 0, pendingCount = 0 } = {}) => {
+    if (!exitModal) {
+      api.confirmAppExit?.({ closeAllTrades: false });
+      return;
+    }
+    const total = Number(openCount || 0) + Number(pendingCount || 0);
+    if (exitCloseWrap && exitOpenSummary && chkExitCloseAll) {
+      if (total > 0) {
+        exitCloseWrap.classList.remove('hidden');
+        exitOpenSummary.textContent = `พบออเดอร์ค้างอยู่: เปิดอยู่ ${openCount} ไม้ / รอเกี่ยว (Pending) ${pendingCount} ไม้`;
+        chkExitCloseAll.checked = false;
+      } else {
+        exitCloseWrap.classList.add('hidden');
+        chkExitCloseAll.checked = false;
+      }
+    }
+    if (btnExitConfirm) btnExitConfirm.disabled = false;
+    exitModal.classList.remove('hidden');
+  });
+
+  btnExitCancel?.addEventListener('click', () => {
+    exitModal?.classList.add('hidden');
+  });
+
+  btnExitConfirm?.addEventListener('click', async () => {
+    const closeAllTrades = Boolean(chkExitCloseAll?.checked);
+    if (btnExitConfirm) btnExitConfirm.disabled = true;
+    if (closeAllTrades) {
+      showToast('กำลังปิดไม้ทั้งหมดก่อนออกจากโปรแกรม...');
+    }
+    await api.confirmAppExit?.({ closeAllTrades }).catch(() => {});
+  });
 }
 
 init();
