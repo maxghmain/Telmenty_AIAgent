@@ -1291,14 +1291,36 @@ function computePendingOrderSetup({ signal, price, atr14 = 0, stopLoss, takeProf
  * - ขาหลัก (primary): MARKET หรือ STOP ตามน้ำ (BUY_STOP / SELL_STOP)
  * - ขาคู่ (companionLimit): LIMIT ดักย่อ/ดักเด้ง (BUY_LIMIT / SELL_LIMIT) ควบคู่กัน
  */
-function computeDualStopLimitSetup({ signal, price, atr14 = 0, stopLoss, takeProfit, decimals = 2, brokerCap = null, activePlan = 'PLAN_A_FRACTALS' } = {}) {
+/**
+ * สถิติระยะ SL ขั้นต่ำแยกตามคู่เงินและฝั่ง BUY/SELL จากประวัติย่อสูงสุดจริงใน D1 agent_trade_orders (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * - XAUUSD: ย่อสูงสุด BUY 5.73 / SELL 5.28 → เผื่อกันสะบัด 6.90 / 6.40
+ * - BTCUSD: ย่อสูงสุด BUY 193.97 / SELL 183.74 → เผื่อกันสะบัด 225.0 / 215.0
+ * - EURUSD/GBPUSD/USDJPY/AUDUSD: ขยายเผื่อสวิงรายฝั่ง 12–25 pips
+ */
+const PAIR_DIRECTION_MIN_SL_FLOOR = {
+  XAUUSD: { BUY: 6.90, SELL: 6.40 },
+  BTCUSD: { BUY: 225.0, SELL: 215.0 },
+  EURUSD: { BUY: 0.00180, SELL: 0.00190 },
+  GBPUSD: { BUY: 0.00210, SELL: 0.00190 },
+  USDJPY: { BUY: 0.250, SELL: 0.240 },
+  AUDUSD: { BUY: 0.00120, SELL: 0.00120 }
+};
+
+function getPairDirectionalMinSlFloor(marketId, side) {
+  const m = PAIR_DIRECTION_MIN_SL_FLOOR[String(marketId || '').toUpperCase()];
+  if (!m) return 0;
+  return String(side || '').toUpperCase() === 'SELL' ? Number(m.SELL || 0) : Number(m.BUY || 0);
+}
+
+function computeDualStopLimitSetup({ signal, price, atr14 = 0, stopLoss, takeProfit, decimals = 2, brokerCap = null, activePlan = 'PLAN_A_FRACTALS', marketId = '' } = {}) {
   if ((signal !== 'BUY' && signal !== 'SELL') || !Number.isFinite(price) || price <= 0) return null;
   const brokerMinDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
   const safeAtr = Math.max(0, Number(atr14 || 0));
   const rawSlDist = Number(stopLoss) > 0 ? Math.abs(price - Number(stopLoss)) : 0;
   const rawTpDist = Number(takeProfit) > 0 ? Math.abs(Number(takeProfit) - price) : 0;
-  // ป้องกัน SL/TP หดเหลือ 0.10 จุดเมื่อ stopLoss=0 (เช่น M5_PULLBACK_WAIT) โดยบังคับขั้นต่ำจาก ATR14 (6 ธ.ค. 2026 ผู้ใช้สั่ง)
-  const slDist = Math.max(rawSlDist, safeAtr * 0.85, brokerMinDist, Math.pow(10, -decimals) * 10);
+  const dirSlFloor = getPairDirectionalMinSlFloor(marketId, signal);
+  // ขยาย SL ตามสถิติย่อสูงสุดของแต่ละคู่เงินและฝั่ง BUY/SELL + กัน SL หด (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const slDist = Math.max(rawSlDist, safeAtr * 0.85, brokerMinDist, dirSlFloor, Math.pow(10, -decimals) * 10);
   const tpDist = Math.max(rawTpDist, slDist * 1.85, safeAtr * 1.25, brokerMinDist * 2.0);
   const entryOffset = Math.max(brokerMinDist, safeAtr * 0.25, slDist * 0.25);
 
@@ -5482,16 +5504,7 @@ class AutoTradingEngine {
           analysis.reasons = [`ออกไม้ตามเทรนด์ (${trendFallback.reasonCode})`, ...(analysis.reasons || [])];
           this.pushActivity('TREND_FOLLOW_ENTRY', marketId, `ออกไม้ตามเทรนด์ตลาด (${trendFallback.reasonCode}) @ ${analysis.price}`);
         }
-        // โหมดลงตรงกันข้ามชั่วคราวหลังปิดติดลบ (9 ธ.ค. 2026 ผู้ใช้สั่ง): แพ้ BUY -> รอบหน้าออก SELL, แพ้ SELL -> สลับกลับ BUY
-        const tempRev = this.tempReverseByMarket?.[marketId] || null;
-        if (tempRev && !recoveryFlipSignal && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL') && effectiveSignal !== tempRev.side) {
-          effectiveSignal = tempRev.side;
-          analysis.signal = tempRev.side;
-          analysis.confirmedSignal = tempRev.side;
-          analysis.activePlan = 'TEMP_LOSS_REVERSE';
-          analysis.reasons = [`โหมดสลับฝั่งชั่วคราวหลังแพ้ (${tempRev.fromLossSide} → ${tempRev.side})`, ...(analysis.reasons || [])];
-          this.pushActivity('TEMP_LOSS_REVERSE_MODE', marketId, `ไม้ล่าสุดติดลบ → สลับฝั่งชั่วคราวเป็น ${tempRev.side} @ ${analysis.price}`);
-        }
+        // ยกเลิกโหมดบังคับสลับฝั่งชั่วคราว (TEMP_LOSS_REVERSE_MODE) เพื่อไม่ให้กลับหัวสัญญาณ AI (9 ธ.ค. 2026 ผู้ใช้สั่ง)
         const marketMinKey = `${analysis.activePlan}_${effectiveSignal}_${Math.floor(Date.now() / 30_000)}`;
         const isMarketPlan = HYBRID_MARKET_PLANS.has(analysis.activePlan);
         const isNewSignal = forceRecalcPending || Boolean(recoveryFlipSignal) || (this.lastMarketMinuteKeys[marketId] !== marketMinKey);
@@ -5618,7 +5631,8 @@ class AutoTradingEngine {
             takeProfit: analysis.takeProfit,
             decimals: spec.decimals,
             brokerCap: analysis.brokerCap || null,
-            activePlan: analysis.activePlan
+            activePlan: analysis.activePlan,
+            marketId
           });
           // หากมั่นใจสูง (>= 75%) / ไม้แก้ / Expiry Sweep -> เปิด MARKET ทันที
           // หากไม่มั่นใจเต็มร้อย (52–74%) หรือเพิ่งแพ้ฝั่งเดียวกัน -> วาง Pending LIMIT รอราคาดีแทนการค้างรอ 3 นาที (6 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -6047,11 +6061,8 @@ class AutoTradingEngine {
         const combinedTpPortfolioPnl = Number((Number(this._tpCascadeRealizedPnlUsd || 0) + remainingUnrealized).toFixed(2));
         if (combinedTpPortfolioPnl > 0) {
           this.pushActivity('TP_CASCADE_CLOSE_ALL', 'SYSTEM', `${this._tpCascadeTriggerMsg} และกำไรรวมทั้งพอร์ตเป็น +${combinedTpPortfolioPnl} → สั่งปิด Order ที่เหลือทั้งหมดทันที`);
-          const tpCloseRes = await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
+          await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
           this.portfolioPeakPnlUsd = 0;
-          if (tpCloseRes?.closedRecords?.length > 0) {
-            await this.reenterLosingAfterBasketClose(tpCloseRes.closedRecords, mt5Auth);
-          }
         } else {
           this.pushActivity('TP_CASCADE_DEFERRED', 'SYSTEM', `${this._tpCascadeTriggerMsg} แต่ผลรวมทั้งพอร์ตยังไม่เป็น + (${combinedTpPortfolioPnl}) → ยังไม่ปิดรวบไม้ที่เหลือ`);
         }
@@ -6059,8 +6070,7 @@ class AutoTradingEngine {
       this._tpCascadeTriggerMsg = '';
       this._tpCascadeRealizedPnlUsd = 0;
 
-      // ขาดทุนถึง -5% ของทุน -> ปิดรวมไม้ขาดทุนทุกไม้ และเปิดไม้สวนในคู่เงินเดิมเท่าจำนวนที่ปิดไปทันที (9 ธ.ค. 2026 ผู้ใช้สั่ง)
-      await this.executeFivePctLossReverse(mt5Auth);
+      // ยกเลิกการออกไม้สวนทางอัตโนมัติ (executeFivePctLossReverse) ตามคำสั่งผู้ใช้ (9 ธ.ค. 2026) — ใช้ SL ขยายตามสถิติแทน
 
       // ระบบรวบไม้แบบ Hybrid (Arm ที่ +1% แล้วปิดเมื่อกำไรลดลงเกิน 50% ของ Peak + Per-Pair Net-Profit / Cut-Loss) (9 ธ.ค. 2026 ผู้ใช้สั่ง)
       const activeBalanceForBasket = this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
@@ -6111,12 +6121,7 @@ class AutoTradingEngine {
           if (bRec) basketClosedRecords.push(bRec);
         }
         this.ledger.openPositions = keptPositions;
-        const isFullPortfolioClose = basketEval.actions.some(
-          (a) => a.reason === 'PORTFOLIO_PEAK_TRAILING_CLOSE' || a.reason === 'PORTFOLIO_PROFIT_TARGET_CLOSE'
-        );
-        if (isFullPortfolioClose && basketClosedRecords.length > 0) {
-          await this.reenterLosingAfterBasketClose(basketClosedRecords, mt5Auth);
-        }
+        // ยกเลิก reenterLosingAfterBasketClose หลังปิดรวบ ตามคำสั่งผู้ใช้ (9 ธ.ค. 2026) — ให้ AI วิเคราะห์รอจังหวะใหม่ปกติ
 
         const cutLossMarkets = new Set();
         for (const act of basketEval.actions) {
@@ -6552,6 +6557,8 @@ module.exports = {
   sortPositionsLeastDamageFirst,
   computePendingOrderSetup,
   computeDualStopLimitSetup,
+  getPairDirectionalMinSlFloor,
+  PAIR_DIRECTION_MIN_SL_FLOOR,
   shouldUseInstantMarket,
   pickRandomAiTtlMs,
   confirmSignalWithHysteresis,

@@ -6765,3 +6765,30 @@ test('Zero-Delay Execution: All Cooldowns & Grace Periods Disabled (v2.165.0)', 
   assert.match(engineSrc, /const inCandleOpenGuard = false;/);
   assert.match(engineSrc, /gracePeriodMs:\s*0/);
 });
+
+test('Disable Auto-Reverse Re-Entry & Expand Directional SL Floor from D1 Stats (v2.166.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    computeDualStopLimitSetup,
+    getPairDirectionalMinSlFloor
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) ตรวจระยะ SL ขั้นต่ำรายคู่-รายฝั่งจากสถิติย่อสูงสุดจริงใน D1
+  assert.equal(getPairDirectionalMinSlFloor('XAUUSD', 'BUY'), 6.90);
+  assert.equal(getPairDirectionalMinSlFloor('XAUUSD', 'SELL'), 6.40);
+  assert.equal(getPairDirectionalMinSlFloor('BTCUSD', 'BUY'), 225.0);
+  assert.equal(getPairDirectionalMinSlFloor('BTCUSD', 'SELL'), 215.0);
+
+  // 2) computeDualStopLimitSetup ต้องขยาย SL ตามสถิติรายฝั่งแม้ ATR จะเล็ก
+  const xauBuy = computeDualStopLimitSetup({ signal: 'BUY', price: 3760, atr14: 1.0, stopLoss: 3758, takeProfit: 3765, decimals: 2, marketId: 'XAUUSD' });
+  assert.ok(Math.abs(xauBuy.primary.entryPrice - xauBuy.primary.stopLoss) >= 6.89);
+  const btcSell = computeDualStopLimitSetup({ signal: 'SELL', price: 47000, atr14: 40, stopLoss: 47050, takeProfit: 46800, decimals: 2, marketId: 'BTCUSD' });
+  assert.ok(Math.abs(btcSell.primary.stopLoss - btcSell.primary.entryPrice) >= 214.9);
+
+  // 3) ยกเลิกการเรียกออกไม้สวนทางอัตโนมัติใน scanAndTradeOnce
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.doesNotMatch(engineSrc, /this\.pushActivity\('TEMP_LOSS_REVERSE_MODE'/);
+  assert.doesNotMatch(engineSrc, /await this\.executeFivePctLossReverse\(/);
+  assert.doesNotMatch(engineSrc, /await this\.reenterLosingAfterBasketClose\(/);
+});
