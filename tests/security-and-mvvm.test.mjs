@@ -6714,3 +6714,45 @@ test('TP Cascade Requires Combined Portfolio Net Profit > 0 Before Closing All (
   assert.match(engineSrc, /combinedTpPortfolioPnl > 0/);
   assert.match(engineSrc, /TP_CASCADE_DEFERRED/);
 });
+
+test('MT5 Live Profit Sync & Portfolio Peak 45 -> 20 Cent Immediate Close (v2.164.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { evaluateBasketRiskAndClose } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // จำลอง MT5_LOCAL ที่กำไรจริง (mt5Profit) ขึ้นไป 45 Cent แล้วลดลงมาเหลือ 20 Cent (<= 50% ของ 45 = 22.5)
+  const mt5Pos45 = [
+    { id: 'm1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3760, units: 1, executionMode: 'MT5_LOCAL', mt5Profit: 30, openedAt: new Date().toISOString() },
+    { id: 'm2', marketId: 'USDJPY', side: 'SELL', entryPrice: 160.5, units: 1, executionMode: 'MT5_LOCAL', mt5Profit: 15, openedAt: new Date().toISOString() }
+  ];
+  const rPeak = evaluateBasketRiskAndClose({
+    openPositions: mt5Pos45,
+    latestAnalyses: {},
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: 0
+  });
+  assert.equal(rPeak.closeItems.length, 0);
+  assert.equal(rPeak.nextPortfolioPeakPnlUsd, 45);
+
+  const mt5Pos20 = [
+    { ...mt5Pos45[0], mt5Profit: 14 },
+    { ...mt5Pos45[1], mt5Profit: 6 }
+  ];
+  const rDrop = evaluateBasketRiskAndClose({
+    openPositions: mt5Pos20,
+    latestAnalyses: {},
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: rPeak.nextPortfolioPeakPnlUsd
+  });
+  assert.equal(rDrop.closeItems.length, 2, 'กำไร 45 ลงมา 20 ต้องปิดทุก Order ทันที');
+  assert.equal(rDrop.closeItems[0].reason, 'PORTFOLIO_PEAK_TRAILING_CLOSE');
+
+  // ตรวจว่า tradingEngine.cjs อัปเดต pos.mt5Profit จาก liveMt5Positions
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /pos\.mt5Profit = Number\(mp\.profit\)/);
+  assert.match(engineSrc, /PORTFOLIO_PEAK_ARMED/);
+});

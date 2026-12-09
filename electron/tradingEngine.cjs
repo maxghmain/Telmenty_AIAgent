@@ -998,7 +998,7 @@ function evaluateBasketRiskAndClose({
       nextPortfolioPeakPnlUsd = Number(Math.max(nextPortfolioPeakPnlUsd, portfolioNetPnlUsd).toFixed(2));
     }
     const peakArmedPct = (nextPortfolioPeakPnlUsd / safeBal) * 100;
-    if (nextPortfolioPeakPnlUsd > 0 && peakArmedPct >= portfolioProfitArmPct && portfolioNetPnlUsd < nextPortfolioPeakPnlUsd * portfolioGivebackRatio) {
+    if (nextPortfolioPeakPnlUsd > 0 && peakArmedPct >= portfolioProfitArmPct && portfolioNetPnlUsd <= nextPortfolioPeakPnlUsd * portfolioGivebackRatio) {
       for (const [marketId, items] of Object.entries(byMarket)) {
         closedMarketIds.add(marketId);
         delete nextBasketPeakByMarket[marketId];
@@ -4702,6 +4702,18 @@ class AutoTradingEngine {
         }
       }
 
+      // อัปเดตกำไรจริงจาก MT5 (pos.mt5Profit) ให้ทุกออเดอร์ทันทีตั้งแต่ต้นรอบ เพื่อใช้คำนวณ Peak +1% / -5% Reverse ได้แม่นยำ 100% (9 ธ.ค. 2026)
+      if (mt5PositionsSynced && Array.isArray(liveMt5Positions)) {
+        const liveByTicket = new Map(liveMt5Positions.map((mp) => [Number(mp.ticket), mp]));
+        for (const pos of (this.ledger.openPositions || [])) {
+          if (!pos?.mt5Ticket) continue;
+          const mp = liveByTicket.get(Number(pos.mt5Ticket));
+          if (mp && Number.isFinite(Number(mp.profit))) {
+            pos.mt5Profit = Number(mp.profit);
+          }
+        }
+      }
+
       for (const marketId of Object.keys(TRADING_MARKETS)) {
         const isMarketEnabled = enabledMarketsSet.has(marketId);
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
@@ -5057,6 +5069,7 @@ class AutoTradingEngine {
                 initialStopLoss: initSl,
                 stopLoss: currentSl,
                 takeProfit: initTp,
+                mt5Profit: Number.isFinite(Number(mp.profit)) ? Number(mp.profit) : undefined,
                 units: computePositionUnits(marketId, Number(mp.volume || 0.01), Boolean(this.ledger.mt5Status?.isCent || this.ledger.accountCurrency === 'USC')),
                 trailingActivated: alreadyBe,
                 breakEvenActivated: alreadyBe,
@@ -5110,6 +5123,7 @@ class AutoTradingEngine {
           if (liveMt5) {
             if (Number(liveMt5.sl) > 0) pos.stopLoss = Number(liveMt5.sl);
             if (Number(liveMt5.tp) > 0) pos.takeProfit = Number(liveMt5.tp);
+            if (Number.isFinite(Number(liveMt5.profit))) pos.mt5Profit = Number(liveMt5.profit);
           }
 
           const hitSL = pos.side === 'BUY' ? analysis.price <= pos.stopLoss : analysis.price >= pos.stopLoss;
@@ -6091,7 +6105,16 @@ class AutoTradingEngine {
         portfolioGivebackRatio: 0.50
       });
       this.basketPeakPnlByMarket = basketEval.nextBasketPeakByMarket;
-      this.portfolioPeakPnlUsd = Number(basketEval.nextPortfolioPeakPnlUsd || 0);
+      const prevPortfolioPeak = Number(this.portfolioPeakPnlUsd || 0);
+      const nextPortfolioPeak = Number(basketEval.nextPortfolioPeakPnlUsd || 0);
+      this.portfolioPeakPnlUsd = nextPortfolioPeak;
+      if (nextPortfolioPeak > prevPortfolioPeak && nextPortfolioPeak > 0) {
+        this.pushActivity(
+          'PORTFOLIO_PEAK_ARMED',
+          'SYSTEM',
+          `กำไรรวมทำ Peak ใหม่ ${nextPortfolioPeak} → ตั้งจุดปิดกันทุน 50% ที่ ${(nextPortfolioPeak * 0.5).toFixed(2)}`
+        );
+      }
       if (basketEval.closeItems.length > 0) {
         const closeById = new Map(basketEval.closeItems.map((c) => [c.id, c]));
         const keptPositions = [];
