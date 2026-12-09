@@ -6386,3 +6386,53 @@ test('Unlimited Confidence Entries, 2-Way Hedge Recovery & Broker-Limit Least-Da
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Startup Race Guard (MT5_LOCAL & 6-Pair Preservation) & High-Confidence >=72% Express Entry (v2.157.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const os = await import('node:os');
+  const req = createRequire(import.meta.url);
+  const {
+    AutoTradingEngine,
+    normalizeEnabledMarkets,
+    TRADING_MARKETS
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) normalizeEnabledMarkets(null/undefined) ต้อง fallback เป็นครบทั้ง 6 คู่เงินเสมอ
+  const allKeys = Object.keys(TRADING_MARKETS);
+  assert.equal(allKeys.length, 6);
+  assert.deepEqual(normalizeEnabledMarkets([]), []);
+  assert.deepEqual(normalizeEnabledMarkets(null), allKeys);
+
+  // 2) saveLedger() ก่อน init() ห้ามเขียนทับ ledger.json (ป้องกัน PAPER ทับ MT5_LOCAL ตอนเปิดโปรแกรม)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-startup-race-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'trading'), { recursive: true });
+    const ledgerPath = path.join(tmpDir, 'trading', 'ledger.json');
+    fs.writeFileSync(ledgerPath, JSON.stringify({
+      executionMode: 'MT5_LOCAL',
+      enabledMarkets: ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD'],
+      autoEnabled: true
+    }), 'utf8');
+    const eng = new AutoTradingEngine({ dataDir: tmpDir });
+    assert.equal(eng.initialized, false);
+    assert.equal(eng.ledger.executionMode, 'PAPER');
+    eng.saveLedger(); // ต้องถูกข้ามเมื่อยังไม่ initialized
+    const diskBeforeInit = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    assert.equal(diskBeforeInit.executionMode, 'MT5_LOCAL', 'saveLedger before init must not clobber disk');
+    await eng.ensureInitialized();
+    assert.equal(eng.initialized, true);
+    assert.equal(eng.ledger.executionMode, 'MT5_LOCAL');
+    assert.equal(eng.ledger.enabledMarkets.length, 6);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3) ตรวจ Express Entry (>= 72%), IPC ensureInitialized(), และ UI 6-pair fallback
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /const isHighConfidence = Number\(analysis\.winProbability \|\| 0\) >= 72;/);
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
+  assert.match(mainSrc, /ipcMain\.handle\('trading:getState',[\s\S]*?ensureInitialized\(\)/);
+  assert.match(mainSrc, /app\.whenReady\(\)\.then\(async \(\) => \{\s*\/\/[^\n]*\n\s*ensureTradingEngine\(\)\.init\(\)/);
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
+  assert.match(appSrc, /SYNCING\.\.\./);
+});

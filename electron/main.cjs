@@ -3941,18 +3941,43 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
   return { ...setupRes, health };
 });
 
-ipcMain.handle('trading:getState', async () => ensureTradingEngine().getState());
-ipcMain.handle('trading:getTradeJournal', async (_event, { marketId = '', limit = 200 } = {}) => ensureTradingEngine().getTradeJournalByMarket({ marketId, limit }));
+ipcMain.handle('trading:getState', async () => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.getState();
+});
+ipcMain.handle('trading:getTradeJournal', async (_event, { marketId = '', limit = 200 } = {}) => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.getTradeJournalByMarket({ marketId, limit });
+});
 ipcMain.handle('trading:toggleEngine', async (_event, { enabled } = {}) => {
   const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
   if (enabled) eng.startLoop();
   else eng.stopLoop();
   return eng.getState();
 });
-ipcMain.handle('trading:scanNow', async () => ensureTradingEngine().scanAndTradeOnce());
-ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => ensureTradingEngine().manualClosePosition(positionId));
-ipcMain.handle('trading:resetLedger', async () => ensureTradingEngine().resetLedger());
-ipcMain.handle('trading:setExecutionMode', async (_event, { mode } = {}) => ensureTradingEngine().setExecutionMode(mode));
+ipcMain.handle('trading:scanNow', async () => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.scanAndTradeOnce();
+});
+ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.manualClosePosition(positionId);
+});
+ipcMain.handle('trading:resetLedger', async () => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.resetLedger();
+});
+ipcMain.handle('trading:setExecutionMode', async (_event, { mode } = {}) => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.setExecutionMode(mode);
+});
 ipcMain.handle('trading:checkMt5', async () => ensureTradingEngine().refreshMt5Health());
 
 // Telment Cloud Auth, 1-Key Gate & Local AI Worker IPC Handlers (2 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -4087,6 +4112,8 @@ ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName 
 
 // โหลดรายการโมเดลที่ Sync ไว้ล่าสุดและตั้งเวลาอัปเดตอัตโนมัติทุก 10 นาทีเมื่อออนไลน์
 app.whenReady().then(async () => {
+  // โหลด Ledger/Settings จากดิสก์ทันทีก่อนต่อ Network เพื่อกัน UI อ่านได้ค่า Default (PAPER) ตอนอัปเดตเวอร์ชัน (9 ธ.ค. 2026)
+  ensureTradingEngine().init().catch((err) => logAppError('trading:init', err));
   await cloudClient.load().catch(() => {});
   // ต่ออายุ Session ทันทีตอนเปิดโปรแกรมหากมี Token ค้างอยู่ (กันหลุดหลัง Sleep/ข้ามวัน) (9 ธ.ค. 2026)
   if (cloudClient.getPublicState().hasToken) {
@@ -4095,7 +4122,6 @@ app.whenReady().then(async () => {
   if (cloudClient.getPublicState().unlocked) {
     syncLocalVaultToCloud().catch(() => {});
   }
-  ensureTradingEngine().init().catch((err) => logAppError('trading:init', err));
 
   // แยก Heartbeat (ทุก 60s ป้องกันชน Rate Limit) ออกจาก Local-AI Worker Poller (ทุก 8s) และ Auto-Resume เมื่อสิทธิ์กลับมา (9 ธ.ค. 2026)
   setInterval(async () => {

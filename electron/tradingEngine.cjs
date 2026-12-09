@@ -592,8 +592,8 @@ function analyzeShortTermCandleVision({ candles = [], m1Candles = [], signal = '
   const extAtr = signal === 'SELL' ? ((anchor - px) / safeAtr) : ((px - anchor) / safeAtr);
   const rsi = Number(rsi14 ?? 50);
 
-  const stretched = (signal === 'SELL' && (extAtr >= 0.85 || rsi < 40))
-    || (signal === 'BUY' && (extAtr >= 0.85 || rsi > 60));
+  const stretched = (signal === 'SELL' && (extAtr >= 1.0 || rsi < 36))
+    || (signal === 'BUY' && (extAtr >= 1.0 || rsi > 64));
 
   const recentM5 = Array.isArray(candles) ? candles.slice(-3) : [];
   const recentM1 = Array.isArray(m1Candles) ? m1Candles.slice(-3) : [];
@@ -610,11 +610,11 @@ function analyzeShortTermCandleVision({ candles = [], m1Candles = [], signal = '
     const upperWickRatio = (hi - Math.max(op, cl)) / rng;
     const bodyRatio = Math.abs(cl - op) / rng;
     if (signal === 'SELL') {
-      const bullBounce = cl > op && bodyRatio >= 0.20;
-      bouncingAgainst = lowerWickRatio >= 0.38 || (bullBounce && (rsi < 44 || extAtr >= 0.45));
+      const bullBounce = cl > op && bodyRatio >= 0.35;
+      bouncingAgainst = lowerWickRatio >= 0.48 || (bullBounce && (rsi < 40 || extAtr >= 0.65));
     } else {
-      const bearBounce = cl < op && bodyRatio >= 0.20;
-      bouncingAgainst = upperWickRatio >= 0.38 || (bearBounce && (rsi > 56 || extAtr >= 0.45));
+      const bearBounce = cl < op && bodyRatio >= 0.35;
+      bouncingAgainst = upperWickRatio >= 0.48 || (bearBounce && (rsi > 60 || extAtr >= 0.65));
     }
   }
 
@@ -3446,23 +3446,35 @@ class AutoTradingEngine {
     this.ledger = createDefaultLedger();
     this.timer = null;
     this.scanning = false;
+    this.initialized = false;
+    this.initPromise = null;
+  }
+
+  ensureInitialized() {
+    if (this.initialized) return Promise.resolve(this.getState());
+    if (this.initPromise) return this.initPromise;
+    return this.init();
   }
 
   async init() {
-    await fs.mkdir(path.dirname(this.ledgerPath), { recursive: true });
-    try {
-      const raw = await fs.readFile(this.ledgerPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        this.ledger = {
-          ...createDefaultLedger(),
-          ...parsed,
-          enabledMarkets: normalizeEnabledMarkets(parsed.enabledMarkets)
-        };
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      await fs.mkdir(path.dirname(this.ledgerPath), { recursive: true });
+      try {
+        const raw = await fs.readFile(this.ledgerPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          this.ledger = {
+            ...createDefaultLedger(),
+            ...parsed,
+            enabledMarkets: normalizeEnabledMarkets(parsed.enabledMarkets)
+          };
+        }
+        this.initialized = true;
+      } catch {
+        this.initialized = true;
+        await this.saveLedger();
       }
-    } catch {
-      await this.saveLedger();
-    }
     let localMem = null;
     try {
       const memRaw = await fs.readFile(this.aiMemoryPath, 'utf8');
@@ -3514,7 +3526,10 @@ class AutoTradingEngine {
       this.startLoop();
     }
     this.syncCloudBrain().catch(() => {});
+    this.onStateUpdate(this.getState());
     return this.getState();
+    })();
+    return this.initPromise;
   }
 
   async syncCloudBrain() {
@@ -3566,6 +3581,7 @@ class AutoTradingEngine {
   }
 
   async saveLedger() {
+    if (!this.initialized && require('node:fs').existsSync(this.ledgerPath)) return;
     await fs.mkdir(path.dirname(this.ledgerPath), { recursive: true });
     // แยก recentCandles ออกจาก ledger.json เพื่อลด Disk I/O (จาก ~84 KB เหลือ < 8 KB) (1 ธ.ค. ผู้ใช้สั่ง)
     const compactAnalyses = {};
@@ -5006,10 +5022,12 @@ class AutoTradingEngine {
         const isNewSignal = forceRecalcPending || Boolean(recoveryFlipSignal) || (this.lastMarketMinuteKeys[marketId] !== marketMinKey);
         const marketPendingCount = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId).length;
         const inLossCooldown = Date.now() < Number(this.lastLossCooldownUntil?.[marketId] || 0);
-        // Anti-Overtrading Guard: พักอย่างน้อย 180 วินาที (3 นาที) ต่อคู่เงินหลังเปิดไม้ เพื่อไม่ให้ยิงซ้ำติดกันทุก 30 วินาที (8 ธ.ค. 2026)
+        // Anti-Overtrading Guard: พัก 180 วินาที (หรือ 30 วินาทีเมื่อมั่นใจ >= 72%) ต่อคู่เงินหลังเปิดไม้ (9 ธ.ค. 2026)
         if (!this.lastEntryAtByMarket) this.lastEntryAtByMarket = {};
         const lastEntryMs = Number(this.lastEntryAtByMarket[marketId] || 0);
-        const inMarketEntryCooldown = !recoveryFlipSignal && (Date.now() - lastEntryMs) < 180_000;
+        const isHighConfidence = Number(analysis.winProbability || 0) >= 72;
+        const entryCooldownMs = isHighConfidence ? 30_000 : 180_000;
+        const inMarketEntryCooldown = !recoveryFlipSignal && (Date.now() - lastEntryMs) < entryCooldownMs;
         const todayDateStr = new Date().toISOString().slice(0, 10);
         if (this.ledger.dailyPnlTracker?.dateStr !== todayDateStr) {
           this.sessionRealizedPnlUsd = 0;
@@ -5051,7 +5069,8 @@ class AutoTradingEngine {
           price: analysis.price
         });
         analysis.m1m5Confluence = m1m5Confluence;
-        const confluenceBlocked = !recoveryFlipSignal && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL') && !m1m5Confluence.allowed;
+        // Express Entry: หากมั่นใจ >= 72% อนุญาตให้ผ่าน M1/M5 Confluence Gate ได้ (9 ธ.ค. 2026)
+        const confluenceBlocked = !recoveryFlipSignal && !isHighConfidence && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL') && !m1m5Confluence.allowed;
         if (confluenceBlocked) {
           this.pushActivity('M1_M5_CONFLUENCE_SKIP', marketId, m1m5Confluence.reason);
         } else if (m1m5Confluence.alignedBoth) {
@@ -5078,7 +5097,7 @@ class AutoTradingEngine {
           this.pushActivity('LOW_PROB_SKIP', marketId, `รอความมั่นใจ ${effectiveSignal} (${analysis.winProbability}% < ${minEntryProb}% ในตลาด ${analysis.regime})`);
         } else if (probPass && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL') && isMarketEnabled && !calendarLock.locked && !confluenceBlocked && !isDailyDdLocked) {
           if (inMarketEntryCooldown) {
-            const waitSec = Math.max(1, Math.ceil((180_000 - (Date.now() - lastEntryMs)) / 1000));
+            const waitSec = Math.max(1, Math.ceil((entryCooldownMs - (Date.now() - lastEntryMs)) / 1000));
             this.pushActivity('ENTRY_COOLDOWN_SKIP', marketId, `พัก Cooldown กันเปิดซ้ำ (${effectiveSignal} รออีก ${waitSec}s)`);
           } else if (inLossCooldown) {
             const waitSec = Math.max(1, Math.ceil((Number(this.lastLossCooldownUntil?.[marketId] || 0) - Date.now()) / 1000));
@@ -5099,14 +5118,14 @@ class AutoTradingEngine {
             this.ledger.pendingOrders = (this.ledger.pendingOrders || []).filter((p) => !(p.marketId === marketId && p.side === effectiveSignal));
             this.pushActivity('PENDING_UPGRADED_TO_MARKET', marketId, `สัญญาณมั่นใจสูง (${analysis.winProbability}%) → ยกเลิก Pending ${effectiveSignal} เดิมเพื่อเปิด MARKET ทันที`);
           }
-          // ตรวจแนวรับ-แนวต้านก่อนเปิด Order: ห้าม BUY ชนแนวต้าน และห้าม SELL ชนแนวรับ (5 ธ.ค. ผู้ใช้สั่ง)
+          // ตรวจแนวรับ-แนวต้านก่อนเปิด Order: ห้าม BUY ชนแนวต้าน และห้าม SELL ชนแนวรับ (ยกเว้นมั่นใจ >= 72%) (9 ธ.ค. 2026)
           const srGuard = evaluateSupportResistanceGuard({
             signal: effectiveSignal,
             price: analysis.price,
             zones: analysis.zones,
             atr14: analysis.atr14 || 0
           });
-          if (srGuard.blocked) {
+          if (srGuard.blocked && !isHighConfidence) {
             this.pushActivity('SR_ZONE_BLOCK', marketId, srGuard.reason);
             continue;
           }
@@ -5143,7 +5162,7 @@ class AutoTradingEngine {
             rsi14: analysis.rsi14 ?? 50,
             decimals: spec.decimals
           });
-          if (shortVision.shouldDeferMarket && !recoveryFlipSignal) {
+          if (shortVision.shouldDeferMarket && !recoveryFlipSignal && !(isHighConfidence && !shortVision.stretched)) {
             const minDistV = Math.max(Number(analysis.brokerCap?.minStopDist || 0), Math.pow(10, -spec.decimals) * 10);
             const slDistV = Math.max(Math.abs(pendSetup.entryPrice - pendSetup.stopLoss), minDistV);
             const tpDistV = Math.max(Math.abs(pendSetup.takeProfit - pendSetup.entryPrice), slDistV * 2.5);
@@ -5198,7 +5217,7 @@ class AutoTradingEngine {
             Number(brainBucket.winRate ?? 50) < 35
             || (brainBucket.quarantinedUntil && Date.now() < Number(brainBucket.quarantinedUntil))
           );
-          if (brainHardBlocked) {
+          if (brainHardBlocked && !isHighConfidence) {
             this.pushActivity('BRAIN_WEAK_BUCKET_SKIP', marketId, `งดเทรดแผน ${analysis.activePlan} ช่วง ${analysis.sessionWindow || ''} (Win Rate ${brainBucket.winRate}% / Quarantine)`);
             continue;
           }
@@ -6018,6 +6037,7 @@ module.exports = {
   calcADX,
   calcSuperTrend,
   AutoTradingEngine,
+  normalizeEnabledMarkets,
   fetchYahooCandles,
   formatBacktestToCsv
 };

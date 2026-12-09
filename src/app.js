@@ -2440,15 +2440,24 @@ function renderTradingMonitor(state) {
   }
   const marketsGrid = $('trading-markets-grid');
   if (marketsGrid) {
-    const entries = allMarkets.map((id) => ({ id, data: state.latestAnalyses?.[id] || null })).filter((item) => item.data);
-    marketsGrid.innerHTML = entries.length === 0
-      ? '<div class="muted" style="padding:10px;">กำลังดึงข้อมูลตลาดทั้ง 6 คู่เงิน...</div>'
-      : entries.map(({ id, data: m }) => {
-          const isOn = enabledSet.has(id);
-          const sc = m.sessionContext || {};
-          const ai = m.aiAnalysis || null;
-          const vis = m.visionAnalysis || null;
-          return `
+    // แสดงครบทั้ง 6 คู่เงินเสมอ แม้บางคู่ยัง Sync ข้อมูลรอบแรกไม่เสร็จ (กันการ์ดหายหลังอัปเดตเวอร์ชัน) (9 ธ.ค. 2026)
+    const entries = allMarkets.map((id) => ({ id, data: state.latestAnalyses?.[id] || null }));
+    marketsGrid.innerHTML = entries.map(({ id, data: m }) => {
+      const isOn = enabledSet.has(id);
+      if (!m) {
+        return `
+        <div class="trading-market-card" style="opacity:${isOn ? '0.78' : '0.45'};">
+          <div class="inline-row" style="justify-content:space-between; align-items:center;">
+            <strong>${escapeHtml(id)}</strong>
+            <span class="badge">${isOn ? 'SYNCING...' : 'PAUSED'}</span>
+          </div>
+          <div class="muted" style="font-size:12px; margin-top:8px;">กำลังซิงค์ข้อมูลราคาและสัญญาณเทคนิครอบแรก...</div>
+        </div>`;
+      }
+      const sc = m.sessionContext || {};
+      const ai = m.aiAnalysis || null;
+      const vis = m.visionAnalysis || null;
+      return `
         <div class="trading-market-card" style="opacity:${isOn ? '1' : '0.48'};">
           <div class="inline-row" style="justify-content:space-between; align-items:center;">
             <strong>${escapeHtml(m.name)}</strong>
@@ -2468,7 +2477,7 @@ function renderTradingMonitor(state) {
           <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
         </div>
       `;
-        }).join('');
+    }).join('');
   }
   const posList = $('trading-positions-list');
   if (posList) {
