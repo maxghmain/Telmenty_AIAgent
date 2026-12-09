@@ -509,6 +509,69 @@ function computeDynamicLotSize({ balance = 500, isCent = false, winProbability =
 }
 
 /**
+ * ด่านความเสี่ยงสุดท้ายต่อ 1 ออเดอร์ (v2.158.0, 9 ธ.ค. 2026 ผู้ใช้สั่ง: "ไม่เทรดเพราะ Lot มากไปหรือเปล่า") [RULE-17]
+ * ปัญหาเดิม : พอร์ตทุน ~$265 แต่ไม้ที่โดน SL เสียไม้ละ 5–10% (BTC 0.4 lot -$27, XAU 0.03 lot -$14)
+ *             และ Companion LIMIT ออก Lot เท่าไม้หลักโดยไม่เช็คระยะ SL ของตัวเอง → 1 สัญญาณเสี่ยง x2
+ *             เสียไม้เดียวก็ชนล็อก Session DD -5% ทันที ทำให้ Agent หยุดเปิดไม้ทั้งวัน
+ * กฎที่ใช้ตอนนี้ :
+ *   1) riskUsd = ระยะ SL × Lot × มูลค่าต่อจุด → ลด Lot ลงจนเสี่ยงไม่เกิน maxRiskPct ของ Balance
+ *   2) ถ้าแม้แต่ minLot ยังเสี่ยงเกิน hardSkipPct (2%) → ข้ามไม้นี้ (ไม่บังคับเปิด minLot แบบเดิม)
+ *   3) บัญชี Cent ไม่ใช้ด่านนี้ (สูตรมูลค่าต่อจุดต่างกัน) เพื่อไม่ให้บล็อกผิด
+ */
+function capLotByRiskBudget({ marketId = 'XAUUSD', balance = 0, stopDist = 0, lot = 0.01, minLot = 0.01, maxRiskPct = null, hardSkipPct = 2.0, isCent = false } = {}) {
+  const safeMinLot = Math.max(0.01, Number(minLot || 0.01));
+  const reqLot = Math.max(safeMinLot, Number(lot || safeMinLot));
+  const bal = Number(balance || 0);
+  const dist = Math.abs(Number(stopDist || 0));
+  const valPerPoint = getValuePerLotPerPoint(marketId);
+  const riskOf = (l) => Number((dist * l * valPerPoint).toFixed(2));
+  if (isCent || !(bal > 0) || !(dist > 0)) {
+    return { allowed: true, lot: Number(reqLot.toFixed(2)), riskUsd: riskOf(reqLot), riskPct: 0, reason: '' };
+  }
+  const capPct = Number(maxRiskPct ?? (PER_TRADE_MAX_RISK_PCT[marketId] || 1.5));
+  const maxRiskUsd = bal * (capPct / 100);
+  const lotByBudget = Math.floor((maxRiskUsd / (dist * valPerPoint)) * 100) / 100;
+  const finalLot = Number(Math.max(safeMinLot, Math.min(reqLot, lotByBudget)).toFixed(2));
+  const riskUsd = riskOf(finalLot);
+  const riskPct = Number(((riskUsd / bal) * 100).toFixed(2));
+  if (riskPct > Number(hardSkipPct)) {
+    return {
+      allowed: false,
+      lot: finalLot,
+      riskUsd,
+      riskPct,
+      reason: `แม้ ${finalLot} lot ก็เสี่ยง $${riskUsd} (${riskPct}% ของทุน $${bal.toFixed(2)}) เกินเพดาน ${hardSkipPct}% — ข้ามไม้นี้ รอ SL แคบกว่านี้`
+    };
+  }
+  return { allowed: true, lot: finalLot, riskUsd, riskPct, reason: '' };
+}
+
+/**
+ * ล็อก Session Drawdown แบบพักแล้วปลดเอง (v2.158.0, 9 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ * ปัญหาเดิม : ขาดทุนสะสมรอบนี้เกิน -5% ของ Balance แล้วล็อกยาวจนกว่าผู้ใช้กด Stop/Start หรือข้ามวัน UTC (07:00 ไทย)
+ *             บน VPS ไม่มีคนกด → Agent เงียบทั้งวัน (เจอจริง 9 ธ.ค. หยุดเปิดไม้ตั้งแต่ 09:46)
+ * กฎที่ใช้ตอนนี้ :
+ *   1) ชน -limitPct% → ล็อก cooldownMs (ค่าเริ่ม 60 นาที) ไม่เปิดไม้ใหม่ แต่ยังดูแลไม้ที่ถืออยู่ตามปกติ
+ *   2) ครบเวลา → resetSession = true ให้ Engine ตั้งฐาน PnL รอบใหม่เป็น 0 แล้วเทรดต่อเอง
+ */
+function evaluateSessionDrawdownLock({ sessionPnlUsd = 0, balance = 0, lockUntilMs = 0, nowMs = Date.now(), limitPct = 5, cooldownMs = 60 * 60 * 1000 } = {}) {
+  const until = Number(lockUntilMs || 0);
+  if (until > 0 && nowMs < until) {
+    return { locked: true, lockUntilMs: until, resetSession: false, remainingMin: Math.max(1, Math.ceil((until - nowMs) / 60_000)) };
+  }
+  if (until > 0 && nowMs >= until) {
+    return { locked: false, lockUntilMs: 0, resetSession: true, remainingMin: 0 };
+  }
+  const bal = Number(balance || 0);
+  const pnl = Number(sessionPnlUsd || 0);
+  if (bal > 0 && pnl <= -(bal * (Number(limitPct) / 100))) {
+    const newUntil = nowMs + Number(cooldownMs);
+    return { locked: true, lockUntilMs: newUntil, resetSession: false, remainingMin: Math.ceil(Number(cooldownMs) / 60_000), justLocked: true };
+  }
+  return { locked: false, lockUntilMs: 0, resetSession: false, remainingMin: 0 };
+}
+
+/**
  * ตัวกรองคุณภาพรายคู่เงินตามสถิติจริงจาก D1 agent_trade_orders (9 ธ.ค. 2026) [RULE-17]
  * - XAUUSD: กันเข้าสวนเทรนด์ M15 ยกเว้น RSI Extreme หรือมั่นใจ >= 76%
  * - USDJPY / GBPUSD / EURUSD: บล็อกช่วง Ranging แคบถ้าความมั่นใจ < 70% และจำกัด Lot USDJPY 50% ระหว่างฟื้นฟู
@@ -3812,6 +3875,7 @@ class AutoTradingEngine {
     this.ledger.autoEnabled = true;
     // รีเซ็ตยอดขาดทุนสะสมของ Session ปัจจุบันทุกครั้งที่เริ่ม Auto-Trade เพื่อไม่ให้ยอดเก่าค้างล็อกบอททั้งวัน (8 ธ.ค. 2026)
     this.sessionRealizedPnlUsd = 0;
+    this.sessionDdLockUntilMs = 0;
     this.saveLedger().catch(() => {});
     // สแกนรอบแรกทันทีหลังเปิดโปรแกรม 1.5 วินาที แล้ววนซ้ำแบบ Chained setTimeout (2 ธ.ค. ผู้ใช้สั่ง)
     this.scheduleNextScan(1500);
@@ -4012,6 +4076,7 @@ class AutoTradingEngine {
     if (!this.ledger.dailyPnlTracker || this.ledger.dailyPnlTracker.dateStr !== todayKey) {
       this.ledger.dailyPnlTracker = { dateStr: todayKey, realizedPnlUsd: 0 };
       this.sessionRealizedPnlUsd = 0;
+      this.sessionDdLockUntilMs = 0;
     }
     this.ledger.dailyPnlTracker.realizedPnlUsd = Number((Number(this.ledger.dailyPnlTracker.realizedPnlUsd || 0) + pnlUsd).toFixed(2));
     this.sessionRealizedPnlUsd = Number((Number(this.sessionRealizedPnlUsd || 0) + pnlUsd).toFixed(2));
@@ -4158,6 +4223,7 @@ class AutoTradingEngine {
     this.lastLossCooldownUntil = {};
     this.lastLossDirection = {};
     this.sessionRealizedPnlUsd = 0;
+    this.sessionDdLockUntilMs = 0;
     this.basketPeakPnlByMarket = {};
     this.pushActivity(
       'BROKER_LIMIT_CUTLOSS_RESET',
@@ -5031,14 +5097,33 @@ class AutoTradingEngine {
         const todayDateStr = new Date().toISOString().slice(0, 10);
         if (this.ledger.dailyPnlTracker?.dateStr !== todayDateStr) {
           this.sessionRealizedPnlUsd = 0;
+          this.sessionDdLockUntilMs = 0;
         }
         const sessionPnlNow = Number(this.sessionRealizedPnlUsd || 0);
         const refBalForDaily = (this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0)
           ? Number(this.ledger.mt5Status.balance)
           : Number(this.ledger.balanceUsd || 500);
-        const isDailyDdLocked = refBalForDaily > 0 && sessionPnlNow <= -(refBalForDaily * 0.05);
+        // v2.158.0 (9 ธ.ค. 2026 ผู้ใช้สั่ง): ชน -5% แล้วพัก 60 นาทีปลดเอง ไม่ต้องรอกด Stop/Start บน VPS [RULE-17]
+        const ddLock = evaluateSessionDrawdownLock({
+          sessionPnlUsd: sessionPnlNow,
+          balance: refBalForDaily,
+          lockUntilMs: this.sessionDdLockUntilMs || 0,
+          nowMs: Date.now()
+        });
+        if (ddLock.resetSession) {
+          this.sessionRealizedPnlUsd = 0;
+          this.sessionDdLockUntilMs = 0;
+          this.pushActivity('DAILY_DD_LOCK_RELEASED', 'SYSTEM', 'ครบเวลาพัก 60 นาทีหลังชน -5% → เริ่มนับ PnL รอบใหม่ กลับมาเปิดไม้ได้');
+        } else if (ddLock.justLocked) {
+          this.sessionDdLockUntilMs = ddLock.lockUntilMs;
+          this.pushActivity('DAILY_DD_LOCK_START', 'SYSTEM', `ขาดทุนสะสมรอบนี้ ${sessionPnlNow.toFixed(2)} เกิน -5% ของทุน ${refBalForDaily.toFixed(2)} → พักเปิดไม้ใหม่ ${ddLock.remainingMin} นาที`);
+        }
+        this.ledger.sessionDdLock = ddLock.locked
+          ? { locked: true, untilAt: new Date(ddLock.lockUntilMs).toISOString(), sessionPnlUsd: sessionPnlNow }
+          : { locked: false };
+        const isDailyDdLocked = ddLock.locked;
         if (isDailyDdLocked && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL')) {
-          this.pushActivity('DAILY_DD_LIMIT_SKIP', marketId, `ขาดทุนสะสมรอบนี้ ${sessionPnlNow.toFixed(2)} เกิน -5% ของ Balance — พักเปิดไม้ใหม่ (กดหยุดแล้วเริ่มใหม่เพื่อรีเซ็ต)`);
+          this.pushActivity('DAILY_DD_LIMIT_SKIP', marketId, `ขาดทุนสะสมรอบนี้ ${sessionPnlNow.toFixed(2)} เกิน -5% ของ Balance — พักเปิดไม้ใหม่อีก ${ddLock.remainingMin} นาที`);
         }
         const lossDirInfo = this.lastLossDirection?.[marketId];
         const blockedSameSideAfterLoss = !recoveryFlipSignal && Boolean(lossDirInfo && lossDirInfo.side === effectiveSignal && Date.now() < Number(lossDirInfo.untilMs || 0));
@@ -5061,9 +5146,16 @@ class AutoTradingEngine {
         }
         const isSidewayMidScore = analysis.regime === 'RANGING' && Math.abs(Number(analysis.compositeScore ?? 50) - 50) < 8;
         // M1 + M5 Alligator + Moving Average + Momentum + Bears/Bulls Power Confluence Gate (8 ธ.ค. 2026 ผู้ใช้สั่ง)
+        /*
+          ปัญหาเดิม (v2.153.0–v2.157.0): Short-Term Candle Vision อ้างตัวแปร m1CandlesForConfluence ที่ไม่เคยประกาศ
+                      → ReferenceError ทุกครั้งที่สัญญาณผ่านทุกด่านจนถึงขั้นเปิดไม้ → scanLoop พังทั้งรอบ ไม่มีออเดอร์ออกเลย
+                      (VPS log 9 ธ.ค. 2026: 3,189 ครั้ง ตั้งแต่ 10:19 น.)
+          แก้ (v2.158.0, 9 ธ.ค. 2026 ผู้ใช้สั่ง): ประกาศเป็นแท่ง M1 ชุดเดียวกับที่ใช้ทำ Confluence [RULE-17]
+        */
+        const m1CandlesForConfluence = candles;
         const m5CandlesForConfluence = aggregateM1ToM5Candles(candles);
         const m1m5Confluence = evaluateM1M5Confluence({
-          m1Candles: candles,
+          m1Candles: m1CandlesForConfluence,
           m5Candles: m5CandlesForConfluence,
           signal: effectiveSignal,
           price: analysis.price
@@ -5241,9 +5333,9 @@ class AutoTradingEngine {
             marketId,
             maxRiskPct: true
           });
-          const valuePerLotPerPoint = marketId === 'USDJPY'
-            ? 650
-            : (marketId === 'EURUSD' || marketId === 'GBPUSD' ? 100_000 : (marketId === 'BTCUSD' ? 1 : 100));
+          // ใช้ตารางกลาง getValuePerLotPerPoint (v2.158.0): ตารางเดิมลืม AUDUSD → นับเป็น 100 แทน 100,000
+          // ทำให้ประเมินความเสี่ยง AUDUSD ต่ำไป 1000 เท่า และออก Lot ใหญ่ถึง 1.0 (เฉลี่ย 0.49 ใน D1) [RULE-17]
+          const valuePerLotPerPoint = getValuePerLotPerPoint(marketId);
           const estRiskAmt = Number((stopDist * dyn.lot * valuePerLotPerPoint).toFixed(2));
           if (pendSetup.executionType === 'MARKET' && analysis.isVolatilitySpike) {
             this.pushActivity('VOLATILITY_SPIKE_SKIP', marketId, `งดยิง MARKET ชั่วคราว: แท่ง M1 สวิงแรง (${analysis.latestBarRange}) เกินขอบเขต SL สั้น`);
@@ -5275,7 +5367,14 @@ class AutoTradingEngine {
             : maxLot;
           const effMinLot = Math.min(minLot, safeEquityMaxLot);
           const effMaxLot = Math.min(maxLot, safeEquityMaxLot, brainMaxLot);
-          const orderLot = Math.max(effMinLot, Math.min(effMaxLot, Number((Number(riskCheck.cappedLot || rawOrderLot) * riskCheck.lotScale).toFixed(2))));
+          const preBudgetLot = Math.max(effMinLot, Math.min(effMaxLot, Number((Number(riskCheck.cappedLot || rawOrderLot) * riskCheck.lotScale).toFixed(2))));
+          // ด่านสุดท้าย v2.158.0: ตัด Lot ให้เสี่ยงไม่เกินเพดานรายคู่ และข้ามไม้หาก minLot ยังเสี่ยงเกิน 2% ของทุน [RULE-17]
+          const budget = capLotByRiskBudget({ marketId, balance: activeBalance, stopDist, lot: preBudgetLot, minLot, isCent });
+          if (!budget.allowed) {
+            this.pushActivity('RISK_BUDGET_SKIP', marketId, budget.reason);
+            continue;
+          }
+          const orderLot = budget.lot;
           const orderTarget = Math.max(isCent ? 15 : 1.5, isCent ? Math.round((orderLot / 0.1) * 100) : Number(((orderLot / 0.1) * 1.0).toFixed(2)));
           const units = computePositionUnits(marketId, orderLot, isCent);
           const riskUsd = Number((stopDist * orderLot * valuePerLotPerPoint).toFixed(2));
@@ -5453,8 +5552,26 @@ class AutoTradingEngine {
             // วาง Companion LIMIT (ดักย่อ/ดักเด้ง) ควบคู่กับไม้หลักเมื่อยังมีโควตา Lot เหลืออยู่ (3 ธ.ค. 2026 ผู้ใช้สั่ง)
             const compSetup = dualSetup?.companionLimit;
             const lotAfterPrimary = Number((remainingLotForMarket - (canRecord ? orderLot : 0)).toFixed(2));
-            if (compSetup && lotAfterPrimary >= minLot && marketPendingCount < 4) {
-              const compLot = Math.max(minLot, Math.min(lotAfterPrimary, orderLot));
+            // Companion ต้องผ่านงบความเสี่ยงของตัวเองด้วย (ระยะ SL ไม่เท่าไม้หลัก) และรวมกับไม้หลักแล้วไม่เกิน 2% ของทุน (v2.158.0) [RULE-17]
+            const compStopDist = compSetup ? Math.abs(Number(compSetup.entryPrice) - Number(compSetup.stopLoss)) : 0;
+            const primaryRiskPct = canRecord ? Number(budget.riskPct || 0) : 0;
+            const compBudget = compSetup
+              ? capLotByRiskBudget({
+                  marketId,
+                  balance: activeBalance,
+                  stopDist: compStopDist,
+                  lot: Math.min(lotAfterPrimary, orderLot),
+                  minLot,
+                  isCent,
+                  maxRiskPct: Math.max(0.01, Math.min(PER_TRADE_MAX_RISK_PCT[marketId] || 1.5, 2.0 - primaryRiskPct)),
+                  hardSkipPct: Math.max(0, 2.0 - primaryRiskPct)
+                })
+              : { allowed: false };
+            if (compSetup && !compBudget.allowed && compBudget.reason) {
+              this.pushActivity('COMPANION_RISK_SKIP', marketId, `งดวาง Companion: ${compBudget.reason}`);
+            }
+            if (compSetup && compBudget.allowed && lotAfterPrimary >= minLot && marketPendingCount < 4) {
+              const compLot = Math.max(minLot, Math.min(lotAfterPrimary, orderLot, compBudget.lot));
               const compUnits = computePositionUnits(marketId, compLot, isCent);
               const compTarget = Math.max(isCent ? 15 : 1.5, isCent ? Math.round((compLot / 0.1) * 100) : Number(((compLot / 0.1) * 1.0).toFixed(2)));
               let compTicket = null;
@@ -5988,6 +6105,8 @@ module.exports = {
   TRADING_MARKETS,
   computePositionUnits,
   computeDynamicLotSize,
+  capLotByRiskBudget,
+  evaluateSessionDrawdownLock,
   evaluatePairQualityGate,
   analyzeShortTermCandleVision,
   evaluatePortfolioCap,

@@ -6436,3 +6436,46 @@ test('Startup Race Guard (MT5_LOCAL & 6-Pair Preservation) & High-Confidence >=7
   const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
   assert.match(appSrc, /SYNCING\.\.\./);
 });
+
+test('v2.158.0 Scan-Loop Crash Fix, Risk Budget per Order & Auto-Release Session DD Lock', () => {
+  const eng = require('../electron/tradingEngine.cjs');
+
+  // 1) ต้นเหตุหลักที่ไม่เทรด: m1CandlesForConfluence ต้องถูกประกาศก่อนใช้ (VPS log 3,189 ReferenceError)
+  const src = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  const declIdx = src.indexOf('const m1CandlesForConfluence = candles;');
+  const useIdx = src.indexOf('m1Candles: m1CandlesForConfluence,');
+  assert.ok(declIdx > 0, 'm1CandlesForConfluence must be declared');
+  assert.ok(useIdx > declIdx, 'declaration must come before first use');
+  // ตาราง valuePerLotPerPoint ต้องใช้ตารางกลาง (เดิมลืม AUDUSD)
+  assert.match(src, /const valuePerLotPerPoint = getValuePerLotPerPoint\(marketId\);/);
+
+  // 2) Risk Budget: ไม้ BTC 0.4 lot SL 68 บนทุน $1,612 ต้องถูกตัดเหลือ <= 1.5%
+  const btc = eng.capLotByRiskBudget({ marketId: 'BTCUSD', balance: 1612.55, stopDist: 68, lot: 0.4, minLot: 0.01 });
+  assert.equal(btc.allowed, true);
+  assert.ok(btc.riskPct <= 1.5, `btc riskPct ${btc.riskPct}`);
+  assert.ok(btc.lot < 0.4);
+  // AUDUSD 1.0 lot ต้องถูกตัดลงตามมูลค่าจริง 100,000/lot
+  const aud = eng.capLotByRiskBudget({ marketId: 'AUDUSD', balance: 1612.55, stopDist: 0.0010, lot: 1, minLot: 0.01 });
+  assert.ok(aud.lot < 1 && aud.riskPct <= 1.5);
+  // ทุนเล็ก + SL กว้าง: แม้ minLot ยังเสี่ยงเกิน 2% → ต้องข้ามไม้
+  const tiny = eng.capLotByRiskBudget({ marketId: 'XAUUSD', balance: 100, stopDist: 5, lot: 0.03, minLot: 0.01 });
+  assert.equal(tiny.allowed, false);
+  assert.match(tiny.reason, /ข้ามไม้นี้/);
+  // บัญชี Cent ไม่ใช้ด่านนี้
+  assert.equal(eng.capLotByRiskBudget({ marketId: 'XAUUSD', balance: 100, stopDist: 5, lot: 0.03, isCent: true }).allowed, true);
+
+  // 3) Session DD Lock: ชน -5% → ล็อก 60 นาที → ครบเวลาแล้วปลดเอง
+  const now = 1_800_000_000_000;
+  const notLocked = eng.evaluateSessionDrawdownLock({ sessionPnlUsd: -50, balance: 1612.55, nowMs: now });
+  assert.equal(notLocked.locked, false);
+  const locked = eng.evaluateSessionDrawdownLock({ sessionPnlUsd: -102.9, balance: 1612.55, nowMs: now });
+  assert.equal(locked.locked, true);
+  assert.equal(locked.justLocked, true);
+  assert.equal(locked.lockUntilMs, now + 60 * 60 * 1000);
+  const still = eng.evaluateSessionDrawdownLock({ sessionPnlUsd: -102.9, balance: 1612.55, lockUntilMs: locked.lockUntilMs, nowMs: now + 30 * 60 * 1000 });
+  assert.equal(still.locked, true);
+  assert.equal(still.remainingMin, 30);
+  const released = eng.evaluateSessionDrawdownLock({ sessionPnlUsd: -102.9, balance: 1612.55, lockUntilMs: locked.lockUntilMs, nowMs: now + 60 * 60 * 1000 });
+  assert.equal(released.locked, false);
+  assert.equal(released.resetSession, true);
+});
