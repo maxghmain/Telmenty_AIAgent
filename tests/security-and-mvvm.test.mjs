@@ -6544,3 +6544,67 @@ test('Clean App Exit + Confirm Modal, Portfolio +1% Close All & Temp Loss-Revers
   assert.match(htmlSrc, /modal-confirm-exit/);
   assert.match(htmlSrc, /chk-exit-close-all/);
 });
+
+test('Portfolio Peak Trailing (+1% Arm / >50% Drawdown Close) & TP Cascade Close All (v2.160.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { evaluateBasketRiskAndClose } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  const positions = [
+    { id: 't1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3760, units: 10, openedAt: new Date().toISOString() },
+    { id: 't2', marketId: 'USDJPY', side: 'SELL', entryPrice: 160.5, units: 100, openedAt: new Date().toISOString() }
+  ];
+
+  // 1) ถึง +1% ของทุน 1,600 (16 Cent) -> เริ่ม Arm แต่ยังไม่ปิด
+  const rArm = evaluateBasketRiskAndClose({
+    openPositions: positions,
+    latestAnalyses: { XAUUSD: { price: 3762.0 }, USDJPY: { price: 160.54 } }, // +20 - 4 = +16 (1%)
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: 0
+  });
+  assert.equal(rArm.closeItems.length, 0);
+  assert.equal(rArm.nextPortfolioPeakPnlUsd, 16);
+
+  // 2) กำไรวิ่งต่อเป็น 20 Cent -> ยังไม่ปิด และ Peak ขยับเป็น 20
+  const rPeak20 = evaluateBasketRiskAndClose({
+    openPositions: positions,
+    latestAnalyses: { XAUUSD: { price: 3762.4 }, USDJPY: { price: 160.54 } }, // +24 - 4 = +20
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: rArm.nextPortfolioPeakPnlUsd
+  });
+  assert.equal(rPeak20.closeItems.length, 0);
+  assert.equal(rPeak20.nextPortfolioPeakPnlUsd, 20);
+
+  // 3) ย่อลงเหลือ 10.5 Cent (ลดลง < 50% ของ 20) -> ยังไม่ปิด
+  const rHold = evaluateBasketRiskAndClose({
+    openPositions: positions,
+    latestAnalyses: { XAUUSD: { price: 3761.45 }, USDJPY: { price: 160.54 } }, // +14.5 - 4 = +10.5
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: rPeak20.nextPortfolioPeakPnlUsd
+  });
+  assert.equal(rHold.closeItems.length, 0);
+  assert.equal(rHold.nextPortfolioPeakPnlUsd, 20);
+
+  // 4) ย่อลงเหลือ 9.5 Cent (ลดลงเกิน 50% ของ 20) -> ปิดทั้งหมดทันที!
+  const rTrigger = evaluateBasketRiskAndClose({
+    openPositions: positions,
+    latestAnalyses: { XAUUSD: { price: 3761.35 }, USDJPY: { price: 160.54 } }, // +13.5 - 4 = +9.5
+    balance: 1600,
+    portfolioProfitArmPct: 1.0,
+    portfolioGivebackRatio: 0.50,
+    portfolioPeakPnlUsd: rHold.nextPortfolioPeakPnlUsd
+  });
+  assert.equal(rTrigger.closeItems.length, 2);
+  assert.equal(rTrigger.closeItems[0].reason, 'PORTFOLIO_PEAK_TRAILING_CLOSE');
+  assert.equal(rTrigger.nextPortfolioPeakPnlUsd, 0);
+
+  // 5) ตรวจ TP Cascade Close All ใน tradingEngine.cjs
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /TP_CASCADE_CLOSE_ALL/);
+});

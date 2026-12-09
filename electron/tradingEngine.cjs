@@ -956,6 +956,9 @@ function evaluateBasketRiskAndClose({
   pairCutLossPct = -3.0,
   portfolioCutLossPct = -6.0,
   portfolioProfitTargetPct = 0,
+  portfolioPeakPnlUsd = 0,
+  portfolioProfitArmPct = 0,
+  portfolioGivebackRatio = 0.50,
   gracePeriodMs = 20_000
 } = {}) {
   const safeBal = Math.max(10, Number(balance || 500));
@@ -986,8 +989,51 @@ function evaluateBasketRiskAndClose({
   const actions = [];
   const pairSummaries = {};
 
-  // Portfolio Global Profit Close (9 ธ.ค. 2026 ผู้ใช้สั่ง): เมื่อผลรวมกำไรสุทธิทั้งพอร์ต >= +1% ของ Balance ให้ปิดรวบทุกไม้ทุกคู่เงินพร้อมกันทันที
+  // 1) Portfolio Peak Trailing Close (9 ธ.ค. 2026 ผู้ใช้สั่ง): เมื่อกำไรรวมถึง +1% ของ Balance ให้เริ่มจำยอดสูงสุด (Peak)
+  // หากยอดกำไรลดลงเกิน 50% ของยอดสูงสุดที่เคยทำได้ (เช่น ได้ 20 Cent แล้วลดลงต่ำกว่า 10 Cent) ให้ปิด Order ทั้งหมดทันที
   const totalPortfolioPct = Number(((portfolioNetPnlUsd / safeBal) * 100).toFixed(2));
+  let nextPortfolioPeakPnlUsd = list.length === 0 ? 0 : Number(portfolioPeakPnlUsd || 0);
+  if (portfolioProfitArmPct > 0 && list.length > 0) {
+    if (totalPortfolioPct >= portfolioProfitArmPct || nextPortfolioPeakPnlUsd > 0) {
+      nextPortfolioPeakPnlUsd = Number(Math.max(nextPortfolioPeakPnlUsd, portfolioNetPnlUsd).toFixed(2));
+    }
+    const peakArmedPct = (nextPortfolioPeakPnlUsd / safeBal) * 100;
+    if (nextPortfolioPeakPnlUsd > 0 && peakArmedPct >= portfolioProfitArmPct && portfolioNetPnlUsd < nextPortfolioPeakPnlUsd * portfolioGivebackRatio) {
+      for (const [marketId, items] of Object.entries(byMarket)) {
+        closedMarketIds.add(marketId);
+        delete nextBasketPeakByMarket[marketId];
+        for (const it of items) {
+          closeItems.push({ id: it.pos.id, marketId, exitPrice: it.exitPrice, pnlUsd: it.pnlUsd, reason: 'PORTFOLIO_PEAK_TRAILING_CLOSE' });
+        }
+        pairSummaries[marketId] = {
+          count: items.length,
+          netPnlUsd: Number(items.reduce((s, it) => s + it.pnlUsd, 0).toFixed(2)),
+          netPnlPct: Number(((items.reduce((s, it) => s + it.pnlUsd, 0) / safeBal) * 100).toFixed(2)),
+          peakPnlUsd: 0
+        };
+      }
+      actions.push({
+        type: 'PORTFOLIO_PEAK_TRAILING',
+        marketId: 'ALL',
+        reason: 'PORTFOLIO_PEAK_TRAILING_CLOSE',
+        count: closeItems.length,
+        netPnlUsd: portfolioNetPnlUsd,
+        peakPnlUsd: nextPortfolioPeakPnlUsd,
+        netPnlPct: totalPortfolioPct
+      });
+      return {
+        closeItems,
+        actions,
+        nextBasketPeakByMarket,
+        nextPortfolioPeakPnlUsd: 0,
+        portfolioNetPnlUsd,
+        portfolioNetPnlPct: totalPortfolioPct,
+        pairSummaries
+      };
+    }
+  }
+
+  // 2) Portfolio Global Profit Close (กรณีกำหนด target ปิดทันที)
   if (portfolioProfitTargetPct > 0 && list.length > 0 && portfolioNetPnlUsd > 0 && totalPortfolioPct >= portfolioProfitTargetPct) {
     for (const [marketId, items] of Object.entries(byMarket)) {
       closedMarketIds.add(marketId);
@@ -1014,6 +1060,7 @@ function evaluateBasketRiskAndClose({
       closeItems,
       actions,
       nextBasketPeakByMarket,
+      nextPortfolioPeakPnlUsd: 0,
       portfolioNetPnlUsd,
       portfolioNetPnlPct: totalPortfolioPct,
       pairSummaries
@@ -1136,7 +1183,8 @@ function evaluateBasketRiskAndClose({
     pairSummaries,
     portfolioNetPnlUsd,
     portfolioNetPnlPct,
-    nextBasketPeakByMarket
+    nextBasketPeakByMarket,
+    nextPortfolioPeakPnlUsd
   };
 }
 
@@ -4809,6 +4857,9 @@ class AutoTradingEngine {
             if ((pos.trailingActivated || syncReason === 'MT5_TP_HIT') && Number(closedRec?.pnlUsd || 0) > 0) {
               trailingClosedProfit += Number(closedRec.pnlUsd || 0);
             }
+            if (syncReason === 'MT5_TP_HIT' && Number(closedRec?.pnlUsd || 0) > 0) {
+              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedRec.pnlUsd}) → สั่งปิด Order ที่เหลือทั้งหมดทันที`;
+            }
             continue;
           }
           if (liveMt5) {
@@ -4831,7 +4882,10 @@ class AutoTradingEngine {
             if (pos.executionMode === 'MT5_LOCAL' && pos.mt5Ticket) {
               await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
             }
-            this.closePositionRecord(pos, pos.takeProfit, 'TAKE_PROFIT_CAP');
+            const closedTp = this.closePositionRecord(pos, pos.takeProfit, 'TAKE_PROFIT_CAP');
+            if (Number(closedTp?.pnlUsd || 0) > 0) {
+              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedTp.pnlUsd}) → สั่งปิด Order ที่เหลือทั้งหมดทันที`;
+            }
           } else {
             // Soft Pre-SL Early Exit: ชิงปิดก่อนถึง Hard SL เพื่อลดโอกาสเกิด Slippage ทะลุ SL (5 ธ.ค. ผู้ใช้สั่ง)
             const spreadPrice = Number(liveMt5?.spreadPrice || (analysis.spreadPips ? analysis.spreadPips * spec.pipSize : spec.pipSize * 2));
@@ -5742,7 +5796,15 @@ class AutoTradingEngine {
         }
       }
 
-      // ระบบรวบไม้แบบ Hybrid (Per-Pair Net-Profit / Cut-Loss + Portfolio Emergency Drawdown Guard) (2 ธ.ค. ผู้ใช้สั่ง)
+      // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ ให้ปิด Order ที่เหลือทั้งหมดทันที
+      if (this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
+        this.pushActivity('TP_CASCADE_CLOSE_ALL', 'SYSTEM', this._tpCascadeTriggerMsg);
+        await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
+        this.portfolioPeakPnlUsd = 0;
+      }
+      this._tpCascadeTriggerMsg = '';
+
+      // ระบบรวบไม้แบบ Hybrid (Arm ที่ +1% แล้วปิดเมื่อกำไรลดลงเกิน 50% ของ Peak + Per-Pair Net-Profit / Cut-Loss) (9 ธ.ค. 2026 ผู้ใช้สั่ง)
       const activeBalanceForBasket = this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
         ? Number(this.ledger.mt5Status.balance)
         : Number(this.ledger.balanceUsd || 500);
@@ -5757,9 +5819,13 @@ class AutoTradingEngine {
         pairProfitTargetPct: 4.0,
         pairCutLossPct: -8.0,
         portfolioCutLossPct: -12.0,
-        portfolioProfitTargetPct: 1.0
+        portfolioProfitTargetPct: 0,
+        portfolioPeakPnlUsd: Number(this.portfolioPeakPnlUsd || 0),
+        portfolioProfitArmPct: 1.0,
+        portfolioGivebackRatio: 0.50
       });
       this.basketPeakPnlByMarket = basketEval.nextBasketPeakByMarket;
+      this.portfolioPeakPnlUsd = Number(basketEval.nextPortfolioPeakPnlUsd || 0);
       if (basketEval.closeItems.length > 0) {
         const closeById = new Map(basketEval.closeItems.map((c) => [c.id, c]));
         const keptPositions = [];
