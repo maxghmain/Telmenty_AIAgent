@@ -641,7 +641,10 @@ function analyzeShortTermCandleVision({ candles = [], m1Candles = [], signal = '
  * - ปรับจากล็อกแข็ง 3 ไม้รวม เป็นรองรับครบ 6 คู่เงิน (6 ไม้) และขยายได้ถึง 8 ไม้ถ้าพอร์ตยังบวกหรือสัญญาณถูกทาง >= 72%
  * - ต่อคู่เงินเมื่อ Balance < 500: ปกติ 1 ไม้/คู่ แต่ถ้าไม้เดิมในคู่นั้นกำลังกำไรสุทธิ (> 0) และสัญญาณมั่นใจ >= 72% อนุญาต Scale-In ได้ 2 ไม้/คู่
  */
-function evaluatePortfolioCap({ openPositions = [], marketId, balance = 500, isCent = false, winProbability = 55, currentPrice = 0 } = {}) {
+function evaluatePortfolioCap({ openPositions = [], marketId, balance = 500, isCent = false, winProbability = 55, currentPrice = 0, unlimitedByConfidence = false } = {}) {
+  if (unlimitedByConfidence) {
+    return { allowed: true, code: 'OK', reason: '' };
+  }
   const list = Array.isArray(openPositions) ? openPositions : [];
   const safeBal = Number(balance || 500);
   const winProb = Number(winProbability || 0);
@@ -676,6 +679,31 @@ function evaluatePortfolioCap({ openPositions = [], marketId, balance = 500, isC
     }
   }
   return { allowed: true, code: 'OK', reason: '' };
+}
+
+/**
+ * ตรวจสอบว่า Error จาก MT5/Broker เป็นข้อจำกัดจำนวนไม้, Margin หรือ Volume Limit ของโบรกเกอร์หรือไม่ (9 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function isBrokerOrderLimitError(errMsg = '') {
+  const txt = String(errMsg || '').trim();
+  if (!txt) return false;
+  return /no money|not enough|margin|10019|10022|10035|max.*order|too many|volume.*limit|orders?\s*limit|exceeded/i.test(txt);
+}
+
+/**
+ * เรียงลำดับออเดอร์ที่เปิดอยู่จาก "เสียหายน้อยที่สุด (กำไรสูงสุด/ขาดทุนน้อยสุด) -> เสียหายมากสุด"
+ * เพื่อใช้ตัด Cutloss แบบเสียหายน้อยที่สุดแล้วรีเซ็ตระบบเมื่อติดข้อจำกัด Broker (9 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function sortPositionsLeastDamageFirst(openPositions = [], latestAnalyses = {}) {
+  const list = Array.isArray(openPositions) ? [...openPositions] : [];
+  const calcPnl = (pos) => {
+    if (Number.isFinite(Number(pos?.unrealizedPnlUsd))) return Number(pos.unrealizedPnlUsd);
+    const entry = Number(pos?.entryPrice || 0);
+    const cur = Number(latestAnalyses?.[pos?.marketId]?.price || entry);
+    const diff = pos?.side === 'BUY' ? (cur - entry) : (entry - cur);
+    return Number((diff * Number(pos?.units || 0)).toFixed(2));
+  };
+  return list.sort((a, b) => calcPnl(b) - calcPnl(a));
 }
 
 /**
@@ -903,7 +931,26 @@ function evaluateBasketRiskAndClose({
       continue;
     }
 
+    const hasBuy = items.some((it) => it.pos.side === 'BUY');
+    const hasSell = items.some((it) => it.pos.side === 'SELL');
+    const isHedgedPair = hasBuy && hasSell;
     const allOutsideGrace = items.every((it) => !it.inGracePeriod);
+
+    // Hedge Recovery Mode (9 ธ.ค. 2026 ผู้ใช้สั่ง): เมื่อถือทั้ง BUY และ SELL (กันทุนออกแล้ว) ห้าม Cutloss เด็ดขาด — รอจนผลรวมกำไรสุทธิค่อยปิดรวบแล้วออกไม้ใหม่ทันที
+    if (isHedgedPair) {
+      const hedgeProfitReady = allOutsideGrace && netPnlUsd > 0 && (netPnlPct >= 0.15 || netPnlUsd >= 0.50);
+      if (hedgeProfitReady) {
+        closedMarketIds.add(marketId);
+        delete nextBasketPeakByMarket[marketId];
+        for (const it of items) {
+          closeItems.push({ id: it.pos.id, marketId, exitPrice: it.exitPrice, pnlUsd: it.pnlUsd, reason: 'HEDGE_RECOVERY_PROFIT_CLOSE' });
+        }
+        actions.push({ type: 'HEDGE_RECOVERY_PROFIT', marketId, reason: 'HEDGE_RECOVERY_PROFIT_CLOSE', count: items.length, netPnlUsd, netPnlPct });
+      }
+      pairSummaries[marketId] = { count: items.length, netPnlUsd, netPnlPct, peakPnlUsd: 0, isHedgedPair: true };
+      continue;
+    }
+
     if (allOutsideGrace && netPnlPct <= pairCutLossPct) {
       closedMarketIds.add(marketId);
       delete nextBasketPeakByMarket[marketId];
@@ -955,7 +1002,12 @@ function evaluateBasketRiskAndClose({
 
   if (remainingPortfolioPnlPct <= portfolioCutLossPct) {
     const losingMarkets = Object.entries(byMarket)
-      .filter(([mId]) => !closedMarketIds.has(mId))
+      .filter(([mId, items]) => {
+        if (closedMarketIds.has(mId)) return false;
+        const hasB = items.some((it) => it.pos.side === 'BUY');
+        const hasS = items.some((it) => it.pos.side === 'SELL');
+        return !(hasB && hasS); // คู่ที่ Hedge 2 ทางอยู่ (กันทุนออกแล้ว) ไม่โดน Portfolio Cutloss (9 ธ.ค. 2026)
+      })
       .map(([mId, items]) => ({
         marketId: mId,
         items,
@@ -4061,6 +4113,46 @@ class AutoTradingEngine {
     return this.getState();
   }
 
+  /**
+   * เมื่อออกไม้ไม่ได้เพราะติดข้อจำกัดของ Broker (Margin/Max Orders/No Money):
+   * ตัด Cutloss เรียงจากไม้ที่เสียหายน้อยที่สุดไปมากสุดจนครบ (ตัดไม้ทั้งหมด) แล้วยกเลิก Pending + รีเซ็ต Cooldown เพื่อเริ่มระบบใหม่ทันที (9 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
+  async executeBrokerLimitLeastDamageReset(mt5Auth = {}, triggerMarketId = 'SYSTEM', reasonMsg = '') {
+    const ordered = sortPositionsLeastDamageFirst(this.ledger.openPositions || [], this.ledger.latestAnalyses || {});
+    let closedCount = 0;
+    for (const pos of ordered) {
+      if (this.ledger.executionMode === 'MT5_LOCAL' && pos.mt5Ticket) {
+        await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+      const exitPx = Number(this.ledger.latestAnalyses?.[pos.marketId]?.price || pos.entryPrice);
+      this.closePositionRecord(pos, exitPx, 'BROKER_LIMIT_CUTLOSS_RESET');
+      closedCount += 1;
+    }
+    this.ledger.openPositions = [];
+
+    for (const pend of (this.ledger.pendingOrders || [])) {
+      if (this.ledger.executionMode === 'MT5_LOCAL' && pend.mt5Ticket) {
+        await cancelMt5PendingOrder(pend.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+    }
+    this.ledger.pendingOrders = [];
+
+    // รีเซ็ต Cooldown และ Session DD เพื่อให้ระบบเริ่มเปิดรอบใหม่ได้ทันที
+    this.lastEntryAtByMarket = {};
+    this.lastLossCooldownUntil = {};
+    this.lastLossDirection = {};
+    this.sessionRealizedPnlUsd = 0;
+    this.basketPeakPnlByMarket = {};
+    this.pushActivity(
+      'BROKER_LIMIT_CUTLOSS_RESET',
+      triggerMarketId,
+      `ติดข้อจำกัด Broker (${reasonMsg || 'Margin/Order Limit'}) → ตัด Cutloss เรียงจากเสียหายน้อยสุด ${closedCount} ไม้ และรีเซ็ตเริ่มระบบใหม่ทันที`
+    );
+    await this.saveLedger().catch(() => {});
+    this.onStateUpdate(this.getState());
+    return { ok: true, closedCount };
+  }
+
   async scanAndTradeOnce() {
     if (!this.isAuthorizedFn()) {
       const now = Date.now();
@@ -4799,7 +4891,8 @@ class AutoTradingEngine {
               const notMicroLoss = pUnrealized >= 0 || pLossR >= 0.45;
               // ไม้ที่กำลังกำไรอยู่ให้ Break-Even/Trailing/TP จัดการเอง ยกเว้นมั่นใจ >= 85%
               const profitProtected = pUnrealized > 0 && Number(analysis.winProbability || 0) < 85;
-              const allowCloseOpposite = p.marketId === marketId && p.side !== effectiveSignal
+              // ปลดล็อกเปิด Hedge 2 ทาง (BUY + SELL) ตามความมั่นใจ: งดปิดฝั่งตรงข้ามที่ขาดทุนด้วย SIGNAL_REVERSAL_CLOSE เพื่อเทรดแก้ไม้จนกว่ากำไร (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+              const allowCloseOpposite = false && p.marketId === marketId && p.side !== effectiveSignal
                 && pAgeReady
                 && notMicroLoss
                 && !profitProtected
@@ -5084,14 +5177,15 @@ class AutoTradingEngine {
             : Number(this.ledger.balanceUsd || 500);
           const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
           const maxLot = Math.max(minLot, Number(this.ledger.maxLot || 1.0));
-          // Smart Portfolio Cap (9 ธ.ค. 2026 ผู้ใช้สั่ง): รองรับครบ 6 คู่ (สูงสุด 8 ไม้ถ้าพอร์ตบวก/มั่นใจ >= 72%) และ Scale-In 2 ไม้/คู่เมื่อไม้เดิมกำไร
+          // ไม่จำกัดจำนวนไม้ ออกได้ทั้ง BUY/SELL ตามความมั่นใจ (9 ธ.ค. 2026 ผู้ใช้สั่ง)
           const capCheck = evaluatePortfolioCap({
             openPositions: this.ledger.openPositions,
             marketId,
             balance: activeBalance,
             isCent,
             winProbability: analysis.winProbability,
-            currentPrice: analysis.price
+            currentPrice: analysis.price,
+            unlimitedByConfidence: true
           });
           if (!capCheck.allowed) {
             this.pushActivity(capCheck.code, marketId, capCheck.reason);
@@ -5197,6 +5291,9 @@ class AutoTradingEngine {
                   this.ledger.mt5Status = { ...mt5Res, checkedAt: new Date().toISOString() };
                   this.pushActivity('MT5_ERROR', marketId, `MT5 ปฏิเสธ ${effectiveSignal} (${orderLot} lot): ${mt5Res.error || mt5Res.code || 'Unknown error'}`);
                   this.logError('trading:mt5Order', new Error(mt5Res.error || 'MT5 market order failed'), { marketId });
+                  if (isBrokerOrderLimitError(mt5Res.error || mt5Res.code || '') && (this.ledger.openPositions || []).length > 0) {
+                    await this.executeBrokerLimitLeastDamageReset(auth, marketId, mt5Res.error || mt5Res.code || '');
+                  }
                 }
               } else {
                 this.pushActivity('OPEN_PAPER', marketId, `เปิด ${effectiveSignal} ทันที [PAPER Market] ${orderLot} lot @ ${entryPrice}`);
@@ -5276,6 +5373,9 @@ class AutoTradingEngine {
                     `MT5 ปฏิเสธ Pending ${pendSetup.orderType} (${orderLot} lot): ${mt5Res.error || mt5Res.code || 'Unknown error'}`
                   );
                   this.logError('trading:mt5Order', new Error(mt5Res.error || 'MT5 pending order failed'), { marketId });
+                  if (isBrokerOrderLimitError(mt5Res.error || mt5Res.code || '') && (this.ledger.openPositions || []).length > 0) {
+                    await this.executeBrokerLimitLeastDamageReset(auth, marketId, mt5Res.error || mt5Res.code || '');
+                  }
                 }
               } else {
                 this.pushActivity(
@@ -5449,7 +5549,13 @@ class AutoTradingEngine {
           if (act.reason === 'BASKET_PAIR_CUTLOSS' || act.reason === 'PORTFOLIO_DD_CUTLOSS') {
             cutLossMarkets.add(act.marketId);
           }
-          const msg = act.reason === 'BASKET_NET_PROFIT'
+          if (act.reason === 'HEDGE_RECOVERY_PROFIT_CLOSE' || act.reason === 'BASKET_NET_PROFIT') {
+            // ปิดรวบกำไร Hedge / Basket แล้ว รีเซ็ต Cooldown ทันทีเพื่อออกออเดอร์ใหม่รอบถัดไปได้เลย (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+            if (this.lastEntryAtByMarket) this.lastEntryAtByMarket[act.marketId] = 0;
+          }
+          const msg = act.reason === 'HEDGE_RECOVERY_PROFIT_CLOSE'
+            ? `Hedge 2 ทางแก้ไม้สำเร็จ! ปิดรวบกำไรสุทธิ ${act.count} ไม้ (+${act.netPnlUsd} / +${act.netPnlPct}%) → พร้อมออกไม้ใหม่ทันที`
+            : act.reason === 'BASKET_NET_PROFIT'
             ? `รวบปิดทำกำไรสุทธิทั้งชุด ${act.count} ไม้ (${act.netPnlUsd >= 0 ? '+' : ''}${act.netPnlUsd} / ${act.netPnlPct >= 0 ? '+' : ''}${act.netPnlPct}%)`
             : act.reason === 'BASKET_PAIR_CUTLOSS'
               ? `รวบตัดขาดทุนรายคู่ ${act.count} ไม้ (${act.netPnlUsd} / ${act.netPnlPct}%)`
@@ -5866,6 +5972,8 @@ module.exports = {
   evaluatePairQualityGate,
   analyzeShortTermCandleVision,
   evaluatePortfolioCap,
+  isBrokerOrderLimitError,
+  sortPositionsLeastDamageFirst,
   computePendingOrderSetup,
   computeDualStopLimitSetup,
   shouldUseInstantMarket,

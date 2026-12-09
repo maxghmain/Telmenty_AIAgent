@@ -6314,3 +6314,75 @@ test('In-App Patch Auto-Updater Semver & Release Check (v2.155.0)', async () => 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Unlimited Confidence Entries, 2-Way Hedge Recovery & Broker-Limit Least-Damage Reset (v2.156.0)', async () => {
+  const os = await import('node:os');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    evaluatePortfolioCap,
+    evaluateBasketRiskAndClose,
+    isBrokerOrderLimitError,
+    sortPositionsLeastDamageFirst,
+    AutoTradingEngine
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) unlimitedByConfidence=true -> ไม่จำกัดจำนวนไม้
+  const tenOpen = Array.from({ length: 10 }, (_, i) => ({ marketId: 'XAUUSD', side: i % 2 === 0 ? 'BUY' : 'SELL', entryPrice: 3760 }));
+  assert.equal(evaluatePortfolioCap({ openPositions: tenOpen, marketId: 'XAUUSD', balance: 419, unlimitedByConfidence: true }).allowed, true);
+
+  // 2) Hedge 2 ทาง (BUY + SELL) -> ห้ามโดน BASKET_PAIR_CUTLOSS แม้ net ติดลบ, และปิดรวบเมื่อผลรวมกำไรสุทธิ (HEDGE_RECOVERY_PROFIT_CLOSE)
+  const hedgedLosing = [
+    { id: 'h1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10, openedAt: new Date(Date.now() - 300_000).toISOString() },
+    { id: 'h2', marketId: 'XAUUSD', side: 'SELL', entryPrice: 3760, units: 10, openedAt: new Date(Date.now() - 300_000).toISOString() }
+  ];
+  const evalHold = evaluateBasketRiskAndClose({
+    openPositions: hedgedLosing,
+    latestAnalyses: { XAUUSD: { price: 3765 } },
+    balance: 400,
+    pairCutLossPct: -3.0,
+    gracePeriodMs: 60_000
+  });
+  assert.equal(evalHold.closeItems.length, 0, 'Hedged pair must NOT be cutloss');
+
+  const hedgedProfit = [
+    { id: 'h1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3760, units: 10, openedAt: new Date(Date.now() - 300_000).toISOString() },
+    { id: 'h2', marketId: 'XAUUSD', side: 'SELL', entryPrice: 3765, units: 20, openedAt: new Date(Date.now() - 300_000).toISOString() }
+  ];
+  const evalProfit = evaluateBasketRiskAndClose({
+    openPositions: hedgedProfit,
+    latestAnalyses: { XAUUSD: { price: 3761 } }, // BUY +10, SELL +80 -> net +90
+    balance: 400,
+    gracePeriodMs: 60_000
+  });
+  assert.equal(evalProfit.closeItems.length, 2);
+  assert.equal(evalProfit.closeItems[0].reason, 'HEDGE_RECOVERY_PROFIT_CLOSE');
+
+  // 3) Broker-Limit Error Detection & Least-Damage-First Reset
+  assert.equal(isBrokerOrderLimitError('retcode=10019 No money'), true);
+  assert.equal(isBrokerOrderLimitError('Maximum open orders limit exceeded'), true);
+  assert.equal(isBrokerOrderLimitError('Invalid price'), false);
+
+  const sorted = sortPositionsLeastDamageFirst([
+    { id: 'bad', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10 },
+    { id: 'good', marketId: 'XAUUSD', side: 'SELL', entryPrice: 3770, units: 10 }
+  ], { XAUUSD: { price: 3765 } });
+  assert.equal(sorted[0].id, 'good', 'Least-damage / profitable order must close first');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-broker-reset-'));
+  try {
+    const eng = new AutoTradingEngine({ dataDir: tmpDir });
+    eng.ledger.openPositions = [
+      { id: 'p1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, stopLoss: 3760, takeProfit: 3790, units: 10, executionMode: 'PAPER' },
+      { id: 'p2', marketId: 'XAUUSD', side: 'SELL', entryPrice: 3770, stopLoss: 3780, takeProfit: 3750, units: 10, executionMode: 'PAPER' }
+    ];
+    eng.ledger.latestAnalyses = { XAUUSD: { price: 3765 } };
+    eng.lastEntryAtByMarket = { XAUUSD: Date.now() };
+    const res = await eng.executeBrokerLimitLeastDamageReset({}, 'XAUUSD', 'retcode=10019 No money');
+    assert.equal(res.closedCount, 2);
+    assert.equal(eng.ledger.openPositions.length, 0);
+    assert.equal(Object.keys(eng.lastEntryAtByMarket).length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
