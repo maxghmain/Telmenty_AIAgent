@@ -5102,7 +5102,8 @@ class AutoTradingEngine {
               trailingClosedProfit += Number(closedRec.pnlUsd || 0);
             }
             if (syncReason === 'MT5_TP_HIT' && Number(closedRec?.pnlUsd || 0) > 0) {
-              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedRec.pnlUsd}) → สั่งปิด Order ที่เหลือทั้งหมดทันที`;
+              this._tpCascadeRealizedPnlUsd = Number(this._tpCascadeRealizedPnlUsd || 0) + Number(closedRec.pnlUsd || 0);
+              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedRec.pnlUsd})`;
             }
             continue;
           }
@@ -5128,7 +5129,8 @@ class AutoTradingEngine {
             }
             const closedTp = this.closePositionRecord(pos, pos.takeProfit, 'TAKE_PROFIT_CAP');
             if (Number(closedTp?.pnlUsd || 0) > 0) {
-              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedTp.pnlUsd}) → สั่งปิด Order ที่เหลือทั้งหมดทันที`;
+              this._tpCascadeRealizedPnlUsd = Number(this._tpCascadeRealizedPnlUsd || 0) + Number(closedTp.pnlUsd || 0);
+              this._tpCascadeTriggerMsg = `${marketId} ชน TP แล้ว (+${closedTp.pnlUsd})`;
             }
           } else {
             // Soft Pre-SL Early Exit: ชิงปิดก่อนถึง Hard SL เพื่อลดโอกาสเกิด Slippage ทะลุ SL (5 ธ.ค. ผู้ใช้สั่ง)
@@ -6041,16 +6043,29 @@ class AutoTradingEngine {
         }
       }
 
-      // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ ให้ปิด Order ที่เหลือทั้งหมดทันที
+      // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ และผลรวมกำไรสุทธิทั้งพอร์ตเป็น + (> 0) ให้ปิด Order ที่เหลือทั้งหมดทันที
       if (this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
-        this.pushActivity('TP_CASCADE_CLOSE_ALL', 'SYSTEM', this._tpCascadeTriggerMsg);
-        const tpCloseRes = await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
-        this.portfolioPeakPnlUsd = 0;
-        if (tpCloseRes?.closedRecords?.length > 0) {
-          await this.reenterLosingAfterBasketClose(tpCloseRes.closedRecords, mt5Auth);
+        const remainingUnrealized = (this.ledger.openPositions || []).reduce((sum, p) => {
+          const hasMt5 = p.executionMode === 'MT5_LOCAL' && p.mt5Profit !== undefined && p.mt5Profit !== null && Number.isFinite(Number(p.mt5Profit));
+          if (hasMt5) return sum + Number(p.mt5Profit);
+          const curP = Number(this.ledger.latestAnalyses?.[p.marketId]?.price || p.entryPrice || 0);
+          const diff = p.side === 'BUY' ? (curP - Number(p.entryPrice || 0)) : (Number(p.entryPrice || 0) - curP);
+          return sum + diff * Number(p.units || 0);
+        }, 0);
+        const combinedTpPortfolioPnl = Number((Number(this._tpCascadeRealizedPnlUsd || 0) + remainingUnrealized).toFixed(2));
+        if (combinedTpPortfolioPnl > 0) {
+          this.pushActivity('TP_CASCADE_CLOSE_ALL', 'SYSTEM', `${this._tpCascadeTriggerMsg} และกำไรรวมทั้งพอร์ตเป็น +${combinedTpPortfolioPnl} → สั่งปิด Order ที่เหลือทั้งหมดทันที`);
+          const tpCloseRes = await this.closeAllPositionsAndPending({ reason: 'TP_CASCADE_CLOSE_ALL' });
+          this.portfolioPeakPnlUsd = 0;
+          if (tpCloseRes?.closedRecords?.length > 0) {
+            await this.reenterLosingAfterBasketClose(tpCloseRes.closedRecords, mt5Auth);
+          }
+        } else {
+          this.pushActivity('TP_CASCADE_DEFERRED', 'SYSTEM', `${this._tpCascadeTriggerMsg} แต่ผลรวมทั้งพอร์ตยังไม่เป็น + (${combinedTpPortfolioPnl}) → ยังไม่ปิดรวบไม้ที่เหลือ`);
         }
       }
       this._tpCascadeTriggerMsg = '';
+      this._tpCascadeRealizedPnlUsd = 0;
 
       // ขาดทุนถึง -5% ของทุน -> ปิดรวมไม้ขาดทุนทุกไม้ และเปิดไม้สวนในคู่เงินเดิมเท่าจำนวนที่ปิดไปทันที (9 ธ.ค. 2026 ผู้ใช้สั่ง)
       await this.executeFivePctLossReverse(mt5Auth);

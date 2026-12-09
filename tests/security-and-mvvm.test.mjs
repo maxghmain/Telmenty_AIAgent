@@ -6708,3 +6708,9 @@ test('Post-Basket-Close Immediate Loss Reverse Only for Losing Legs & Normal AI 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TP Cascade Requires Combined Portfolio Net Profit > 0 Before Closing All (v2.163.0)', () => {
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /combinedTpPortfolioPnl > 0/);
+  assert.match(engineSrc, /TP_CASCADE_DEFERRED/);
+});
