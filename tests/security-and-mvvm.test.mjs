@@ -6608,3 +6608,63 @@ test('Portfolio Peak Trailing (+1% Arm / >50% Drawdown Close) & TP Cascade Close
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /TP_CASCADE_CLOSE_ALL/);
 });
+
+test('5% Portfolio Loss Reverse Close & Equal-Count Opposite Re-Entry (v2.161.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const os = await import('node:os');
+  const req = createRequire(import.meta.url);
+  const {
+    AutoTradingEngine,
+    evaluateFivePctLossReverse
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  const oldTs = new Date(Date.now() - 120_000).toISOString();
+  const freshTs = new Date().toISOString();
+
+  // 1) ไม้ที่ขาดทุนยังอยู่ใน Grace Period 60s -> ต้องยังไม่ทริกเกอร์ Ping-Pong
+  const resGrace = evaluateFivePctLossReverse({
+    openPositions: [
+      { id: 'f1', marketId: 'XAUUSD', side: 'BUY', entryPrice: 3770, units: 10, openedAt: freshTs }
+    ],
+    latestAnalyses: { XAUUSD: { price: 3760 } }, // -100 (-6.25% ของ 1600)
+    balance: 1600,
+    lossTriggerPct: -5.0,
+    gracePeriodMs: 60_000
+  });
+  assert.equal(resGrace.triggered, false);
+
+  // 2) ขาดทุนรวมถึง -5% ของ Balance 1,600 (-80+) และพ้น Grace Period -> ปิดรวมเฉพาะไม้ขาดทุน + เปิดไม้สวน 1:1
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-v2161-'));
+  try {
+    const eng = new AutoTradingEngine({ dataDir: tmpDir });
+    eng.ledger.balanceUsd = 1600;
+    eng.ledger.executionMode = 'PAPER';
+    eng.ledger.latestAnalyses = {
+      XAUUSD: { price: 3760, atr14: 2.0 },
+      USDJPY: { price: 160.8, atr14: 0.2 },
+      EURUSD: { price: 1.0900, atr14: 0.001 }
+    };
+    eng.ledger.openPositions = [
+      { id: 'l1', marketId: 'XAUUSD', side: 'BUY', lot: 0.05, entryPrice: 3766, stopLoss: 3758, units: 10, executionMode: 'PAPER', openedAt: oldTs }, // -60
+      { id: 'l2', marketId: 'USDJPY', side: 'SELL', lot: 0.02, entryPrice: 160.55, stopLoss: 161.0, units: 100, executionMode: 'PAPER', openedAt: oldTs }, // -25 (รวมขาดทุน -85 = -5.31%)
+      { id: 'w1', marketId: 'EURUSD', side: 'BUY', lot: 0.01, entryPrice: 1.0880, stopLoss: 1.0860, units: 1000, executionMode: 'PAPER', openedAt: oldTs } // +2 (ไม้บวก ต้องไม่โดนปิด)
+    ];
+
+    const flipRes = await eng.executeFivePctLossReverse({});
+    assert.equal(flipRes.triggered, true);
+    assert.equal(flipRes.closedCount, 2, 'ต้องปิดเฉพาะไม้ที่ขาดทุน 2 ไม้');
+    assert.equal(flipRes.reversedCount, 2, 'ต้องเปิดไม้สวนเท่าจำนวนที่ปิดไป 2 ไม้');
+    assert.equal(eng.ledger.openPositions.length, 3, 'ต้องเหลือไม้บวกเดิม 1 + ไม้สวนใหม่ 2 = 3 ไม้');
+
+    const keptWin = eng.ledger.openPositions.find((p) => p.id === 'w1');
+    assert.ok(keptWin, 'ไม้ที่บวกอยู่ต้องยังเปิดอยู่');
+    const revXau = eng.ledger.openPositions.find((p) => p.marketId === 'XAUUSD' && p.planUsed === 'LOSS_5PCT_REVERSE_FLIP');
+    const revJpy = eng.ledger.openPositions.find((p) => p.marketId === 'USDJPY' && p.planUsed === 'LOSS_5PCT_REVERSE_FLIP');
+    assert.equal(revXau.side, 'SELL');
+    assert.equal(revXau.lot, 0.05);
+    assert.equal(revJpy.side, 'BUY');
+    assert.equal(revJpy.lot, 0.02);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

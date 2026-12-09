@@ -1,6 +1,6 @@
 {
   "name": "telmenty-agent-ai",
-  "version": "2.160.0",
+  "version": "2.161.0",
   "description": "Telmenty Agent AI - Electron MVVM Prompt Studio, Global Free API Key Hub & Antigravity-Style Session Orchestrator",
   "main": "electron/main.cjs",
   "scripts": {
