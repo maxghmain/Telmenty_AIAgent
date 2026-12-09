@@ -6280,3 +6280,37 @@ test('Smart Portfolio Cap (6-8 Orders) & Winning Scale-In (v2.154.0)', async () 
   assert.equal(blockScale.allowed, false);
   assert.equal(blockScale.code, 'MARKET_MAX_POS_SKIP');
 });
+
+test('In-App Patch Auto-Updater Semver & Release Check (v2.155.0)', async () => {
+  const os = await import('node:os');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { createCloudClient, compareSemver } = req(path.join(ROOT, 'electron/cloudClient.cjs'));
+
+  assert.equal(compareSemver('2.156.0', '2.155.0'), 1);
+  assert.equal(compareSemver('2.155.0', '2.155.0'), 0);
+  assert.equal(compareSemver('2.154.0', '2.155.0'), -1);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-upd-test-'));
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok: true,
+      release: {
+        id: 'rel-1',
+        version: '2.156.0',
+        sourceType: 'R2',
+        downloadUrl: 'https://telment-platform.pages.dev/api/telmenty/download/rel-1',
+        fileName: 'Telmenty Agent AI Setup 2.156.0.exe'
+      }
+    }), { status: 200 });
+    const client = createCloudClient({ dataRoot: tmpDir, safeStorage: null });
+    const chk = await client.checkLatestRelease('2.155.0');
+    assert.equal(chk.ok, true);
+    assert.equal(chk.hasUpdate, true);
+    assert.equal(chk.release.version, '2.156.0');
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

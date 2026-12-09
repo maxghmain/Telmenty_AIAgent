@@ -4060,6 +4060,30 @@ ipcMain.handle('cloud:setLocalWorker', async (_event, { enabled } = {}) => {
   syncEngineWithCloudAuth();
   return res;
 });
+ipcMain.handle('app:checkUpdate', async () => cloudClient.checkLatestRelease(app.getVersion()));
+ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName = '' } = {}) => {
+  const res = await cloudClient.downloadReleaseToFile({
+    downloadUrl,
+    fileName,
+    onProgress: (pct) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed()) w.webContents.send('app:updateProgress', { pct });
+      }
+    }
+  });
+  if (!res?.ok) return res;
+  if (res.external && res.url) {
+    await shell.openExternal(res.url);
+    return { ok: true, external: true };
+  }
+  if (res.filePath) {
+    const openErr = await shell.openPath(res.filePath);
+    if (openErr) return { ok: false, error: openErr };
+    setTimeout(() => app.quit(), 1200);
+    return { ok: true, external: false, filePath: res.filePath };
+  }
+  return { ok: false, error: 'ไม่พบไฟล์ติดตั้ง' };
+});
 
 // โหลดรายการโมเดลที่ Sync ไว้ล่าสุดและตั้งเวลาอัปเดตอัตโนมัติทุก 10 นาทีเมื่อออนไลน์
 app.whenReady().then(async () => {

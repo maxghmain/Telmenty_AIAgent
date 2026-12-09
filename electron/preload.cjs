@@ -137,6 +137,14 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   cloudSubmitKey: (payload) => ipcRenderer.invoke('cloud:submitKey', payload),
   cloudDeleteKey: (keyId) => ipcRenderer.invoke('cloud:deleteKey', { keyId }),
   cloudSetLocalWorker: (enabled) => ipcRenderer.invoke('cloud:setLocalWorker', { enabled }),
+  checkAppUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  installAppUpdate: (payload) => ipcRenderer.invoke('app:installUpdate', payload),
+  onAppUpdateProgress: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('app:updateProgress', handler);
+    return () => ipcRenderer.removeListener('app:updateProgress', handler);
+  },
   onCloudStateChanged: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const handler = (_e, data) => cb(data);

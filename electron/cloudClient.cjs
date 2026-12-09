@@ -461,6 +461,59 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     return apiFetch(`/api/agent/trades?${q.toString()}`);
   }
 
+  /**
+   * ตรวจสอบเวอร์ชันแพทช์ล่าสุดจาก Telment Cloud Server (/api/agent/release/latest) (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async function checkLatestRelease(currentVersion = '0.0.0') {
+    const res = await apiFetch('/api/agent/release/latest', { skipRevokeOn401: true }).catch((e) => ({
+      ok: false,
+      error: e?.message || 'Update check failed'
+    }));
+    if (!res?.ok) return { ok: false, hasUpdate: false, error: res?.error || 'Check failed' };
+    const rel = res.release || null;
+    if (!rel?.version) return { ok: true, hasUpdate: false, release: null };
+    const hasUpdate = compareSemver(rel.version, currentVersion) > 0;
+    return { ok: true, hasUpdate, currentVersion, release: rel };
+  }
+
+  /**
+   * ดาวน์โหลดไฟล์แพทช์ (.exe/.zip) ลง Temp ของ Windows พร้อมรายงาน % Progress (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async function downloadReleaseToFile({ downloadUrl, fileName = 'Telmenty-Setup.exe', onProgress } = {}) {
+    const rawUrl = String(downloadUrl || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) return { ok: false, error: 'URL ไม่ถูกต้อง' };
+    const isSameOrigin = rawUrl.startsWith(normalizeServerUrl(state.serverUrl));
+    if (!isSameOrigin) {
+      return { ok: true, external: true, url: rawUrl };
+    }
+    const headers = {};
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const resp = await fetch(rawUrl, { headers, redirect: 'follow' });
+    if (!resp.ok || !resp.body) {
+      return { ok: false, error: `ดาวน์โหลดไม่สำเร็จ (HTTP ${resp.status})` };
+    }
+    const total = Number(resp.headers.get('content-length') || 0);
+    const safeName = path.basename(String(fileName || 'Telmenty-Setup.exe')).replace(/[^a-zA-Z0-9._ -]/g, '_');
+    const outPath = path.join(os.tmpdir(), `telmenty-update-${Date.now()}-${safeName}`);
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        if (typeof onProgress === 'function' && total > 0) {
+          onProgress(Math.min(99, Math.round((received / total) * 100)));
+        }
+      }
+    }
+    await fs.writeFile(outPath, Buffer.concat(chunks));
+    if (typeof onProgress === 'function') onProgress(100);
+    return { ok: true, external: false, filePath: outPath };
+  }
+
   return {
     load,
     getPublicState,
@@ -476,13 +529,29 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     seedBrain,
     recordTradeOrder,
     listTradeOrders,
+    checkLatestRelease,
+    downloadReleaseToFile,
     setLocalWorkerEnabled,
     callAiProxy,
     pollAndRunLocalWorkerOnce
   };
 }
 
+function compareSemver(a = '0.0.0', b = '0.0.0') {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
 module.exports = {
   createCloudClient,
-  isPrivilegedRole
+  isPrivilegedRole,
+  compareSemver
 };

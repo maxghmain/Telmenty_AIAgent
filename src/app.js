@@ -3231,6 +3231,39 @@ function initCloudAuthUi() {
       }).catch(() => {});
     }
   }).catch(() => {});
+
+  // ตรวจสอบแพทช์อัปเดตอัตโนมัติ + ปุ่มกดเช็ก/ติดตั้งแพทช์ (9 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const updateBtn = $('btn-app-update');
+  const runAppUpdateCheck = async (interactive = false) => {
+    const chk = await api.checkAppUpdate?.().catch(() => null);
+    if (!chk?.ok) {
+      if (interactive) showToast(chk?.error || 'ไม่สามารถเช็กอัปเดตได้');
+      return;
+    }
+    if (chk.hasUpdate && chk.release) {
+      if (updateBtn) {
+        updateBtn.style.color = '#38bdf8';
+        updateBtn.dataset.tip = `มีอัปเดตใหม่ v${chk.release.version} — คลิกเพื่ออัปเดต`;
+      }
+      if (interactive) {
+        showToast(`กำลังดาวน์โหลดอัปเดต v${chk.release.version}...`);
+        const ins = await api.installAppUpdate?.({
+          downloadUrl: chk.release.downloadUrl,
+          fileName: chk.release.fileName
+        }).catch(() => null);
+        if (!ins?.ok) showToast(ins?.error || 'อัปเดตไม่สำเร็จ');
+      } else {
+        showToast(`🚀 มีแพทช์ใหม่ v${chk.release.version} พร้อมอัปเดต (คลิกไอคอน 🔄 มุมขวาบน)`);
+      }
+    } else if (interactive) {
+      showToast('คุณกำลังใช้งานเวอร์ชันล่าสุดแล้ว');
+    }
+  };
+  api.onAppUpdateProgress?.((p) => {
+    if (updateBtn && p?.pct) updateBtn.dataset.tip = `กำลังดาวน์โหลดอัปเดต ${p.pct}%`;
+  });
+  updateBtn?.addEventListener('click', () => runAppUpdateCheck(true));
+  setTimeout(() => runAppUpdateCheck(false), 3000);
 }
 
 init();
