@@ -578,6 +578,65 @@ function evaluatePairQualityGate({ marketId, effectiveSignal, analysis = {}, m15
 }
 
 /**
+ * Short-Term Candle Vision (9 ธ.ค. 2026) [RULE-17]:
+ * วิเคราะห์โครงสร้างแท่งเทียนระยะสั้น 3-5 แท่งล่าสุด (Extension จาก EMA, ไส้เทียนปฏิเสธ, และแรงเด้งสวน)
+ * เพื่อกันการไล่ยิง MARKET SELL ตรงก้นเหว (เช่น RSI 33-37) แล้วโดนเด้งกลับแตะ SL ก่อนลงต่อ
+ */
+function analyzeShortTermCandleVision({ candles = [], m1Candles = [], signal = 'HOLD', price = 0, atr14 = 0, ema9 = 0, ema20 = 0, rsi14 = 50, decimals = 2 } = {}) {
+  const px = Number(price || 0);
+  if ((signal !== 'BUY' && signal !== 'SELL') || !Number.isFinite(px) || px <= 0) {
+    return { stretched: false, bouncingAgainst: false, shouldDeferMarket: false, pullbackEntryPrice: px, extAtr: 0, reason: '' };
+  }
+  const safeAtr = Math.max(Number(atr14 || 0), px * 0.0005, 1e-6);
+  const anchor = Number(ema9 || 0) > 0 ? Number(ema9) : (Number(ema20 || 0) > 0 ? Number(ema20) : px);
+  const extAtr = signal === 'SELL' ? ((anchor - px) / safeAtr) : ((px - anchor) / safeAtr);
+  const rsi = Number(rsi14 ?? 50);
+
+  const stretched = (signal === 'SELL' && (extAtr >= 0.85 || rsi < 40))
+    || (signal === 'BUY' && (extAtr >= 0.85 || rsi > 60));
+
+  const recentM5 = Array.isArray(candles) ? candles.slice(-3) : [];
+  const recentM1 = Array.isArray(m1Candles) ? m1Candles.slice(-3) : [];
+  const probeList = recentM1.length > 0 ? recentM1 : recentM5;
+  const lastBar = probeList[probeList.length - 1] || null;
+  let bouncingAgainst = false;
+  if (lastBar) {
+    const hi = Number(lastBar.high || 0);
+    const lo = Number(lastBar.low || 0);
+    const op = Number(lastBar.open || 0);
+    const cl = Number(lastBar.close || 0);
+    const rng = Math.max(1e-9, hi - lo);
+    const lowerWickRatio = (Math.min(op, cl) - lo) / rng;
+    const upperWickRatio = (hi - Math.max(op, cl)) / rng;
+    const bodyRatio = Math.abs(cl - op) / rng;
+    if (signal === 'SELL') {
+      const bullBounce = cl > op && bodyRatio >= 0.20;
+      bouncingAgainst = lowerWickRatio >= 0.38 || (bullBounce && (rsi < 44 || extAtr >= 0.45));
+    } else {
+      const bearBounce = cl < op && bodyRatio >= 0.20;
+      bouncingAgainst = upperWickRatio >= 0.38 || (bearBounce && (rsi > 56 || extAtr >= 0.45));
+    }
+  }
+
+  const shouldDeferMarket = Boolean(stretched || bouncingAgainst);
+  const bounceOffset = Math.max(safeAtr * 0.30, Math.min(safeAtr * 0.65, Math.abs(anchor - px) * 0.55));
+  const rawPullback = signal === 'SELL' ? (px + bounceOffset) : (px - bounceOffset);
+  const pullbackEntryPrice = Number(rawPullback.toFixed(decimals));
+  const reason = shouldDeferMarket
+    ? `Short-Term Vision: ${stretched ? `ยืดตัว (${extAtr.toFixed(2)} ATR, RSI ${rsi.toFixed(1)})` : ''}${stretched && bouncingAgainst ? ' + ' : ''}${bouncingAgainst ? 'มีแรงเด้ง/ไส้เทียนสวน' : ''} → ดัก LIMIT ที่ ${pullbackEntryPrice}`
+    : '';
+
+  return {
+    stretched,
+    bouncingAgainst,
+    shouldDeferMarket,
+    pullbackEntryPrice,
+    extAtr: Number(extAtr.toFixed(2)),
+    reason
+  };
+}
+
+/**
  * สุ่มระยะเวลาประมวลผล AI รอบถัดไป 0 - 5 นาที (0 - 300,000 ms) เพื่อความเป็นธรรมชาติเหมือนคนคิด (1 ธ.ค. ผู้ใช้สั่ง)
  */
 function pickRandomAiTtlMs() {
@@ -4934,7 +4993,38 @@ class AutoTradingEngine {
             ? (dualSetup?.primary?.executionType === 'MARKET' ? dualSetup.primary : (dualSetup?.companionLimit || dualSetup?.primary))
             : ((!preferLimitAfterLoss && analysis.preferredOrderMode === 'PENDING_STOP') ? dualSetup?.primary : (dualSetup?.companionLimit || dualSetup?.primary));
           if (!pendSetup) continue;
-          if (instantMarket && pendSetup.executionType !== 'MARKET') {
+          // Short-Term Candle Vision (9 ธ.ค. 2026): กันยิง MARKET ไล่ราคาตอน RSI ตึง/กำลังเด้งสวน → แปลงเป็น LIMIT ดักโซนเด้งกลับ
+          const m5Closes = candles.map((c) => Number(c.close || 0));
+          const ema9Arr = m5Closes.length >= 9 ? calcEMA(m5Closes, 9) : [];
+          const ema9Now = ema9Arr.length > 0 ? Number(ema9Arr[ema9Arr.length - 1] || 0) : 0;
+          const shortVision = analyzeShortTermCandleVision({
+            candles,
+            m1Candles: m1CandlesForConfluence,
+            signal: effectiveSignal,
+            price: analysis.price,
+            atr14: analysis.atr14 || 0,
+            ema9: ema9Now,
+            ema20: analysis.ema20 || 0,
+            rsi14: analysis.rsi14 ?? 50,
+            decimals: spec.decimals
+          });
+          if (shortVision.shouldDeferMarket && !recoveryFlipSignal) {
+            const minDistV = Math.max(Number(analysis.brokerCap?.minStopDist || 0), Math.pow(10, -spec.decimals) * 10);
+            const slDistV = Math.max(Math.abs(pendSetup.entryPrice - pendSetup.stopLoss), minDistV);
+            const tpDistV = Math.max(Math.abs(pendSetup.takeProfit - pendSetup.entryPrice), slDistV * 2.5);
+            const limEntry = shortVision.pullbackEntryPrice;
+            const limType = effectiveSignal === 'BUY' ? 'BUY_LIMIT' : 'SELL_LIMIT';
+            if (pendSetup.executionType === 'MARKET' || pendSetup.orderType !== limType) {
+              pendSetup = {
+                executionType: 'PENDING',
+                orderType: limType,
+                entryPrice: limEntry,
+                stopLoss: Number((effectiveSignal === 'BUY' ? (limEntry - slDistV) : (limEntry + slDistV)).toFixed(spec.decimals)),
+                takeProfit: Number((effectiveSignal === 'BUY' ? (limEntry + tpDistV) : (limEntry - tpDistV)).toFixed(spec.decimals))
+              };
+              this.pushActivity('VISION_PULLBACK_LIMIT', marketId, shortVision.reason);
+            }
+          } else if (instantMarket && pendSetup.executionType !== 'MARKET') {
             const slDistMkt = Math.max(Math.abs(pendSetup.entryPrice - pendSetup.stopLoss), Number(analysis.brokerCap?.minStopDist || 0), Math.pow(10, -spec.decimals) * 10);
             const tpDistMkt = Math.max(Math.abs(pendSetup.takeProfit - pendSetup.entryPrice), slDistMkt * 1.85);
             const mktPx = Number(analysis.price.toFixed(spec.decimals));
@@ -5730,6 +5820,7 @@ module.exports = {
   computePositionUnits,
   computeDynamicLotSize,
   evaluatePairQualityGate,
+  analyzeShortTermCandleVision,
   computePendingOrderSetup,
   computeDualStopLimitSetup,
   shouldUseInstantMarket,

@@ -6211,3 +6211,45 @@ test('XAU/USDJPY/BTC Risk Cap, Pair Quality Gate & Multi-Regime Stress Verificat
     assert.ok(Number.isFinite(snap.price) && Number.isFinite(snap.winProbability), `Snapshot valid in ${mode} regime`);
   }
 });
+
+test('Short-Term Candle Vision & Anti-Chasing Pullback LIMIT Entry (v2.153.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { analyzeShortTermCandleVision } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) เคส BTCUSD SELL ที่ก้นเหว (RSI 33.9, ห่างใต้ EMA9) -> ต้องเตือน stretched และแนะนำ SELL_LIMIT ที่ราคาสูงกว่า
+  const btcBottomSell = analyzeShortTermCandleVision({
+    candles: [
+      { open: 47180, high: 47190, low: 47120, close: 47130 },
+      { open: 47130, high: 47135, low: 47070, close: 47086 }
+    ],
+    m1Candles: [
+      { open: 47095, high: 47100, low: 47060, close: 47086 } // ไส้ล่างยาว (Rejection Wick)
+    ],
+    signal: 'SELL',
+    price: 47086,
+    atr14: 65,
+    ema9: 47160,
+    ema20: 47185,
+    rsi14: 33.9,
+    decimals: 2
+  });
+  assert.equal(btcBottomSell.stretched, true);
+  assert.equal(btcBottomSell.bouncingAgainst, true);
+  assert.equal(btcBottomSell.shouldDeferMarket, true);
+  assert.ok(btcBottomSell.pullbackEntryPrice > 47086, `Expected SELL_LIMIT > 47086, got ${btcBottomSell.pullbackEntryPrice}`);
+
+  // 2) เคสปกติ: SELL ใกล้ EMA9, RSI 52, แท่งแดงเต็มแท่ง -> ยิง MARKET ได้ตามปกติ
+  const cleanSell = analyzeShortTermCandleVision({
+    candles: [{ open: 47165, high: 47170, low: 47145, close: 47148 }],
+    m1Candles: [{ open: 47160, high: 47162, low: 47146, close: 47148 }],
+    signal: 'SELL',
+    price: 47148,
+    atr14: 60,
+    ema9: 47160,
+    ema20: 47170,
+    rsi14: 52,
+    decimals: 2
+  });
+  assert.equal(cleanSell.shouldDeferMarket, false);
+});
