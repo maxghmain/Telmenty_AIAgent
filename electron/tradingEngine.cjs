@@ -4390,7 +4390,7 @@ class AutoTradingEngine {
       latestAnalyses: this.ledger.latestAnalyses || {},
       balance: activeBalance,
       lossTriggerPct: -5.0,
-      gracePeriodMs: 60_000
+      gracePeriodMs: 0
     });
     if (!evalRes.triggered) return { triggered: false, closedCount: 0, reversedCount: 0 };
 
@@ -5496,13 +5496,13 @@ class AutoTradingEngine {
         const isMarketPlan = HYBRID_MARKET_PLANS.has(analysis.activePlan);
         const isNewSignal = forceRecalcPending || Boolean(recoveryFlipSignal) || (this.lastMarketMinuteKeys[marketId] !== marketMinKey);
         const marketPendingCount = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId).length;
-        const inLossCooldown = Date.now() < Number(this.lastLossCooldownUntil?.[marketId] || 0);
-        // Anti-Overtrading Guard: พัก 180 วินาที (หรือ 30 วินาทีเมื่อมั่นใจ >= 72%) ต่อคู่เงินหลังเปิดไม้ (9 ธ.ค. 2026)
+        // ปิดระบบหน่วงเวลาทั้งหมดตามคำสั่งผู้ใช้ (9 ธ.ค. 2026): ไม่พัก Loss Cooldown, ไม่พัก Entry Cooldown, ไม่ล็อก DD 60 นาที, ไม่หน่วงเปิดแท่ง 3s
+        const inLossCooldown = false;
         if (!this.lastEntryAtByMarket) this.lastEntryAtByMarket = {};
         const lastEntryMs = Number(this.lastEntryAtByMarket[marketId] || 0);
         const isHighConfidence = Number(analysis.winProbability || 0) >= 72;
-        const entryCooldownMs = isHighConfidence ? 30_000 : 180_000;
-        const inMarketEntryCooldown = !recoveryFlipSignal && (Date.now() - lastEntryMs) < entryCooldownMs;
+        const entryCooldownMs = 0;
+        const inMarketEntryCooldown = false;
         const todayDateStr = new Date().toISOString().slice(0, 10);
         if (this.ledger.dailyPnlTracker?.dateStr !== todayDateStr) {
           this.sessionRealizedPnlUsd = 0;
@@ -5512,31 +5512,9 @@ class AutoTradingEngine {
         const refBalForDaily = (this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0)
           ? Number(this.ledger.mt5Status.balance)
           : Number(this.ledger.balanceUsd || 500);
-        // v2.158.0 (9 ธ.ค. 2026 ผู้ใช้สั่ง): ชน -5% แล้วพัก 60 นาทีปลดเอง ไม่ต้องรอกด Stop/Start บน VPS [RULE-17]
-        const ddLock = evaluateSessionDrawdownLock({
-          sessionPnlUsd: sessionPnlNow,
-          balance: refBalForDaily,
-          lockUntilMs: this.sessionDdLockUntilMs || 0,
-          nowMs: Date.now(),
-          limitPct: 10
-        });
-        if (ddLock.resetSession) {
-          this.sessionRealizedPnlUsd = 0;
-          this.sessionDdLockUntilMs = 0;
-          this.pushActivity('DAILY_DD_LOCK_RELEASED', 'SYSTEM', 'ครบเวลาพัก 60 นาทีหลังชน -5% → เริ่มนับ PnL รอบใหม่ กลับมาเปิดไม้ได้');
-        } else if (ddLock.justLocked) {
-          this.sessionDdLockUntilMs = ddLock.lockUntilMs;
-          this.pushActivity('DAILY_DD_LOCK_START', 'SYSTEM', `ขาดทุนสะสมรอบนี้ ${sessionPnlNow.toFixed(2)} เกิน -5% ของทุน ${refBalForDaily.toFixed(2)} → พักเปิดไม้ใหม่ ${ddLock.remainingMin} นาที`);
-        }
-        this.ledger.sessionDdLock = ddLock.locked
-          ? { locked: true, untilAt: new Date(ddLock.lockUntilMs).toISOString(), sessionPnlUsd: sessionPnlNow }
-          : { locked: false };
-        const isDailyDdLocked = ddLock.locked;
-        if (isDailyDdLocked && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL')) {
-          this.pushActivity('DAILY_DD_LIMIT_SKIP', marketId, `ขาดทุนสะสมรอบนี้ ${sessionPnlNow.toFixed(2)} เกิน -5% ของ Balance — พักเปิดไม้ใหม่อีก ${ddLock.remainingMin} นาที`);
-        }
-        const lossDirInfo = this.lastLossDirection?.[marketId];
-        const blockedSameSideAfterLoss = !recoveryFlipSignal && Boolean(lossDirInfo && lossDirInfo.side === effectiveSignal && Date.now() < Number(lossDirInfo.untilMs || 0));
+        this.ledger.sessionDdLock = { locked: false };
+        const isDailyDdLocked = false;
+        const blockedSameSideAfterLoss = false;
         // คำนวณ instantMarket ล่วงหน้า: หากมั่นใจสูง (>= 75% / M15 Flip / แผน Hybrid) ให้แทนที่ Pending เก่าได้ทันที และไม่ติดล็อก 3 นาทีหลังแพ้ (6 ธ.ค. 2026 ผู้ใช้สั่ง)
         const instantMarket = shouldUseInstantMarket({
           winProbability: analysis.winProbability,
@@ -5550,7 +5528,7 @@ class AutoTradingEngine {
         const upgradablePendings = sameDirPendings.filter((p) => (Date.now() - Date.parse(p.createdAt || p.openedAt || 0)) >= 15_000);
         const canUpgradePending = instantMarket && upgradablePendings.length > 0 && upgradablePendings.length === sameDirPendings.length;
         const hasSameDirPending = sameDirPendings.length > 0 && !canUpgradePending;
-        const inCandleOpenGuard = !recoveryFlipSignal && new Date().getSeconds() < 3;
+        const inCandleOpenGuard = false;
         if (calendarLock.locked && (effectiveSignal === 'BUY' || effectiveSignal === 'SELL')) {
           this.pushActivity('NEWS_BLACKOUT_HOLD', marketId, calendarLock.reason);
         }
@@ -6094,7 +6072,7 @@ class AutoTradingEngine {
         latestAnalyses: this.ledger.latestAnalyses || {},
         balance: activeBalanceForBasket,
         basketPeakPnlByMarket: this.basketPeakPnlByMarket,
-        gracePeriodMs: 120_000,
+        gracePeriodMs: 0,
         pairProfitArmPct: 2.5,
         pairProfitTargetPct: 4.0,
         pairCutLossPct: -8.0,

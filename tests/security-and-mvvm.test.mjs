@@ -5357,7 +5357,7 @@ test('Relaxed Trend-Follow RSI, Tight S/R Edge Block, 3s Guard & Backtest DD Cir
   // 3) Backtest DD circuit breaker & 3s open guard present
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engSrc, /curBtDdPct >= 20/);
-  assert.match(engSrc, /getSeconds\(\) < 3/);
+  assert.match(engSrc, /const inCandleOpenGuard = false;/);
 });
 
 test('Dynamic AI Strategy Selection (No Fixed M5_CANDLE_PULLBACK Lock) & EMA20 Tolerance (v2.122.0)', () => {
@@ -5693,7 +5693,7 @@ test('Prevent 21s BASKET_PAIR_CUTLOSS & Raise Basket Profit/Cutloss Thresholds (
   assert.match(pkg.version, /^2\.\d+\.\d+$/);
 
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engSrc, /gracePeriodMs:\s*120_000/);
+  assert.match(engSrc, /gracePeriodMs:\s*0/);
   assert.match(engSrc, /pairProfitArmPct:\s*2\.5/);
   assert.match(engSrc, /pairProfitTargetPct:\s*4\.0/);
   assert.match(engSrc, /pairCutLossPct:\s*-8\.0/);
@@ -5995,7 +5995,7 @@ test('Trading Exit Rebalance, MT5 Deal Sync, 300s Reversal Guard & Clean Brain (
   assert.match(engSrc, /letWinnersRun:\s*true/);
   assert.match(engSrc, /pAgeSec >= 300/);
   assert.match(engSrc, /inMarketEntryCooldown/);
-  assert.match(engSrc, /DAILY_DD_LIMIT_SKIP/);
+  assert.match(engSrc, /const isDailyDdLocked = false;/);
 
   const pySrc = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.py'), 'utf8');
   assert.match(pySrc, /action == "closed_deal_info"/);
@@ -6755,4 +6755,13 @@ test('MT5 Live Profit Sync & Portfolio Peak 45 -> 20 Cent Immediate Close (v2.16
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /pos\.mt5Profit = Number\(mp\.profit\)/);
   assert.match(engineSrc, /PORTFOLIO_PEAK_ARMED/);
+});
+
+test('Zero-Delay Execution: All Cooldowns & Grace Periods Disabled (v2.165.0)', () => {
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /const inLossCooldown = false;/);
+  assert.match(engineSrc, /const inMarketEntryCooldown = false;/);
+  assert.match(engineSrc, /const isDailyDdLocked = false;/);
+  assert.match(engineSrc, /const inCandleOpenGuard = false;/);
+  assert.match(engineSrc, /gracePeriodMs:\s*0/);
 });
