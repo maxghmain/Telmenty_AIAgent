@@ -637,6 +637,48 @@ function analyzeShortTermCandleVision({ candles = [], m1Candles = [], signal = '
 }
 
 /**
+ * Smart Portfolio Cap & Scale-In When Winning (9 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]:
+ * - ปรับจากล็อกแข็ง 3 ไม้รวม เป็นรองรับครบ 6 คู่เงิน (6 ไม้) และขยายได้ถึง 8 ไม้ถ้าพอร์ตยังบวกหรือสัญญาณถูกทาง >= 72%
+ * - ต่อคู่เงินเมื่อ Balance < 500: ปกติ 1 ไม้/คู่ แต่ถ้าไม้เดิมในคู่นั้นกำลังกำไรสุทธิ (> 0) และสัญญาณมั่นใจ >= 72% อนุญาต Scale-In ได้ 2 ไม้/คู่
+ */
+function evaluatePortfolioCap({ openPositions = [], marketId, balance = 500, isCent = false, winProbability = 55, currentPrice = 0 } = {}) {
+  const list = Array.isArray(openPositions) ? openPositions : [];
+  const safeBal = Number(balance || 500);
+  const winProb = Number(winProbability || 0);
+  if (!isCent && safeBal < 1000) {
+    const totalFloatingUsd = list.reduce((sum, p) => sum + Number(p.unrealizedPnlUsd ?? p.pnlUsd ?? 0), 0);
+    const effectivePortfolioCap = (totalFloatingUsd >= 0 || winProb >= 72) ? 8 : 6;
+    if (list.length >= effectivePortfolioCap) {
+      return {
+        allowed: false,
+        code: 'PORTFOLIO_MAX_POS_SKIP',
+        reason: `จำกัดออเดอร์รวมไม่เกิน ${effectivePortfolioCap} ไม้ (ถืออยู่ ${list.length} ไม้, Balance ${safeBal.toFixed(2)}) เพื่อกัน Margin Stop-Out`
+      };
+    }
+  }
+  if (!isCent && safeBal < 500) {
+    const sameMarketOrders = list.filter((p) => p.marketId === marketId);
+    if (sameMarketOrders.length >= 1) {
+      const sameMarketProfit = sameMarketOrders.reduce((sum, p) => {
+        if (Number.isFinite(Number(p.unrealizedPnlUsd))) return sum + Number(p.unrealizedPnlUsd);
+        const px = Number(currentPrice || p.entryPrice || 0);
+        const diff = p.side === 'BUY' ? (px - Number(p.entryPrice || 0)) : (Number(p.entryPrice || 0) - px);
+        return sum + diff * Number(p.units || 1);
+      }, 0);
+      const allowScaleIn = sameMarketProfit > 0 && winProb >= 72 && sameMarketOrders.length < 2;
+      if (!allowScaleIn) {
+        return {
+          allowed: false,
+          code: 'MARKET_MAX_POS_SKIP',
+          reason: `จำกัด 1 ไม้ต่อคู่เงินเมื่อ Balance < 500 (ยกเว้นไม้เดิมกำลังบวกและมั่นใจ >= 72%)`
+        };
+      }
+    }
+  }
+  return { allowed: true, code: 'OK', reason: '' };
+}
+
+/**
  * สุ่มระยะเวลาประมวลผล AI รอบถัดไป 0 - 5 นาที (0 - 300,000 ms) เพื่อความเป็นธรรมชาติเหมือนคนคิด (1 ธ.ค. ผู้ใช้สั่ง)
  */
 function pickRandomAiTtlMs() {
@@ -5042,15 +5084,17 @@ class AutoTradingEngine {
             : Number(this.ledger.balanceUsd || 500);
           const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
           const maxLot = Math.max(minLot, Number(this.ledger.maxLot || 1.0));
-          // Portfolio Concurrent Cap (8 ธ.ค. 2026 ผู้ใช้สั่ง): เมื่อ Balance < 1000 จำกัดไม่เกิน 3 ไม้รวมทั้งพอร์ต และ Balance < 500 ไม่เกิน 1 ไม้/คู่เงิน กัน Margin Stop-Out
-          const totalOpenCount = (this.ledger.openPositions || []).length;
-          const sameMarketCount = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId).length;
-          if (!isCent && activeBalance < 1000 && totalOpenCount >= 3) {
-            this.pushActivity('PORTFOLIO_MAX_POS_SKIP', marketId, `จำกัดออเดอร์รวมไม่เกิน 3 ไม้ (Balance ${activeBalance.toFixed(2)}) เพื่อกัน Margin Stop-Out`);
-            continue;
-          }
-          if (!isCent && activeBalance < 500 && sameMarketCount >= 1) {
-            this.pushActivity('MARKET_MAX_POS_SKIP', marketId, `จำกัด 1 ไม้ต่อคู่เงินเมื่อ Balance < 500 (${activeBalance.toFixed(2)})`);
+          // Smart Portfolio Cap (9 ธ.ค. 2026 ผู้ใช้สั่ง): รองรับครบ 6 คู่ (สูงสุด 8 ไม้ถ้าพอร์ตบวก/มั่นใจ >= 72%) และ Scale-In 2 ไม้/คู่เมื่อไม้เดิมกำไร
+          const capCheck = evaluatePortfolioCap({
+            openPositions: this.ledger.openPositions,
+            marketId,
+            balance: activeBalance,
+            isCent,
+            winProbability: analysis.winProbability,
+            currentPrice: analysis.price
+          });
+          if (!capCheck.allowed) {
+            this.pushActivity(capCheck.code, marketId, capCheck.reason);
             continue;
           }
           // Brain-Gated Lot Cap & Weak-Bucket Skip (7-8 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -5821,6 +5865,7 @@ module.exports = {
   computeDynamicLotSize,
   evaluatePairQualityGate,
   analyzeShortTermCandleVision,
+  evaluatePortfolioCap,
   computePendingOrderSetup,
   computeDualStopLimitSetup,
   shouldUseInstantMarket,

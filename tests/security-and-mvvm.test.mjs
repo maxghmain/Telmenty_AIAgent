@@ -6253,3 +6253,30 @@ test('Short-Term Candle Vision & Anti-Chasing Pullback LIMIT Entry (v2.153.0)', 
   });
   assert.equal(cleanSell.shouldDeferMarket, false);
 });
+
+test('Smart Portfolio Cap (6-8 Orders) & Winning Scale-In (v2.154.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { evaluatePortfolioCap } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) พอร์ต Balance < 1000 ถือ 4 ไม้ (EURUSD x2, GBPUSD x2) -> คู่อื่นอย่าง XAUUSD ต้องเข้าได้ (ไม่ติดล็อก 3 ไม้เดิม)
+  const fourOpen = [
+    { marketId: 'EURUSD', side: 'BUY', entryPrice: 1.086, unrealizedPnlUsd: -1.65 },
+    { marketId: 'GBPUSD', side: 'BUY', entryPrice: 1.302, unrealizedPnlUsd: -1.30 },
+    { marketId: 'EURUSD', side: 'BUY', entryPrice: 1.086, unrealizedPnlUsd: 1.05 },
+    { marketId: 'GBPUSD', side: 'SELL', entryPrice: 1.301, unrealizedPnlUsd: -1.61 }
+  ];
+  const allowXau = evaluatePortfolioCap({ openPositions: fourOpen, marketId: 'XAUUSD', balance: 419, winProbability: 74.9 });
+  assert.equal(allowXau.allowed, true, 'XAUUSD must be allowed when only 4 positions are open');
+
+  // 2) Scale-In ต่อคู่: ไม้เดิมกำลังบวก + มั่นใจ >= 72% -> เปิดไม้ที่ 2 ในคู่เดิมได้
+  const winningSamePair = [{ marketId: 'XAUUSD', side: 'BUY', entryPrice: 3760, units: 1, unrealizedPnlUsd: 4.5 }];
+  const allowScale = evaluatePortfolioCap({ openPositions: winningSamePair, marketId: 'XAUUSD', balance: 419, winProbability: 75, currentPrice: 3765 });
+  assert.equal(allowScale.allowed, true, 'Winning same-pair order with >=72% prob must allow scale-in up to 2');
+
+  // 3) ไม้เดิมกำลังติดลบ -> ห้ามเบิ้ลในคู่เดิม
+  const losingSamePair = [{ marketId: 'XAUUSD', side: 'BUY', entryPrice: 3765, units: 1, unrealizedPnlUsd: -3.2 }];
+  const blockScale = evaluatePortfolioCap({ openPositions: losingSamePair, marketId: 'XAUUSD', balance: 419, winProbability: 75, currentPrice: 3761 });
+  assert.equal(blockScale.allowed, false);
+  assert.equal(blockScale.code, 'MARKET_MAX_POS_SKIP');
+});
