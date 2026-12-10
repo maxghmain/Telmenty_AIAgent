@@ -6812,10 +6812,10 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(getM5CandlePhase(candleStart + 180_000).inWindow, true);
   assert.equal(getM5CandlePhase(candleStart + 299_000).secondsLeft, 1);
 
-  // 2) สีแท่ง + ตัด Doji (ตัวแท่ง <= 5% ATR)
+  // 2) สีแท่ง + ตัด Doji (ตัวแท่ง <= 25% ATR ใน v2.167.2)
   assert.equal(getM5CandleColor({ open: 100, close: 101 }, 2), 'GREEN');
   assert.equal(getM5CandleColor({ open: 100, close: 99 }, 2), 'RED');
-  assert.equal(getM5CandleColor({ open: 100, close: 100.05 }, 2), 'NONE');
+  assert.equal(getM5CandleColor({ open: 100, close: 100.4 }, 2), 'NONE');
 
   // 3) SL = ไส้ฝั่งตรงข้าม + ATR*0.15
   const buySl = computeM5WickStopLoss({ side: 'BUY', candle: { open: 100, high: 103, low: 99, close: 102 }, price: 102, atr14: 2, decimals: 2 });
@@ -6823,11 +6823,12 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   const sellSl = computeM5WickStopLoss({ side: 'SELL', candle: { open: 102, high: 103, low: 99, close: 100 }, price: 100, atr14: 2, decimals: 2 });
   assert.equal(sellSl.stopLoss, 103.3);
 
-  // 4) Entry: แท่ง M1 4 นาทีของแท่ง M5 ที่เป็นสีเขียว → BUY ในหน้าต่าง, นอกหน้าต่าง → HOLD
+  // 4) Entry: แท่ง M1 4 นาทีของแท่ง M5 ที่เป็นสีเขียว → BUY ในหน้าต่าง (>=40s), ท้ายแท่ง (<40s) หรือ นอกหน้าต่าง → HOLD
   const m1 = [0, 1, 2, 3].map((i) => ({ openTime: candleStart + i * 60_000, open: 100 + i * 0.5, high: 100.8 + i * 0.5, low: 99.6 + i * 0.5, close: 100.5 + i * 0.5 }));
   const inWin = evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 200_000 });
   assert.equal(inWin.signal, 'BUY');
   assert.equal(inWin.stopLoss, Number((99.6 - 0.3).toFixed(2)));
+  assert.equal(evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 270_000 }).signal, 'HOLD');
   assert.equal(evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 100_000 }).signal, 'HOLD');
   // 4b) รองรับ openTime แบบ ISO String จาก mt5Bridge.py (v2.167.1)
   const m1Iso = m1.map((c) => ({ ...c, openTime: new Date(c.openTime).toISOString() }));
@@ -6835,16 +6836,20 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(inWinIso.signal, 'BUY');
   assert.equal(inWinIso.stopLoss, Number((99.6 - 0.3).toFixed(2)));
 
-  // 5) Exit: แท่งปิด → ปิดไม่เปิดใหม่ / สีพลิก → ปิดแล้วเปิดตามสีใหม่ / พลิกเกินโควตา → ปิดแล้วพัก
-  const pos = { side: 'BUY', m5CandleEndMs: candleStart + 300_000 };
-  const closed = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 300_500 });
-  assert.equal(closed.reason, 'M5_LAST2M_CANDLE_CLOSED_EXIT');
-  assert.equal(closed.reopenSide, null);
-  const flip = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 250_000, flipsUsed: 0 });
+  // 5) Exit (v2.167.2): แท่งปิดขาดทุน → ปิด / แท่งปิดกำไร+สีเดิม → เลื่อน SL กันทุนปล่อยวิ่ง / สีพลิกเหลือเวลา >=45s → เปิดแก้ / เหลือ <45s → ปิดอย่างเดียว
+  const pos = { side: 'BUY', entryPrice: 101, m5CandleEndMs: candleStart + 300_000 };
+  const closedLoss = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 100.5 }, currentPrice: 100.5, atr14: 2, nowMs: candleStart + 300_500 });
+  assert.equal(closedLoss.reason, 'M5_LAST2M_CANDLE_CLOSED_EXIT');
+  assert.equal(closedLoss.reopenSide, null);
+  const rideWin = evaluateM5Last2mExit({ pos, closedCandle: { open: 100, close: 102 }, currentPrice: 102, atr14: 2, nowMs: candleStart + 300_500 });
+  assert.equal(rideWin.shouldClose, false);
+  assert.equal(rideWin.moveToBreakEven, true);
+  const flip = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 240_000, flipsUsed: 0 });
   assert.equal(flip.reason, 'M5_LAST2M_COLOR_FLIP_EXIT');
   assert.equal(flip.reopenSide, 'SELL');
-  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 250_000, flipsUsed: 2 }).reopenSide, null);
-  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 250_000 }).shouldClose, false);
+  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 280_000, flipsUsed: 0 }).reopenSide, null);
+  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 240_000, flipsUsed: 2 }).reopenSide, null);
+  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 240_000 }).shouldClose, false);
 
   // 6) โหมดเริ่มต้น = สูตรเดียว, สลับกลับแผนเดิมได้ และ Scan Loop ข้ามแผนอื่น/Basket/TP Cascade
   assert.equal(isM5Last2mOnlyMode({}), true);

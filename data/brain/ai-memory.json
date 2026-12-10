@@ -1,6 +1,6 @@
 {
   "version": "2.70.0",
-  "updatedAt": "2026-12-10T03:36:46.227Z",
+  "updatedAt": "2026-12-10T03:52:32.168Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.167.1",
+  "bundledVersion": "2.167.2",
   "lessonsLog": [
     {
       "version": "2.167.0",
@@ -2578,6 +2578,13 @@
       "source": "Live MT5_LOCAL check",
       "lesson": "mt5Bridge.py emits ISO-8601 string openTime; Number(isoString) returned NaN in aggregateM1ToM5Candles and evaluateM5Last2mEntry, causing empty M5 candles.",
       "action": "Added parseCandleTimeMs() supporting ISO strings, epoch seconds, and epoch ms."
+    },
+    {
+      "version": "2.167.2",
+      "date": "2026-12-10",
+      "source": "Live D1 7-trade sample of M5_LAST2M_FOLLOW",
+      "lesson": "All 7 initial trades lost to spread drag (12-123s hold, flat Open crossovers, and a 10s-left reopen).",
+      "action": "Raised minBodyAtrRatio to 0.25, added M5 EMA8/EMA21 trend alignment, added minEntrySecondsLeft=40 and minReopenSecondsLeft=45, and allowed profitable same-color trades to ride 1 more candle at Break-Even SL."
     }
   ]
 }
