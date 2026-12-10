@@ -1358,6 +1358,133 @@ function computeDualStopLimitSetup({ signal, price, atr14 = 0, stopLoss, takePro
   return { primary, companionLimit };
 }
 
+/*
+    สูตรเดี่ยว "M5 Last-2-Minute Follow" (v2.167.0, 10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    ปัญหาเดิม : คืน 9 ธ.ค. (691 ไม้) ฝั่งปิดกำไรได้ +549.94 USD แต่ MT5_SL_HIT 62 ไม้ (-560.48) + SOFT_PRE_SL_CLOSE 14 ไม้ (-111.63)
+                ดูดกำไรคืนหมด สาเหตุคือ 10+ แผนแย่งกันเปิด/ปิด + SL ไม่ผูกกับโครงสร้างแท่ง
+    กฎที่ใช้ตอนนี้ (ทุกคู่เงิน ใช้สูตรนี้สูตรเดียว ปิดสูตรอื่นทั้งหมด) :
+      1) เข้าเฉพาะ 2 นาทีสุดท้ายของแท่ง M5 (วินาทีที่ 180–299 ของแท่ง) ตามสีแท่ง M5 ปัจจุบัน
+         เขียว (Close > Open) = BUY, แดง (Close < Open) = SELL, ตัวแท่งเล็กกว่า 5% ATR = ถือว่ายังไม่มีสี (HOLD)
+      2) SL = ปลายไส้ฝั่งตรงข้ามของแท่ง M5 นั้น + ATR × 0.15 (BUY ใช้ Low − cap / SELL ใช้ High + cap)
+      3) ระหว่าง 2 นาทีสุดท้าย ถ้าแท่ง M5 เปลี่ยนสีสวนไม้ → ปิดทันที (กำไรหรือขาดทุนก็ปิด) แล้วเปิดไม้ใหม่ตามสีใหม่
+         จำกัดการพลิกไม่เกิน maxFlipsPerCandle ครั้ง/แท่ง กันสะบัดไปมา (ping-pong ที่เคยเจอใน v2.161–v2.166)
+      4) แท่ง M5 ที่เปิดไม้ปิดแล้ว → ปิดไม้ทั้งหมดของสูตรนี้ แล้วรอรอบใหม่ (2 นาทีสุดท้ายของแท่งถัดไป)
+    หมายเหตุเวลา : ใช้เวลาเครื่อง (wall-clock) หาตำแหน่งในแท่ง เพราะ Server Broker ต่างกันเป็นชั่วโมงเต็ม เฟส 5 นาทีจึงตรงกันเสมอ
+*/
+const M5_LAST2M_PLAN_ID = 'M5_LAST2M_FOLLOW';
+const STRATEGY_MODE_M5_LAST2M_ONLY = 'M5_LAST2M_ONLY';
+const STRATEGY_MODE_LEGACY = 'LEGACY_MULTI_PLAN';
+const M5_LAST2M_CONFIG = {
+  candleMs: 300_000,
+  windowSec: 120,
+  wickCapAtrMult: 0.15,
+  minBodyAtrRatio: 0.05,
+  maxFlipsPerCandle: 2,
+  safetyTpSlMult: 3.0
+};
+
+/** โหมดเริ่มต้น = สูตร M5 Last-2m อย่างเดียว (ledger เก่าที่ไม่มีค่า strategyMode ก็ถือว่าเปิดสูตรนี้) — สลับกลับได้ด้วย LEGACY_MULTI_PLAN */
+function isM5Last2mOnlyMode(ledger = {}) {
+  return String(ledger?.strategyMode || STRATEGY_MODE_M5_LAST2M_ONLY) !== STRATEGY_MODE_LEGACY;
+}
+
+/** บอกตำแหน่งเวลาในแท่ง M5 ปัจจุบันจากนาฬิกาเครื่อง: secIntoCandle, candleEndMs และอยู่ในหน้าต่าง 2 นาทีสุดท้ายหรือไม่ */
+function getM5CandlePhase(nowMs = Date.now(), cfg = M5_LAST2M_CONFIG) {
+  const candleMs = Number(cfg.candleMs || 300_000);
+  const startMs = Math.floor(Number(nowMs) / candleMs) * candleMs;
+  const secIntoCandle = Math.floor((Number(nowMs) - startMs) / 1000);
+  const windowStartSec = Math.round(candleMs / 1000) - Number(cfg.windowSec || 120);
+  return {
+    candleStartMs: startMs,
+    candleEndMs: startMs + candleMs,
+    secIntoCandle,
+    secondsLeft: Math.max(0, Math.round(candleMs / 1000) - secIntoCandle),
+    inWindow: secIntoCandle >= windowStartSec
+  };
+}
+
+/** อ่านสีแท่ง M5 จาก open/close โดยตัด Doji (ตัวแท่ง < 5% ATR) ทิ้ง เพื่อไม่ให้พลิกไม้เพราะราคาแกว่งที่จุดเปิดแท่ง */
+function getM5CandleColor(candle, atr14 = 0, cfg = M5_LAST2M_CONFIG) {
+  if (!candle) return 'NONE';
+  const body = Number(candle.close) - Number(candle.open);
+  const minBody = Math.max(0, Number(atr14 || 0) * Number(cfg.minBodyAtrRatio || 0));
+  if (!Number.isFinite(body) || Math.abs(body) <= minBody || body === 0) return 'NONE';
+  return body > 0 ? 'GREEN' : 'RED';
+}
+
+/** คำนวณ SL จากปลายไส้ฝั่งตรงข้าม + ATR × 0.15 และกันระยะไม่ให้แคบกว่าข้อกำหนด Broker */
+function computeM5WickStopLoss({ side, candle, price, atr14 = 0, decimals = 2, brokerMinDist = 0, cfg = M5_LAST2M_CONFIG } = {}) {
+  const px = Number(price || 0);
+  if (!candle || !(px > 0) || (side !== 'BUY' && side !== 'SELL')) return null;
+  const cap = Math.max(0, Number(atr14 || 0)) * Number(cfg.wickCapAtrMult || 0.15);
+  const minDist = Math.max(Number(brokerMinDist || 0), Math.pow(10, -decimals) * 10);
+  let sl = side === 'BUY' ? Number(candle.low) - cap : Number(candle.high) + cap;
+  const dist = side === 'BUY' ? px - sl : sl - px;
+  // ราคาแตะปลายไส้พอดี หรือ ATR เล็กมาก → ดัน SL ออกให้ได้ระยะขั้นต่ำของ Broker
+  if (!(dist >= minDist)) sl = side === 'BUY' ? px - minDist : px + minDist;
+  const stopDist = Math.abs(px - sl);
+  const tpDist = stopDist * Number(cfg.safetyTpSlMult || 3);
+  return {
+    stopLoss: Number(sl.toFixed(decimals)),
+    stopDist: Number(stopDist.toFixed(decimals + 2)),
+    // TP ไกลไว้เป็นเกราะเท่านั้น จุดออกจริงคือ "แท่ง M5 ปิด" หรือ "สีแท่งพลิก"
+    takeProfit: Number((side === 'BUY' ? px + tpDist : px - tpDist).toFixed(decimals))
+  };
+}
+
+/**
+ * สัญญาณเข้าไม้ของสูตร M5 Last-2m: คืน BUY/SELL เฉพาะเมื่ออยู่ใน 2 นาทีสุดท้ายและแท่ง M5 มีสีชัด
+ * m1Candles = แท่ง M1 จาก Feed (ถูกรวมเป็น M5 ในฟังก์ชันนี้) — ต้องมีแท่ง M1 ของนาทีที่ 2+ ในแท่งแล้ว กันข้อมูลค้างจากแท่งก่อน
+ */
+function evaluateM5Last2mEntry({ m1Candles = [], price = 0, atr14 = 0, decimals = 2, brokerMinDist = 0, nowMs = Date.now(), cfg = M5_LAST2M_CONFIG } = {}) {
+  const phase = getM5CandlePhase(nowMs, cfg);
+  const base = { signal: 'HOLD', phase, candle: null, color: 'NONE', stopLoss: 0, takeProfit: 0, stopDist: 0 };
+  if (!phase.inWindow) return { ...base, reason: `รอ 2 นาทีสุดท้ายของแท่ง M5 (อีก ${Math.max(0, phase.secondsLeft - cfg.windowSec)}s)` };
+  const m5 = aggregateM1ToM5Candles(m1Candles);
+  const cur = m5[m5.length - 1];
+  const lastM1 = Array.isArray(m1Candles) ? m1Candles[m1Candles.length - 1] : null;
+  const lastRaw = Number(lastM1?.openTime ?? lastM1?.time ?? 0);
+  const lastM1Ms = lastRaw > 1e12 ? lastRaw : lastRaw * 1000;
+  const minuteIdx = cur ? Math.floor((lastM1Ms - Number(cur.openTime)) / 60_000) : -1;
+  if (!cur || minuteIdx < 2) return { ...base, reason: 'ข้อมูลแท่ง M5 ปัจจุบันยังไม่อัปเดต (รอ Feed)' };
+  const color = getM5CandleColor(cur, atr14, cfg);
+  if (color === 'NONE') return { ...base, candle: cur, reason: 'แท่ง M5 ยังไม่มีสีชัด (ตัวแท่งเล็กกว่า 5% ATR)' };
+  const side = color === 'GREEN' ? 'BUY' : 'SELL';
+  const slInfo = computeM5WickStopLoss({ side, candle: cur, price, atr14, decimals, brokerMinDist, cfg });
+  if (!slInfo) return { ...base, candle: cur, color, reason: 'คำนวณ SL ไม่ได้' };
+  return {
+    ...base,
+    signal: side,
+    candle: cur,
+    color,
+    ...slInfo,
+    reason: `แท่ง M5 ${color === 'GREEN' ? 'เขียว' : 'แดง'} ใน 2 นาทีสุดท้าย (เหลือ ${phase.secondsLeft}s) → ${side} SL ไส้ฝั่งตรงข้าม+0.15ATR @ ${slInfo.stopLoss}`
+  };
+}
+
+/**
+ * ตัดสินการออกของไม้สูตร M5 Last-2m (ตามคำสั่งผู้ใช้ 10 ธ.ค. 2026):
+ *  - แท่ง M5 ที่เปิดไม้ปิดแล้ว → CANDLE_CLOSED (ปิดเลย ไม่เปิดใหม่ รอรอบหน้า)
+ *  - สีแท่งพลิกสวนไม้ → COLOR_FLIP (ปิดเลยไม่ว่ากำไร/ขาดทุน แล้วเปิดไม้ตามสีใหม่ถ้ายังไม่เกินโควตาพลิก)
+ */
+function evaluateM5Last2mExit({ pos, currentCandle = null, atr14 = 0, nowMs = Date.now(), flipsUsed = 0, cfg = M5_LAST2M_CONFIG } = {}) {
+  if (!pos) return { shouldClose: false };
+  const endMs = Number(pos.m5CandleEndMs || 0);
+  if (endMs > 0 && Number(nowMs) >= endMs) {
+    return { shouldClose: true, reason: 'M5_LAST2M_CANDLE_CLOSED_EXIT', reopenSide: null };
+  }
+  const color = getM5CandleColor(currentCandle, atr14, cfg);
+  const opposite = (pos.side === 'BUY' && color === 'RED') || (pos.side === 'SELL' && color === 'GREEN');
+  if (!opposite) return { shouldClose: false, color };
+  const canReopen = Number(flipsUsed || 0) < Number(cfg.maxFlipsPerCandle || 0);
+  return {
+    shouldClose: true,
+    reason: 'M5_LAST2M_COLOR_FLIP_EXIT',
+    reopenSide: canReopen ? (color === 'GREEN' ? 'BUY' : 'SELL') : null,
+    color
+  };
+}
+
 /**
  * คำนวณจุดย้าย Stop Loss แบบ Auto Break-Even (กันทุนอัตโนมัติ) และ Trailing Stop เพื่อปิด Order เมื่อได้กำไร
  * พร้อมเช็ค Broker Cap (Stops/Freeze Level + Spread) กันติด Cap ของโบรกเกอร์ (2 ธ.ค. ผู้ใช้สั่ง)
@@ -3590,6 +3717,8 @@ function createDefaultLedger() {
     minLot: 0.01,
     maxLot: 1.0,
     minProfitTarget: 100,
+    // ค่าเริ่มต้น v2.167.0: ทดลองสูตร M5 Last-2m สูตรเดียวทุกคู่เงิน (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+    strategyMode: 'M5_LAST2M_ONLY',
     enabledMarkets: Object.keys(TRADING_MARKETS),
     lastFractalSignalKeys: {},
     mt5Status: { ok: false, code: 'UNCHECKED', error: '' },
@@ -4559,7 +4688,11 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, strategyMode } = {}) {
+    // สวิตช์สูตร: M5_LAST2M_ONLY (ทดลองสูตรเดียว) หรือ LEGACY_MULTI_PLAN (แผนเดิมทั้งหมด) — ค่าอื่นไม่รับ (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (strategyMode === STRATEGY_MODE_M5_LAST2M_ONLY || strategyMode === STRATEGY_MODE_LEGACY) {
+      this.ledger.strategyMode = strategyMode;
+    }
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
     const cleanMaxLot = Math.max(cleanMinLot, Math.min(100, Number(maxLot ?? this.ledger.maxLot ?? 1.0)));
     const rawLot = Number(lotSize ?? this.ledger.lotSize ?? cleanMinLot);
@@ -4632,6 +4765,194 @@ class AutoTradingEngine {
     await this.saveLedger().catch(() => {});
     this.onStateUpdate(this.getState());
     return { ok: true, closedCount };
+  }
+
+  /**
+   * รอบทำงานของสูตรเดี่ยว M5 Last-2m ต่อ 1 คู่เงิน (v2.167.0, 10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   * โหมดนี้ข้ามแผนอื่นทั้งหมด (PlanHunt / Hedge / Basket / TP Cascade / Soft Pre-SL) เพื่อทดลองสูตรนี้สูตรเดียว
+   * ไม้ของแผนเก่าที่ค้างอยู่ปล่อยให้ SL/TP บน MT5 ทำงานเอง ระบบแค่ซิงค์ผลปิดลงบัญชี
+   */
+  async runM5Last2mCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
+    const cfg = M5_LAST2M_CONFIG;
+    const nowMs = Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const m5 = aggregateM1ToM5Candles(candles);
+    const atr14 = calcATR(m5.slice(-30), 14);
+    const curM5 = m5[m5.length - 1] || null;
+    const phase = getM5CandlePhase(nowMs, cfg);
+    const brokerMinDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+
+    // สถานะรายแท่ง: นับจำนวนเข้า/พลิก และ done = แท่งนี้จบรอบแล้ว (โดน SL หรือพลิกเกินโควตา) ให้รอแท่งถัดไป
+    if (!this.m5L2State) this.m5L2State = {};
+    let st = this.m5L2State[marketId];
+    if (!st || st.candleStartMs !== phase.candleStartMs) {
+      st = { candleStartMs: phase.candleStartMs, entries: 0, flips: 0, done: false, pendingReopen: null, lastErrorAt: 0 };
+      this.m5L2State[marketId] = st;
+    }
+
+    // 0) สูตรนี้ไม่ใช้ Pending → ล้าง Pending ค้างของแผนเก่าในคู่นี้ กันโดนเติมไม้แปลกปลอมระหว่างทดลอง
+    const pendHere = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId);
+    if (pendHere.length > 0) {
+      for (const cp of pendHere) {
+        if (cp.executionMode === 'MT5_LOCAL' && cp.mt5Ticket) {
+          await cancelMt5PendingOrder(cp.mt5Ticket, mt5Auth || {}).catch(() => {});
+        }
+      }
+      this.ledger.pendingOrders = (this.ledger.pendingOrders || []).filter((p) => p.marketId !== marketId);
+      this.pushActivity('M5_LAST2M_PENDING_CANCEL', marketId, `โหมดสูตร M5 Last-2m → ลบ Pending แผนเก่า ${pendHere.length} รายการ`);
+    }
+
+    // 1) ดูแลไม้ที่เปิดอยู่: ซิงค์ไม้ที่ MT5 ปิดไปแล้ว → ตัดสินปิดตาม "แท่งปิด" หรือ "สีพลิก"
+    const kept = [];
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId) { kept.push(pos); continue; }
+      const liveMt5 = pos.mt5Ticket ? liveMt5Positions.find((mp) => Number(mp.ticket) === Number(pos.mt5Ticket)) : null;
+      if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !liveMt5) {
+        const dealInfo = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const exitPx = (dealInfo?.ok && Number(dealInfo.closePrice) > 0) ? Number(dealInfo.closePrice) : price;
+        const exactPnl = (dealInfo?.ok && Number.isFinite(Number(dealInfo.netProfit))) ? Number(dealInfo.netProfit) : null;
+        let reason = 'MT5_CLOSED_SYNC';
+        if (dealInfo?.dealReason === 'TP') reason = 'MT5_TP_HIT';
+        else if (dealInfo?.dealReason === 'SL') reason = 'MT5_SL_HIT';
+        else if (dealInfo?.dealReason === 'STOP_OUT') reason = 'MT5_STOP_OUT';
+        this.closePositionRecord(pos, exitPx, reason, { exactPnlUsd: exactPnl });
+        // โดน SL ในแท่งเดียวกัน = แท่งนี้จบรอบ ไม่ไล่เปิดซ้ำ รอแท่ง M5 ถัดไป
+        if (pos.planUsed === M5_LAST2M_PLAN_ID && Number(pos.m5CandleStartMs) === phase.candleStartMs) st.done = true;
+        continue;
+      }
+      if (liveMt5 && Number.isFinite(Number(liveMt5.profit))) pos.mt5Profit = Number(liveMt5.profit);
+      if (pos.planUsed !== M5_LAST2M_PLAN_ID) { kept.push(pos); continue; }
+
+      // Paper: เช็คชน SL/TP เองเพราะไม่มี Broker คุม
+      if (!isMt5 || !pos.mt5Ticket) {
+        const hitSl = pos.side === 'BUY' ? price <= Number(pos.stopLoss) : price >= Number(pos.stopLoss);
+        if (hitSl) {
+          this.closePositionRecord(pos, Number(pos.stopLoss), 'STOP_LOSS');
+          if (Number(pos.m5CandleStartMs) === phase.candleStartMs) st.done = true;
+          continue;
+        }
+      }
+
+      const exit = evaluateM5Last2mExit({ pos, currentCandle: curM5, atr14, nowMs, flipsUsed: st.flips, cfg });
+      if (!exit.shouldClose) { kept.push(pos); continue; }
+      if (isMt5 && pos.mt5Ticket) {
+        await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+      const exactPnl = (isMt5 && Number.isFinite(Number(pos.mt5Profit))) ? Number(pos.mt5Profit) : null;
+      const rec = this.closePositionRecord(pos, price, exit.reason, { exactPnlUsd: exactPnl });
+      if (exit.reason === 'M5_LAST2M_COLOR_FLIP_EXIT') {
+        if (exit.reopenSide) {
+          st.flips += 1;
+          st.pendingReopen = exit.reopenSide;
+          this.pushActivity('M5_LAST2M_COLOR_FLIP', marketId, `แท่ง M5 พลิกสี → ปิด ${pos.side} (${Number(rec?.pnlUsd || 0) >= 0 ? '+' : ''}${rec?.pnlUsd ?? 0}) แล้วเปิด ${exit.reopenSide} ตามสีใหม่ (พลิก ${st.flips}/${cfg.maxFlipsPerCandle})`);
+        } else {
+          st.done = true;
+          this.pushActivity('M5_LAST2M_FLIP_LIMIT', marketId, `แท่ง M5 พลิกสีเกิน ${cfg.maxFlipsPerCandle} ครั้ง → ปิด ${pos.side} แล้วพักรอแท่งถัดไป`);
+        }
+      } else {
+        this.pushActivity('M5_LAST2M_CANDLE_CLOSED', marketId, `แท่ง M5 ปิดแล้ว → ปิด ${pos.side} (${Number(rec?.pnlUsd || 0) >= 0 ? '+' : ''}${rec?.pnlUsd ?? 0}) รอรอบใหม่`);
+      }
+    }
+    this.ledger.openPositions = kept;
+
+    // 2) อัปเดตหน้าจอวิเคราะห์ให้เห็นสถานะสูตร (ไม่ยุ่งแผนเก่า)
+    const entry = evaluateM5Last2mEntry({ m1Candles: candles, price, atr14, decimals: spec.decimals, brokerMinDist, nowMs, cfg });
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    if (!this.runtimeCandles) this.runtimeCandles = {};
+    this.runtimeCandles[marketId] = candles.slice(-120);
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      atr14: Number(atr14.toFixed(spec.decimals + 2)),
+      signal: entry.signal,
+      confirmedSignal: entry.signal,
+      activePlan: M5_LAST2M_PLAN_ID,
+      zoneStatus: phase.inWindow ? `M5_LAST2M_WINDOW_${entry.color}` : 'M5_LAST2M_WAIT',
+      reasons: [entry.reason],
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date().toISOString()
+    };
+    if (!this.ledger.activePlans || typeof this.ledger.activePlans !== 'object') this.ledger.activePlans = {};
+    this.ledger.activePlans[marketId] = M5_LAST2M_PLAN_ID;
+
+    // 3) เข้าไม้: 1 ไม้ต่อคู่ต่อครั้ง, เข้าครั้งแรกของแท่ง หรือเปิดแก้หลังสีพลิกเท่านั้น
+    const hasOwnPos = kept.some((p) => p.marketId === marketId && p.planUsed === M5_LAST2M_PLAN_ID);
+    const allowedRound = st.entries === 0 || Boolean(st.pendingReopen);
+    if (!isMarketEnabled || hasOwnPos || st.done || !allowedRound || entry.signal === 'HOLD') return;
+    if (st.pendingReopen && entry.signal !== st.pendingReopen) return;
+    if (nowMs - Number(st.lastErrorAt || 0) < 10_000) return;
+
+    const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
+    const reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
+    const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
+    const budget = capLotByRiskBudget({ marketId, balance, stopDist: entry.stopDist, lot: reqLot, minLot, isCent });
+    if (!budget.allowed) {
+      st.lastErrorAt = nowMs;
+      this.pushActivity('M5_LAST2M_RISK_SKIP', marketId, budget.reason);
+      return;
+    }
+    const lot = budget.lot;
+    const side = entry.signal;
+    let entryPrice = Number(price.toFixed(spec.decimals));
+    let sl = entry.stopLoss;
+    let tp = entry.takeProfit;
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        st.lastErrorAt = nowMs;
+        this.pushActivity('MT5_ERROR', marketId, `สูตร M5 Last-2m เปิด ${side} ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:m5Last2mOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side, lot });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || tp);
+      brokerSymbol = res.symbol || marketId;
+    }
+    const valuePerLotPerPoint = getValuePerLotPerPoint(marketId);
+    const isReopen = Boolean(st.pendingReopen);
+    st.entries += 1;
+    st.pendingReopen = null;
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_m5l2_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: 'M5',
+      planUsed: M5_LAST2M_PLAN_ID,
+      side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      units: computePositionUnits(marketId, lot, isCent),
+      riskUsd: Number((Math.abs(entryPrice - sl) * lot * valuePerLotPerPoint).toFixed(2)),
+      m5CandleStartMs: phase.candleStartMs,
+      m5CandleEndMs: phase.candleEndMs,
+      atr14,
+      zoneStatus: `M5_LAST2M_${entry.color}${isReopen ? '_REOPEN' : ''}`,
+      strategyPrinciple: `${M5_LAST2M_PLAN_ID} • ${entry.reason}`,
+      reasons: [entry.reason],
+      trailingActivated: false,
+      breakEvenActivated: false,
+      openedAt: new Date().toISOString()
+    });
+    this.pushActivity(
+      isReopen ? 'M5_LAST2M_REOPEN' : 'M5_LAST2M_OPEN',
+      marketId,
+      `${isReopen ? 'เปิดไม้แก้ตามสีใหม่' : 'เปิด'} ${side} ${lot} lot @ ${entryPrice} | SL ${sl} (ไส้ฝั่งตรงข้าม+0.15ATR) | ปิดเมื่อแท่ง M5 ปิดใน ${phase.secondsLeft}s${mt5Ticket ? ` #${mt5Ticket}` : ''}`
+    );
   }
 
   async scanAndTradeOnce() {
@@ -4736,6 +5057,7 @@ class AutoTradingEngine {
         }
       }
 
+      const m5Last2mOnly = isM5Last2mOnlyMode(this.ledger);
       for (const marketId of Object.keys(TRADING_MARKETS)) {
         const isMarketEnabled = enabledMarketsSet.has(marketId);
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
@@ -4803,6 +5125,21 @@ class AutoTradingEngine {
             candles = Array.from(byKey.values()).slice(-1800);
           }
           this.historyCandles[marketId] = candles.slice(-1800);
+        }
+        // โหมดทดลองสูตรเดี่ยว M5 Last-2m: ข้าม PlanHunt/แผนอื่นทั้งหมดของคู่นี้ (10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+        if (m5Last2mOnly) {
+          await this.runM5Last2mCycle({
+            marketId,
+            spec,
+            candles,
+            livePrice,
+            brokerCap,
+            mt5Auth,
+            liveMt5Positions,
+            mt5PositionsSynced,
+            isMarketEnabled
+          });
+          continue;
         }
         const fractalPeriod = Math.max(1, Math.min(5, Math.round(Number(this.ledger.fractalPeriod || 2))));
         const currentSessionWin = get4HourSessionWindow(candles).label;
@@ -6050,7 +6387,8 @@ class AutoTradingEngine {
       }
 
       // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ และผลรวมกำไรสุทธิทั้งพอร์ตเป็น + (> 0) ให้ปิด Order ที่เหลือทั้งหมดทันที
-      if (this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
+      // โหมด M5 Last-2m ปิด TP Cascade / Basket / Hedge Recovery ทั้งหมด ให้สูตรเดียวคุมการออก (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (!m5Last2mOnly && this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
         const remainingUnrealized = (this.ledger.openPositions || []).reduce((sum, p) => {
           const hasMt5 = p.executionMode === 'MT5_LOCAL' && p.mt5Profit !== undefined && p.mt5Profit !== null && Number.isFinite(Number(p.mt5Profit));
           if (hasMt5) return sum + Number(p.mt5Profit);
@@ -6078,7 +6416,7 @@ class AutoTradingEngine {
         : Number(this.ledger.balanceUsd || 500);
       if (!this.basketPeakPnlByMarket) this.basketPeakPnlByMarket = {};
       const basketEval = evaluateBasketRiskAndClose({
-        openPositions: this.ledger.openPositions || [],
+        openPositions: m5Last2mOnly ? [] : (this.ledger.openPositions || []),
         latestAnalyses: this.ledger.latestAnalyses || {},
         balance: activeBalanceForBasket,
         basketPeakPnlByMarket: this.basketPeakPnlByMarket,
@@ -6559,6 +6897,16 @@ module.exports = {
   computeDualStopLimitSetup,
   getPairDirectionalMinSlFloor,
   PAIR_DIRECTION_MIN_SL_FLOOR,
+  M5_LAST2M_PLAN_ID,
+  M5_LAST2M_CONFIG,
+  STRATEGY_MODE_M5_LAST2M_ONLY,
+  STRATEGY_MODE_LEGACY,
+  isM5Last2mOnlyMode,
+  getM5CandlePhase,
+  getM5CandleColor,
+  computeM5WickStopLoss,
+  evaluateM5Last2mEntry,
+  evaluateM5Last2mExit,
   shouldUseInstantMarket,
   pickRandomAiTtlMs,
   confirmSignalWithHysteresis,

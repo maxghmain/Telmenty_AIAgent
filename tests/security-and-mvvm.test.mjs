@@ -6792,3 +6792,63 @@ test('Disable Auto-Reverse Re-Entry & Expand Directional SL Floor from D1 Stats 
   assert.doesNotMatch(engineSrc, /await this\.executeFivePctLossReverse\(/);
   assert.doesNotMatch(engineSrc, /await this\.reenterLosingAfterBasketClose\(/);
 });
+
+test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Close Exit & Exclusive Mode (v2.167.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    getM5CandlePhase,
+    getM5CandleColor,
+    computeM5WickStopLoss,
+    evaluateM5Last2mEntry,
+    evaluateM5Last2mExit,
+    isM5Last2mOnlyMode,
+    M5_LAST2M_PLAN_ID
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) หน้าต่างเวลา: วินาทีที่ 180–299 ของแท่ง M5 เท่านั้น
+  const candleStart = Date.UTC(2026, 11, 10, 1, 0, 0);
+  assert.equal(getM5CandlePhase(candleStart + 179_000).inWindow, false);
+  assert.equal(getM5CandlePhase(candleStart + 180_000).inWindow, true);
+  assert.equal(getM5CandlePhase(candleStart + 299_000).secondsLeft, 1);
+
+  // 2) สีแท่ง + ตัด Doji (ตัวแท่ง <= 5% ATR)
+  assert.equal(getM5CandleColor({ open: 100, close: 101 }, 2), 'GREEN');
+  assert.equal(getM5CandleColor({ open: 100, close: 99 }, 2), 'RED');
+  assert.equal(getM5CandleColor({ open: 100, close: 100.05 }, 2), 'NONE');
+
+  // 3) SL = ไส้ฝั่งตรงข้าม + ATR*0.15
+  const buySl = computeM5WickStopLoss({ side: 'BUY', candle: { open: 100, high: 103, low: 99, close: 102 }, price: 102, atr14: 2, decimals: 2 });
+  assert.equal(buySl.stopLoss, 98.7);
+  const sellSl = computeM5WickStopLoss({ side: 'SELL', candle: { open: 102, high: 103, low: 99, close: 100 }, price: 100, atr14: 2, decimals: 2 });
+  assert.equal(sellSl.stopLoss, 103.3);
+
+  // 4) Entry: แท่ง M1 4 นาทีของแท่ง M5 ที่เป็นสีเขียว → BUY ในหน้าต่าง, นอกหน้าต่าง → HOLD
+  const m1 = [0, 1, 2, 3].map((i) => ({ openTime: candleStart + i * 60_000, open: 100 + i * 0.5, high: 100.8 + i * 0.5, low: 99.6 + i * 0.5, close: 100.5 + i * 0.5 }));
+  const inWin = evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 200_000 });
+  assert.equal(inWin.signal, 'BUY');
+  assert.equal(inWin.stopLoss, Number((99.6 - 0.3).toFixed(2)));
+  assert.equal(evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 100_000 }).signal, 'HOLD');
+
+  // 5) Exit: แท่งปิด → ปิดไม่เปิดใหม่ / สีพลิก → ปิดแล้วเปิดตามสีใหม่ / พลิกเกินโควตา → ปิดแล้วพัก
+  const pos = { side: 'BUY', m5CandleEndMs: candleStart + 300_000 };
+  const closed = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 300_500 });
+  assert.equal(closed.reason, 'M5_LAST2M_CANDLE_CLOSED_EXIT');
+  assert.equal(closed.reopenSide, null);
+  const flip = evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 250_000, flipsUsed: 0 });
+  assert.equal(flip.reason, 'M5_LAST2M_COLOR_FLIP_EXIT');
+  assert.equal(flip.reopenSide, 'SELL');
+  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 250_000, flipsUsed: 2 }).reopenSide, null);
+  assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 250_000 }).shouldClose, false);
+
+  // 6) โหมดเริ่มต้น = สูตรเดียว, สลับกลับแผนเดิมได้ และ Scan Loop ข้ามแผนอื่น/Basket/TP Cascade
+  assert.equal(isM5Last2mOnlyMode({}), true);
+  assert.equal(isM5Last2mOnlyMode({ strategyMode: 'LEGACY_MULTI_PLAN' }), false);
+  assert.equal(M5_LAST2M_PLAN_ID, 'M5_LAST2M_FOLLOW');
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /if \(m5Last2mOnly\) \{\s*await this\.runM5Last2mCycle\(/);
+  assert.match(engineSrc, /openPositions: m5Last2mOnly \? \[\] :/);
+  assert.match(engineSrc, /!m5Last2mOnly && this\._tpCascadeTriggerMsg/);
+  const html = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
+  assert.match(html, /id="btn-trading-strategy-mode"/);
+});

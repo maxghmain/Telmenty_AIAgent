@@ -1,6 +1,6 @@
 {
   "version": "2.70.0",
-  "updatedAt": "2026-12-09T04:40:00.652Z",
+  "updatedAt": "2026-12-10T01:35:19.833Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,5 +2563,14 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.166.0"
+  "bundledVersion": "2.167.0",
+  "lessonsLog": [
+    {
+      "version": "2.167.0",
+      "date": "2026-12-10",
+      "source": "D1 agent_trade_orders 2026-12-09T10:00Z+ (691 orders, net -132.00 USD)",
+      "lesson": "Profit exits made +549.94 USD but MT5_SL_HIT (62, -560.48) + SOFT_PRE_SL_CLOSE (14, -111.63) wiped it out. Too many plans competing; SL not anchored to candle structure.",
+      "action": "Exclusive strategy M5_LAST2M_FOLLOW: enter only in last 120s of M5 following candle color, SL = opposite wick + 0.15*ATR, close+reopen on color flip (max 2 flips/candle), close all when the M5 candle closes. Legacy plans disabled by strategyMode toggle."
+    }
+  ]
 }
