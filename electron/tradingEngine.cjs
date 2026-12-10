@@ -1400,9 +1400,30 @@ const M5_LAST2M_CONFIG = {
   safetyTpSlMult: 3.0
 };
 
-/** โหมดเริ่มต้น = สูตร M5 Last-2m อย่างเดียว (ledger เก่าที่ไม่มีค่า strategyMode ก็ถือว่าเปิดสูตรนี้) — สลับกลับได้ด้วย LEGACY_MULTI_PLAN */
+/**
+ * 5 แผนที่ทำกำไรสุทธิเป็นบวกจริงใน D1 (v2.168.0, 10 ธ.ค. 2026 ผู้ใช้สั่ง "แผนไหนไม่เวิร์คตัดออกให้หมด") [RULE-17]
+ * ตัด 5 แผนที่ขาดทุนหนักออกถาวรจากวงจรเลือกแผน:
+ *   PLAN_B_TREND_PULLBACK (-102.17), SCALP_EMA_MICRO_CROSS (-96.60),
+ *   SCALP_RSI_MEAN_REVERSION (-52.50), M5_CANDLE_PULLBACK (-45.74), SCALP_BREAKOUT_MOMENTUM (-16.65)
+ */
+const PROFITABLE_CORE_PLANS = [
+  'SCALP_SUPERTREND_ADX',
+  'PLAN_C_RANGE_REVERSAL',
+  'PLAN_A_FRACTALS',
+  'SCALP_SESSION_SWEEP',
+  'SCALP_BB_SQUEEZE_BOUNCE'
+];
+const DISABLED_LOSING_PLANS = new Set([
+  'PLAN_B_TREND_PULLBACK',
+  'SCALP_EMA_MICRO_CROSS',
+  'SCALP_RSI_MEAN_REVERSION',
+  'M5_CANDLE_PULLBACK',
+  'SCALP_BREAKOUT_MOMENTUM'
+]);
+
+/** โหมดเริ่มต้น v2.168.0 = LEGACY_MULTI_PLAN (ใช้ 5 แผนหลักที่ทำกำไรจริง) — เปิด M5_LAST2M_ONLY ได้ผ่านปุ่มสลับ */
 function isM5Last2mOnlyMode(ledger = {}) {
-  return String(ledger?.strategyMode || STRATEGY_MODE_M5_LAST2M_ONLY) !== STRATEGY_MODE_LEGACY;
+  return String(ledger?.strategyMode || STRATEGY_MODE_LEGACY) === STRATEGY_MODE_M5_LAST2M_ONLY;
 }
 
 /** บอกตำแหน่งเวลาในแท่ง M5 ปัจจุบันจากนาฬิกาเครื่อง: secIntoCandle, candleEndMs และอยู่ในหน้าต่าง 2 นาทีสุดท้ายหรือไม่ */
@@ -3398,17 +3419,8 @@ function simulateTodayMarketReadiness(marketId, candles = [], options = {}) {
   const simCandles = sessionInfo.sessionCandles.length >= 30 ? sessionInfo.sessionCandles : valid;
   const simStartIdx = Math.max(25, simCandles.length - Math.min(simCandles.length - 1, 240));
   const learnedModifiers = options?.learnedModifiers && typeof options.learnedModifiers === 'object' ? options.learnedModifiers : {};
-  const planIds = [
-    TRADING_PLANS.PLAN_A_FRACTALS,
-    TRADING_PLANS.SCALP_SESSION_SWEEP,
-    TRADING_PLANS.SCALP_SUPERTREND_ADX,
-    TRADING_PLANS.SCALP_BB_SQUEEZE_BOUNCE,
-    TRADING_PLANS.SCALP_EMA_MICRO_CROSS,
-    TRADING_PLANS.SCALP_RSI_MEAN_REVERSION,
-    TRADING_PLANS.SCALP_BREAKOUT_MOMENTUM,
-    TRADING_PLANS.PLAN_B_TREND_PULLBACK,
-    TRADING_PLANS.PLAN_C_RANGE_REVERSAL
-  ];
+  // คัดเหลือเฉพาะ 5 แผนที่ทำกำไรสุทธิเป็นบวกจริงใน D1 (v2.168.0, 10 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const planIds = [...PROFITABLE_CORE_PLANS];
 
   const runSimPass = (planId, invertSignal = false) => {
     let openPos = null;
@@ -3501,14 +3513,25 @@ function simulateTodayMarketReadiness(marketId, candles = [], options = {}) {
     };
   }
 
-  // หาก M5_CANDLE_PULLBACK ติด Quarantine หรือแพ้หนักใน Brain ให้เลือกแผนที่ไม่ติด Quarantine ที่มีคะแนนสูงสุดจาก Brain แทน (7 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // ใส่สถานะ disabled/quarantined ให้แผนที่ถูกตัดออก (กันเลือกใช้จริง แต่คง key ใน plans เพื่อความเข้ากันได้กับ Report/Tests) (10 ธ.ค. 2026)
+  for (const disabledId of DISABLED_LOSING_PLANS) {
+    plans[disabledId] = {
+      trades: 0,
+      wins: 0,
+      losses: 0,
+      netPnl: 0,
+      winRate: 0,
+      passed: false,
+      quarantined: true,
+      disabledLosingPlan: true,
+      strategyScore: 0
+    };
+  }
+  // เลือกแผนที่ทำกำไรสูงสุดจาก 5 แผนหลัก (PROFITABLE_CORE_PLANS) ที่ไม่ติด Quarantine (v2.168.0) [RULE-17]
   const nonQuarantined = Object.entries(plans)
-    .filter(([, st]) => !st.quarantined)
+    .filter(([pid, st]) => !DISABLED_LOSING_PLANS.has(pid) && !st.quarantined)
     .sort((a, b) => (b[1].strategyScore || 0) - (a[1].strategyScore || 0));
-  const m5Stat = plans[TRADING_PLANS.M5_CANDLE_PULLBACK];
-  const m5IsWeak = Boolean(m5Stat?.quarantined || (m5Stat?.trades >= 5 && m5Stat?.winRate < 40));
-  const bestAltPlan = nonQuarantined.find(([pid, st]) => pid !== TRADING_PLANS.M5_CANDLE_PULLBACK && (st.strategyScore > (m5Stat?.strategyScore || 50) || st.winRate >= 65));
-  const recommendedPlan = (m5IsWeak && bestAltPlan) ? bestAltPlan[0] : TRADING_PLANS.M5_CANDLE_PULLBACK;
+  const recommendedPlan = nonQuarantined[0]?.[0] || TRADING_PLANS.SCALP_SUPERTREND_ADX;
   const invertRecommended = false;
   const invertedPlan = null;
 
@@ -3520,7 +3543,7 @@ function simulateTodayMarketReadiness(marketId, candles = [], options = {}) {
     invertRecommended,
     invertedPlan,
     confident: true,
-    reason: `ช่วง ${sessionInfo.label} ใช้กลยุทธ์ M5 Pullback Candle (ขาขึ้นแท่งแดงปิด→BUY TP High / ขาลงแท่งเขียวปิด→SELL TP Low)`
+    reason: `ช่วง ${sessionInfo.label} ใช้ 5 แผนทำกำไรหลัก (แนะนำ ${recommendedPlan})`
   };
 }
 
@@ -3530,22 +3553,14 @@ function simulateTodayMarketReadiness(marketId, candles = [], options = {}) {
 function analyzeWithPlanHunt(marketId, candles = [], headlines = [], livePriceOverride = null, options = {}) {
   const fractalPeriod = Math.max(1, Math.min(5, Math.round(Number(options?.fractalPeriod || 2))));
   const brokerCap = options?.brokerCap || null;
-  const preferredPlan = Object.values(TRADING_PLANS).includes(options?.preferredPlan)
+  const rawPreferred = Object.values(TRADING_PLANS).includes(options?.preferredPlan)
     ? options.preferredPlan
-    : TRADING_PLANS.M5_CANDLE_PULLBACK;
-  // AI Dynamic Plan Hunt: ไม่ Fix ตายตัวที่แผนเดียว — หากแผนหลักคืน HOLD ให้วนหากลยุทธ์ที่มั่นใจ (BUY/SELL) ทันที (6 ธ.ค. 2026 ผู้ใช้สั่ง)
-  const allCandidates = [
-    TRADING_PLANS.M5_CANDLE_PULLBACK,
-    TRADING_PLANS.SCALP_SESSION_SWEEP,
-    TRADING_PLANS.SCALP_SUPERTREND_ADX,
-    TRADING_PLANS.SCALP_EMA_MICRO_CROSS,
-    TRADING_PLANS.PLAN_A_FRACTALS,
-    TRADING_PLANS.SCALP_BB_SQUEEZE_BOUNCE,
-    TRADING_PLANS.SCALP_RSI_MEAN_REVERSION,
-    TRADING_PLANS.SCALP_BREAKOUT_MOMENTUM,
-    TRADING_PLANS.PLAN_B_TREND_PULLBACK,
-    TRADING_PLANS.PLAN_C_RANGE_REVERSAL
-  ];
+    : TRADING_PLANS.SCALP_SUPERTREND_ADX;
+  const preferredPlan = DISABLED_LOSING_PLANS.has(rawPreferred)
+    ? TRADING_PLANS.SCALP_SUPERTREND_ADX
+    : rawPreferred;
+  // AI Dynamic Plan Hunt (v2.168.0): วนเฉพาะ 5 แผนที่ทำกำไรจริงใน D1 (ตัดแผนขาดทุน 5 ตัวออกถาวร) (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const allCandidates = [...PROFITABLE_CORE_PLANS];
   // เรียงลำดับโดยให้ preferredPlan ขึ้นก่อน (หากไม่ใช่ STAND_BY) ตามด้วยกลยุทธ์ที่ได้ strategyScore สูงสุดใน todaySim (ข้ามแผนที่ขาดทุน)
   const simPlans = options?.todaySim?.plans || {};
   const sortedOthers = allCandidates
@@ -3757,8 +3772,8 @@ function createDefaultLedger() {
     minLot: 0.01,
     maxLot: 1.0,
     minProfitTarget: 100,
-    // ค่าเริ่มต้น v2.167.0: ทดลองสูตร M5 Last-2m สูตรเดียวทุกคู่เงิน (10 ธ.ค. 2026 ผู้ใช้สั่ง)
-    strategyMode: 'M5_LAST2M_ONLY',
+    // ค่าเริ่มต้น v2.168.0: ใช้ 5 แผนที่ทำกำไรจริงใน D1 (ตัดแผนที่ขาดทุนออกหมด) (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+    strategyMode: 'LEGACY_MULTI_PLAN',
     enabledMarkets: Object.keys(TRADING_MARKETS),
     lastFractalSignalKeys: {},
     mt5Status: { ok: false, code: 'UNCHECKED', error: '' },
@@ -5206,8 +5221,9 @@ class AutoTradingEngine {
         const learnedModifiers = this.getLearnedPlanModifiers(marketId, currentSessionWin);
         const todaySim = simulateTodayMarketReadiness(marketId, candles, { fractalPeriod, brokerCap, learnedModifiers });
         const cachedAiPlan = this.aiCache[marketId]?.data?.selectedPlan;
+        const aiPlanDisabled = cachedAiPlan && DISABLED_LOSING_PLANS.has(cachedAiPlan);
         const aiPlanFailedSim = cachedAiPlan && todaySim.plans?.[cachedAiPlan]?.passed === false;
-        let chosenPlan = (Object.values(TRADING_PLANS).includes(cachedAiPlan) && !aiPlanFailedSim)
+        let chosenPlan = (Object.values(TRADING_PLANS).includes(cachedAiPlan) && !aiPlanDisabled && !aiPlanFailedSim)
           ? cachedAiPlan
           : todaySim.recommendedPlan;
         // Dynamic AI Strategy: ไม่ Fix แผนตายตัว 15 นาที ให้ AI ปรับแผนตามตลาดจริงได้ทันที (6 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -6959,6 +6975,8 @@ module.exports = {
   PAIR_DIRECTION_MIN_SL_FLOOR,
   M5_LAST2M_PLAN_ID,
   M5_LAST2M_CONFIG,
+  PROFITABLE_CORE_PLANS,
+  DISABLED_LOSING_PLANS,
   STRATEGY_MODE_M5_LAST2M_ONLY,
   STRATEGY_MODE_LEGACY,
   isM5Last2mOnlyMode,

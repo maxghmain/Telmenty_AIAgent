@@ -3474,8 +3474,8 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
     `5. Technical ตอนนี้: RSI14=${analysis.rsi14}, ATR=${analysis.atr14}, Regime=${analysis.regime}, QuantSignal=${analysis.signal} | จิตวิทยาเบื้องต้น: ${sc.psychologyNote || '-'}`,
     `6. ผลจำลองกราฟ M5 วันนี้ตั้งแต่เปิดตลาด (${accountInfo?.todaySim?.todayBars || 0} แท่ง): ${JSON.stringify(accountInfo?.todaySim?.plans || {})} | Quant แนะนำ: ${accountInfo?.todaySim?.recommendedPlan || 'PLAN_A_FRACTALS'}`,
     '',
-    'ช่วยเลือกกลยุทธ์ Scalping ที่เหมาะกับสภาพตลาดวันนี้มากที่สุด (ไม่ Fix ตายตัว: PLAN_A_FRACTALS, SCALP_EMA_MICRO_CROSS, SCALP_RSI_MEAN_REVERSION, SCALP_BREAKOUT_MOMENTUM, PLAN_B_TREND_PULLBACK, STAND_BY) และตอบ JSON:',
-    '{"selectedPlan":"PLAN_A_FRACTALS|SCALP_EMA_MICRO_CROSS|SCALP_RSI_MEAN_REVERSION|SCALP_BREAKOUT_MOMENTUM|PLAN_B_TREND_PULLBACK|STAND_BY","aiSignal":"BUY|SELL|HOLD","aiConfidence":0,"allowAdditionalOrder":true,"newsImpact":"สรุปอารมณ์ข่าววันนี้แบบคนเทรด","sessionSummary":"เทียบโซนเวลานี้กับเมื่อวานแบบคนเล่าให้เพื่อนฟัง","psychologyNote":"ตอนนี้รายย่อยกับเจ้ามือกำลังคิดอะไรอยู่","reasonTh":"เหตุผลตัดสินใจเลือกกลยุทธ์ Scalping สั้นๆ 1 ประโยค"}'
+    'ช่วยเลือกกลยุทธ์ Scalping ที่เหมาะกับสภาพตลาดวันนี้มากที่สุด (เฉพาะ 5 แผนหลักที่ทำกำไรจริง: SCALP_SUPERTREND_ADX, PLAN_C_RANGE_REVERSAL, PLAN_A_FRACTALS, SCALP_SESSION_SWEEP, SCALP_BB_SQUEEZE_BOUNCE หรือ STAND_BY) และตอบ JSON:',
+    '{"selectedPlan":"SCALP_SUPERTREND_ADX|PLAN_C_RANGE_REVERSAL|PLAN_A_FRACTALS|SCALP_SESSION_SWEEP|SCALP_BB_SQUEEZE_BOUNCE|STAND_BY","aiSignal":"BUY|SELL|HOLD","aiConfidence":0,"allowAdditionalOrder":true,"newsImpact":"สรุปอารมณ์ข่าววันนี้แบบคนเทรด","sessionSummary":"เทียบโซนเวลานี้กับเมื่อวานแบบคนเล่าให้เพื่อนฟัง","psychologyNote":"ตอนนี้รายย่อยกับเจ้ามือกำลังคิดอะไรอยู่","reasonTh":"เหตุผลตัดสินใจเลือกกลยุทธ์ Scalping สั้นๆ 1 ประโยค"}'
   ].join('\n');
 
   const controller = new AbortController();
@@ -3529,12 +3529,11 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
     if (!match) return { ok: false, error: 'AI_INVALID_JSON' };
     const parsed = JSON.parse(match[0]);
     const validPlans = [
-      'PLAN_A_FRACTALS',
-      'SCALP_EMA_MICRO_CROSS',
-      'SCALP_RSI_MEAN_REVERSION',
-      'SCALP_BREAKOUT_MOMENTUM',
-      'PLAN_B_TREND_PULLBACK',
+      'SCALP_SUPERTREND_ADX',
       'PLAN_C_RANGE_REVERSAL',
+      'PLAN_A_FRACTALS',
+      'SCALP_SESSION_SWEEP',
+      'SCALP_BB_SQUEEZE_BOUNCE',
       'STAND_BY'
     ];
     const selectedPlan = validPlans.includes(String(parsed.selectedPlan || '').toUpperCase())

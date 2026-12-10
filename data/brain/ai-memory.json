@@ -1,6 +1,6 @@
 {
   "version": "2.70.0",
-  "updatedAt": "2026-12-10T03:52:32.168Z",
+  "updatedAt": "2026-12-10T04:10:28.915Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.167.2",
+  "bundledVersion": "2.168.0",
   "lessonsLog": [
     {
       "version": "2.167.0",
@@ -2585,6 +2585,13 @@
       "source": "Live D1 7-trade sample of M5_LAST2M_FOLLOW",
       "lesson": "All 7 initial trades lost to spread drag (12-123s hold, flat Open crossovers, and a 10s-left reopen).",
       "action": "Raised minBodyAtrRatio to 0.25, added M5 EMA8/EMA21 trend alignment, added minEntrySecondsLeft=40 and minReopenSecondsLeft=45, and allowed profitable same-color trades to ride 1 more candle at Break-Even SL."
+    },
+    {
+      "version": "2.168.0",
+      "date": "2026-12-10",
+      "source": "D1 2026-12-09 overnight (749 orders) + 2026-12-10 M5_LAST2M (25 orders)",
+      "lesson": "5 plans were net profitable (+190.34 USD: SCALP_SUPERTREND_ADX, PLAN_C_RANGE_REVERSAL, PLAN_A_FRACTALS, SCALP_SESSION_SWEEP, SCALP_BB_SQUEEZE_BOUNCE) while 5 plans lost -313.66 USD (PLAN_B_TREND_PULLBACK, SCALP_EMA_MICRO_CROSS, SCALP_RSI_MEAN_REVERSION, M5_CANDLE_PULLBACK, SCALP_BREAKOUT_MOMENTUM) and M5_LAST2M_FOLLOW lost -41.16 USD (20% WR).",
+      "action": "Pruned all 5 losing plans from todaySim, PlanHunt, and main.cjs AI Analyst validPlans; switched default strategyMode back to LEGACY_MULTI_PLAN (5 profitable core plans)."
     }
   ]
 }

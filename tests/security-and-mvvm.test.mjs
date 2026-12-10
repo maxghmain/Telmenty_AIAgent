@@ -2717,7 +2717,7 @@ test('Intraday Pre-Trade Today Sim, 3-Plan Backup & AI Plan Selector (v2.54.0)',
   // 4) AI selectedPlan wiring check in main.cjs & adaptiveDailyLogic in Backtest 7D
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
   assert.match(mainSrc, /selectedPlan/);
-  assert.match(mainSrc, /PLAN_B_TREND_PULLBACK/);
+  assert.match(mainSrc, /PLAN_C_RANGE_REVERSAL/);
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /adaptiveDailyLogic:\s*true/);
   assert.match(engineSrc, /planUsage/);
@@ -5651,7 +5651,7 @@ test('Winrate Upgrade: Cloud-Only Order DB, >=65% Prob Gate, No Sideway Chop, 3%
   assert.match(engSrc, /analysis\.winProbability >= 65/);
   assert.match(engSrc, /const isSidewayMidScore =/);
   assert.match(engSrc, /activeBalance \* 0\.03/);
-  assert.match(engSrc, /const m5IsWeak = Boolean/);
+  assert.match(engSrc, /const nonQuarantined = Object\.entries\(plans\)/);
 });
 
 test('Stop ADVERSE Whipsaw, 90s Reversal Age Guard & Imbalance MACD Alignment (v2.132.0)', async () => {
@@ -6851,8 +6851,8 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 99 }, atr14: 2, nowMs: candleStart + 240_000, flipsUsed: 2 }).reopenSide, null);
   assert.equal(evaluateM5Last2mExit({ pos, currentCandle: { open: 100, close: 101 }, atr14: 2, nowMs: candleStart + 240_000 }).shouldClose, false);
 
-  // 6) โหมดเริ่มต้น = สูตรเดียว, สลับกลับแผนเดิมได้ และ Scan Loop ข้ามแผนอื่น/Basket/TP Cascade
-  assert.equal(isM5Last2mOnlyMode({}), true);
+  // 6) สวิตช์สลับโหมดสูตรทำงานถูกต้องทั้ง 2 ทาง และ Scan Loop รองรับ M5_LAST2M_ONLY
+  assert.equal(isM5Last2mOnlyMode({ strategyMode: 'M5_LAST2M_ONLY' }), true);
   assert.equal(isM5Last2mOnlyMode({ strategyMode: 'LEGACY_MULTI_PLAN' }), false);
   assert.equal(M5_LAST2M_PLAN_ID, 'M5_LAST2M_FOLLOW');
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
@@ -6861,4 +6861,49 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.match(engineSrc, /!m5Last2mOnly && this\._tpCascadeTriggerMsg/);
   const html = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
   assert.match(html, /id="btn-trading-strategy-mode"/);
+});
+
+test('Prune 5 Losing Plans & Enforce 5 Profitable Core Plans + Default Core Mode (v2.168.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    PROFITABLE_CORE_PLANS,
+    DISABLED_LOSING_PLANS,
+    isM5Last2mOnlyMode,
+    analyzeWithPlanHunt
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) ค่าเริ่มต้น v2.168.0 ต้องกลับเป็น 5 แผนทำกำไร (ไม่เปิด M5_LAST2M_ONLY ค้างไว้)
+  assert.equal(isM5Last2mOnlyMode({}), false);
+  assert.deepEqual([...PROFITABLE_CORE_PLANS].sort(), [
+    'PLAN_A_FRACTALS',
+    'PLAN_C_RANGE_REVERSAL',
+    'SCALP_BB_SQUEEZE_BOUNCE',
+    'SCALP_SESSION_SWEEP',
+    'SCALP_SUPERTREND_ADX'
+  ]);
+
+  // 2) แผนที่ขาดทุนทั้ง 5 ต้องถูกปิดถาวร
+  for (const bad of ['PLAN_B_TREND_PULLBACK', 'SCALP_EMA_MICRO_CROSS', 'SCALP_RSI_MEAN_REVERSION', 'M5_CANDLE_PULLBACK', 'SCALP_BREAKOUT_MOMENTUM']) {
+    assert.equal(DISABLED_LOSING_PLANS.has(bad), true);
+    assert.equal(PROFITABLE_CORE_PLANS.includes(bad), false);
+  }
+
+  // 3) แม้ส่ง preferredPlan เป็นแผนที่ถูกตัดออก analyzeWithPlanHunt ต้องไม่เลือกแผนนั้น
+  const now = Date.now();
+  const candles = Array.from({ length: 40 }, (_, i) => ({
+    openTime: new Date(now - (40 - i) * 300_000).toISOString(),
+    open: 3750 + i * 0.2,
+    high: 3751 + i * 0.2,
+    low: 3749 + i * 0.2,
+    close: 3750.5 + i * 0.2,
+    volume: 100
+  }));
+  const res = analyzeWithPlanHunt('XAUUSD', candles, [], 3758.5, { preferredPlan: 'PLAN_B_TREND_PULLBACK' });
+  assert.equal(DISABLED_LOSING_PLANS.has(res.activePlan), false);
+
+  // 4) AI Analyst ใน main.cjs ต้องไม่รู้จักแผนที่ถูกตัดออก
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
+  assert.doesNotMatch(mainSrc, /'SCALP_EMA_MICRO_CROSS'/);
+  assert.doesNotMatch(mainSrc, /'PLAN_B_TREND_PULLBACK'/);
 });
