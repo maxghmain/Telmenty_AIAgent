@@ -237,15 +237,30 @@ function calcMomentum(candles = [], period = 14) {
   };
 }
 
+/** แปลงเวลาแท่งเทียน (ISO string, epoch sec, หรือ epoch ms) เป็น epoch ms อย่างปลอดภัย */
+function parseCandleTimeMs(rawT) {
+  if (typeof rawT === 'number') return Number.isFinite(rawT) ? (rawT > 1e12 ? rawT : rawT * 1000) : NaN;
+  if (typeof rawT === 'string') {
+    const s = rawT.trim();
+    if (!s) return NaN;
+    if (/^\d+(\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      return n > 1e12 ? n : n * 1000;
+    }
+    return Date.parse(s);
+  }
+  return NaN;
+}
+
 /**
  * รวมแท่งเทียน M1 (1 นาที) เป็น M5 (5 นาที) แบบ Real-time โดยไม่ต้องรอ API เพิ่ม (8 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * แก้ v2.167.1 (10 ธ.ค. 2026): รองรับ openTime แบบ ISO string จาก mt5Bridge.py ด้วย (เดิม Number(iso) ได้ NaN ทำให้ M5 ว่าง) [RULE-17]
  */
 function aggregateM1ToM5Candles(m1Candles = []) {
   if (!Array.isArray(m1Candles) || m1Candles.length === 0) return [];
   const buckets = new Map();
   for (const c of m1Candles) {
-    const rawT = c.openTime ?? c.time ?? 0;
-    const ms = Number(rawT) > 1e12 ? Number(rawT) : Number(rawT) * 1000;
+    const ms = parseCandleTimeMs(c.openTime ?? c.time ?? 0);
     if (!Number.isFinite(ms) || ms <= 0) continue;
     const bKey = Math.floor(ms / 300_000) * 300_000;
     const prev = buckets.get(bKey);
@@ -1443,9 +1458,8 @@ function evaluateM5Last2mEntry({ m1Candles = [], price = 0, atr14 = 0, decimals 
   const m5 = aggregateM1ToM5Candles(m1Candles);
   const cur = m5[m5.length - 1];
   const lastM1 = Array.isArray(m1Candles) ? m1Candles[m1Candles.length - 1] : null;
-  const lastRaw = Number(lastM1?.openTime ?? lastM1?.time ?? 0);
-  const lastM1Ms = lastRaw > 1e12 ? lastRaw : lastRaw * 1000;
-  const minuteIdx = cur ? Math.floor((lastM1Ms - Number(cur.openTime)) / 60_000) : -1;
+  const lastM1Ms = parseCandleTimeMs(lastM1?.openTime ?? lastM1?.time ?? 0);
+  const minuteIdx = (cur && Number.isFinite(lastM1Ms)) ? Math.floor((lastM1Ms - Number(cur.openTime)) / 60_000) : -1;
   if (!cur || minuteIdx < 2) return { ...base, reason: 'ข้อมูลแท่ง M5 ปัจจุบันยังไม่อัปเดต (รอ Feed)' };
   const color = getM5CandleColor(cur, atr14, cfg);
   if (color === 'NONE') return { ...base, candle: cur, reason: 'แท่ง M5 ยังไม่มีสีชัด (ตัวแท่งเล็กกว่า 5% ATR)' };

@@ -6829,6 +6829,11 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(inWin.signal, 'BUY');
   assert.equal(inWin.stopLoss, Number((99.6 - 0.3).toFixed(2)));
   assert.equal(evaluateM5Last2mEntry({ m1Candles: m1, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 100_000 }).signal, 'HOLD');
+  // 4b) รองรับ openTime แบบ ISO String จาก mt5Bridge.py (v2.167.1)
+  const m1Iso = m1.map((c) => ({ ...c, openTime: new Date(c.openTime).toISOString() }));
+  const inWinIso = evaluateM5Last2mEntry({ m1Candles: m1Iso, price: 102, atr14: 2, decimals: 2, nowMs: candleStart + 200_000 });
+  assert.equal(inWinIso.signal, 'BUY');
+  assert.equal(inWinIso.stopLoss, Number((99.6 - 0.3).toFixed(2)));
 
   // 5) Exit: แท่งปิด → ปิดไม่เปิดใหม่ / สีพลิก → ปิดแล้วเปิดตามสีใหม่ / พลิกเกินโควตา → ปิดแล้วพัก
   const pos = { side: 'BUY', m5CandleEndMs: candleStart + 300_000 };
