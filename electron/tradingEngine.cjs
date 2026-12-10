@@ -1387,8 +1387,100 @@ function computeDualStopLimitSetup({ signal, price, atr14 = 0, stopLoss, takePro
     หมายเหตุเวลา : ใช้เวลาเครื่อง (wall-clock) หาตำแหน่งในแท่ง เพราะ Server Broker ต่างกันเป็นชั่วโมงเต็ม เฟส 5 นาทีจึงตรงกันเสมอ
 */
 const M5_LAST2M_PLAN_ID = 'M5_LAST2M_FOLLOW';
+const AI_VISION_PLAN_ID = 'AI_VISION_ANALYST';
+const STRATEGY_MODE_AI_VISION_ONLY = 'AI_VISION_ONLY';
 const STRATEGY_MODE_M5_LAST2M_ONLY = 'M5_LAST2M_ONLY';
 const STRATEGY_MODE_LEGACY = 'LEGACY_MULTI_PLAN';
+const AI_VISION_ONLY_CONFIG = {
+  refreshIntervalMs: 180_000,
+  minConfidence: 65,
+  errorCooldownMs: 15_000
+};
+
+/** โหมดเริ่มต้น v2.169.0 = AI_VISION_ONLY (AI Vision + AI กราฟคิดคะแนนและเทรดตาม TP/SL ของ AI เท่านั้น) (10 ธ.ค. 2026 ผู้ใช้สั่ง) */
+function isAiVisionOnlyMode(ledger = {}) {
+  return String(ledger?.strategyMode || STRATEGY_MODE_AI_VISION_ONLY) === STRATEGY_MODE_AI_VISION_ONLY;
+}
+
+/** ตรวจว่า TP/SL ที่ AI ให้มาอยู่ถูกฝั่งและห่างจากราคาตลาดเกิน brokerMinDist หรือไม่ */
+function resolveAiTpSl({ signal, price, vision = null, analyst = null, decimals = 2, brokerMinDist = 0 } = {}) {
+  const px = Number(price || 0);
+  if (!(px > 0) || (signal !== 'BUY' && signal !== 'SELL')) return null;
+  const minDist = Math.max(Number(brokerMinDist || 0), Math.pow(10, -decimals) * 10);
+  const isValid = (sl, tp) => {
+    if (!(sl > 0 && tp > 0 && Number.isFinite(sl) && Number.isFinite(tp))) return false;
+    return signal === 'BUY'
+      ? (sl <= px - minDist && tp >= px + minDist)
+      : (sl >= px + minDist && tp <= px - minDist);
+  };
+  const vOk = vision?.ok && String(vision.visionBias || '').toUpperCase() === signal;
+  const aOk = analyst?.ok && String(analyst.aiSignal || '').toUpperCase() === signal;
+  const cands = [];
+  if (vOk) cands.push({ src: 'VISION', conf: Number(vision.confidence || 0), sl: Number(vision.stopLoss || 0), tp: Number(vision.takeProfit || 0) });
+  if (aOk) cands.push({ src: 'ANALYST', conf: Number(analyst.aiConfidence || 0), sl: Number(analyst.stopLoss || 0), tp: Number(analyst.takeProfit || 0) });
+  cands.sort((a, b) => b.conf - a.conf);
+  for (const c of cands) {
+    if (isValid(c.sl, c.tp)) {
+      return {
+        stopLoss: Number(c.sl.toFixed(decimals)),
+        takeProfit: Number(c.tp.toFixed(decimals)),
+        stopDist: Number(Math.abs(px - c.sl).toFixed(decimals + 2)),
+        source: c.src
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * รวมคะแนน AI Vision + AI วิเคราะห์กราฟ (10 ธ.ค. 2026 ผู้ใช้สั่ง):
+ *  - สวนทางกัน (BUY vs SELL) -> HOLD
+ *  - เห็นตรงกัน (BUY+BUY / SELL+SELL) -> เฉลี่ยความมั่นใจ +5%
+ *  - ตัวหนึ่ง BUY/SELL อีกตัว NEUTRAL/HOLD -> เข้าตามตัวที่มั่นใจสูง (ต้อง >= minConfidence และมี TP/SL ถูกต้อง)
+ */
+function combineAiVisionAndAnalyst({ vision = null, analyst = null, price = 0, decimals = 2, brokerMinDist = 0, minConfidence = 65 } = {}) {
+  const vBias = vision?.ok ? String(vision.visionBias || 'NEUTRAL').toUpperCase() : 'NEUTRAL';
+  const vConf = vision?.ok ? Math.max(0, Math.min(100, Number(vision.confidence || 0))) : 0;
+  const aSig = analyst?.ok ? String(analyst.aiSignal || 'HOLD').toUpperCase() : 'HOLD';
+  const aConf = analyst?.ok ? Math.max(0, Math.min(100, Number(analyst.aiConfidence || 0))) : 0;
+  const vDir = (vBias === 'BUY' || vBias === 'SELL') ? vBias : 'HOLD';
+  const aDir = (aSig === 'BUY' || aSig === 'SELL') ? aSig : 'HOLD';
+  const base = { signal: 'HOLD', score: 0, stopLoss: 0, takeProfit: 0, stopDist: 0, tpSlSource: '' };
+
+  if (vDir !== 'HOLD' && aDir !== 'HOLD' && vDir !== aDir) {
+    return { ...base, reason: `AI เห็นสวนทาง (Vision=${vDir} ${vConf}% vs กราฟ=${aDir} ${aConf}%) → งดเข้า (HOLD)` };
+  }
+  let dir = 'HOLD';
+  let score = 0;
+  if (vDir !== 'HOLD' && aDir === vDir) {
+    dir = vDir;
+    score = Math.min(100, Math.round((vConf + aConf) / 2 + 5));
+  } else if (vDir !== 'HOLD') {
+    dir = vDir;
+    score = Math.round(vConf);
+  } else if (aDir !== 'HOLD') {
+    dir = aDir;
+    score = Math.round(aConf);
+  } else {
+    return { ...base, reason: 'รอสัญญาณจาก AI Vision / AI วิเคราะห์กราฟ' };
+  }
+  if (score < Number(minConfidence || 65)) {
+    return { ...base, score, reason: `คะแนนรวม AI ${dir} (${score}% < ${minConfidence}%) → รอจังหวะชัดกว่านี้` };
+  }
+  const tpSl = resolveAiTpSl({ signal: dir, price, vision, analyst, decimals, brokerMinDist });
+  if (!tpSl) {
+    return { ...base, score, reason: `AI ${dir} (${score}%) แต่ยังไม่มี TP/SL ที่ถูกต้องตามระยะ Broker → ข้าม` };
+  }
+  return {
+    signal: dir,
+    score,
+    stopLoss: tpSl.stopLoss,
+    takeProfit: tpSl.takeProfit,
+    stopDist: tpSl.stopDist,
+    tpSlSource: tpSl.source,
+    reason: `AI (${vDir === aDir ? 'Vision+กราฟตรงกัน' : (vDir !== 'HOLD' ? 'Vision' : 'กราฟ')}) ${dir} ${score}% | SL ${tpSl.stopLoss} / TP ${tpSl.takeProfit} [${tpSl.source}]`
+  };
+}
 const M5_LAST2M_CONFIG = {
   candleMs: 300_000,
   windowSec: 120,
@@ -3772,8 +3864,8 @@ function createDefaultLedger() {
     minLot: 0.01,
     maxLot: 1.0,
     minProfitTarget: 100,
-    // ค่าเริ่มต้น v2.168.0: ใช้ 5 แผนที่ทำกำไรจริงใน D1 (ตัดแผนที่ขาดทุนออกหมด) (10 ธ.ค. 2026 ผู้ใช้สั่ง)
-    strategyMode: 'LEGACY_MULTI_PLAN',
+    // ค่าเริ่มต้น v2.169.0: โหมด AI Vision + AI วิเคราะห์กราฟล้วน (TP/SL ตามที่ AI บอก, ตัดวิธีออกเดิมทั้งหมด) (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+    strategyMode: 'AI_VISION_ONLY',
     enabledMarkets: Object.keys(TRADING_MARKETS),
     lastFractalSignalKeys: {},
     mt5Status: { ok: false, code: 'UNCHECKED', error: '' },
@@ -4744,8 +4836,8 @@ class AutoTradingEngine {
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
   async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, strategyMode } = {}) {
-    // สวิตช์สูตร: M5_LAST2M_ONLY (ทดลองสูตรเดียว) หรือ LEGACY_MULTI_PLAN (แผนเดิมทั้งหมด) — ค่าอื่นไม่รับ (10 ธ.ค. 2026 ผู้ใช้สั่ง)
-    if (strategyMode === STRATEGY_MODE_M5_LAST2M_ONLY || strategyMode === STRATEGY_MODE_LEGACY) {
+    // สวิตช์สูตร: AI_VISION_ONLY (เทรดตาม AI Vision + AI กราฟล้วน), M5_LAST2M_ONLY, หรือ LEGACY_MULTI_PLAN (5 แผนหลัก) (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (strategyMode === STRATEGY_MODE_AI_VISION_ONLY || strategyMode === STRATEGY_MODE_M5_LAST2M_ONLY || strategyMode === STRATEGY_MODE_LEGACY) {
       this.ledger.strategyMode = strategyMode;
     }
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
@@ -4820,6 +4912,227 @@ class AutoTradingEngine {
     await this.saveLedger().catch(() => {});
     this.onStateUpdate(this.getState());
     return { ok: true, closedCount };
+  }
+
+  /**
+   * โหมด AI Vision + AI วิเคราะห์กราฟล้วน (v2.169.0, 10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   * - ตัดวิธีการเข้า-ออกเดิมทั้งหมด (ไม่ใช้ PlanHunt / Pending Limit / Soft Pre-SL / Trailing / BE / Basket / Hedge / TP Cascade)
+   * - เรียก AI Vision + AI วิเคราะห์กราฟแบบ Non-Blocking ทุก 3 นาที เพื่อคิดคะแนนรวม + รับราคา TP/SL
+   * - เปิด 1 Market Order ต่อคู่เงินเมื่อคะแนนรวม >= 65% และ TP/SL ถูกต้อง; รอปิดเฉพาะชน TP/SL ที่ AI กำหนด
+   */
+  async runAiVisionOnlyCycle({ marketId, spec, candles = [], livePrice = 0, headlines = [], brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
+    const cfg = AI_VISION_ONLY_CONFIG;
+    const nowMs = Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const m5 = aggregateM1ToM5Candles(candles);
+    const atr14 = calcATR((m5.length >= 15 ? m5 : candles).slice(-30), 14);
+    const closes = (m5.length >= 15 ? m5 : candles).map((c) => Number(c.close));
+    const rsi14 = calcRSI(closes, 14);
+    const highs = (m5.length >= 20 ? m5 : candles).slice(-20).map((c) => Number(c.high));
+    const lows = (m5.length >= 20 ? m5 : candles).slice(-20).map((c) => Number(c.low));
+    const supportLevel = lows.length ? Number(Math.min(...lows).toFixed(spec.decimals)) : price;
+    const resistanceLevel = highs.length ? Number(Math.max(...highs).toFixed(spec.decimals)) : price;
+    const brokerMinDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+
+    if (!this.aiVisionErrAt) this.aiVisionErrAt = {};
+
+    // 0) ไม่ใช้ Pending Orders → ล้าง Pending ค้างของคู่นี้
+    const pendHere = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId);
+    if (pendHere.length > 0) {
+      for (const cp of pendHere) {
+        if (cp.executionMode === 'MT5_LOCAL' && cp.mt5Ticket) {
+          await cancelMt5PendingOrder(cp.mt5Ticket, mt5Auth || {}).catch(() => {});
+        }
+      }
+      this.ledger.pendingOrders = (this.ledger.pendingOrders || []).filter((p) => p.marketId !== marketId);
+      this.pushActivity('AI_VISION_PENDING_CANCEL', marketId, `โหมด AI Vision ล้วน → ลบ Pending ค้าง ${pendHere.length} รายการ`);
+    }
+
+    // 1) ดูแลไม้ที่เปิดอยู่: รอปิดตาม TP/SL ของ AI เท่านั้น (ไม่ใช้ Trailing / BE / Soft-SL / Basket)
+    const kept = [];
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId) { kept.push(pos); continue; }
+      const liveMt5 = pos.mt5Ticket ? liveMt5Positions.find((mp) => Number(mp.ticket) === Number(pos.mt5Ticket)) : null;
+      if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !liveMt5) {
+        const dealInfo = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const exitPx = (dealInfo?.ok && Number(dealInfo.closePrice) > 0) ? Number(dealInfo.closePrice) : price;
+        const exactPnl = (dealInfo?.ok && Number.isFinite(Number(dealInfo.netProfit))) ? Number(dealInfo.netProfit) : null;
+        let reason = 'MT5_CLOSED_SYNC';
+        if (dealInfo?.dealReason === 'TP') reason = 'MT5_TP_HIT';
+        else if (dealInfo?.dealReason === 'SL') reason = 'MT5_SL_HIT';
+        else if (dealInfo?.dealReason === 'STOP_OUT') reason = 'MT5_STOP_OUT';
+        this.closePositionRecord(pos, exitPx, reason, { exactPnlUsd: exactPnl });
+        continue;
+      }
+      if (liveMt5 && Number.isFinite(Number(liveMt5.profit))) pos.mt5Profit = Number(liveMt5.profit);
+      if (!isMt5 || !pos.mt5Ticket) {
+        const hitSL = pos.side === 'BUY' ? price <= Number(pos.stopLoss) : price >= Number(pos.stopLoss);
+        const hitTP = pos.side === 'BUY' ? price >= Number(pos.takeProfit) : price <= Number(pos.takeProfit);
+        if (hitSL || hitTP) {
+          this.closePositionRecord(pos, hitSL ? Number(pos.stopLoss) : Number(pos.takeProfit), hitSL ? 'STOP_LOSS' : 'TAKE_PROFIT_CAP');
+          continue;
+        }
+      }
+      kept.push(pos);
+    }
+    this.ledger.openPositions = kept;
+
+    // 2) เรียก AI Vision + AI วิเคราะห์กราฟแบบ Non-Blocking ทุก 3 นาที (ไม่ต้องรอสัญญาณเทคนิคมาก่อน)
+    const ctxSnap = {
+      marketId,
+      price,
+      atr14: Number(atr14.toFixed(spec.decimals + 2)),
+      rsi14: Number(rsi14.toFixed(1)),
+      supportLevel,
+      resistanceLevel,
+      regime: 'AI_DIRECT',
+      signal: 'HOLD',
+      winProbability: 50,
+      headlines,
+      brokerCap,
+      sessionContext: detectMarketSessionContext(candles)
+    };
+    const vCached = this.visionCache?.[marketId];
+    const aCached = this.aiCache?.[marketId];
+    if (this.askAiChartVision && isMarketEnabled && (!vCached || (nowMs - Number(vCached.at || 0)) >= cfg.refreshIntervalMs) && !this.visionInFlight?.[marketId]) {
+      if (!this.visionInFlight) this.visionInFlight = {};
+      this.visionInFlight[marketId] = true;
+      this.askAiChartVision({ marketId, analysis: ctxSnap, candles }).then((vRes) => {
+        if (vRes && vRes.ok) this.visionCache[marketId] = { at: Date.now(), data: vRes };
+      }).catch(() => {}).finally(() => {
+        this.visionInFlight[marketId] = false;
+      });
+    }
+    if (this.askAiAnalyst && isMarketEnabled && (!aCached || (nowMs - Number(aCached.at || 0)) >= cfg.refreshIntervalMs) && !this.aiInFlight?.[marketId]) {
+      if (!this.aiInFlight) this.aiInFlight = {};
+      this.aiInFlight[marketId] = true;
+      const balanceNow = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
+      this.askAiAnalyst(ctxSnap, {
+        balance: balanceNow,
+        currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
+        openPositionsCount: kept.length,
+        sameMarketCount: kept.filter((p) => p.marketId === marketId).length,
+        aiMemorySummary: this.getAiMemorySummary(marketId)
+      }).then((aiRes) => {
+        if (aiRes && aiRes.ok) {
+          this.aiCache[marketId] = { at: Date.now(), nextAt: Date.now() + cfg.refreshIntervalMs, ttlSec: Math.round(cfg.refreshIntervalMs / 1000), data: aiRes };
+        }
+      }).catch(() => {}).finally(() => {
+        this.aiInFlight[marketId] = false;
+      });
+    }
+
+    const vData = (vCached && (nowMs - Number(vCached.at || 0)) < cfg.refreshIntervalMs * 2) ? vCached.data : null;
+    const aData = (aCached && (nowMs - Number(aCached.at || 0)) < cfg.refreshIntervalMs * 2) ? aCached.data : null;
+    const combined = combineAiVisionAndAnalyst({
+      vision: vData,
+      analyst: aData,
+      price,
+      decimals: spec.decimals,
+      brokerMinDist,
+      minConfidence: cfg.minConfidence
+    });
+
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    if (!this.runtimeCandles) this.runtimeCandles = {};
+    this.runtimeCandles[marketId] = candles.slice(-120);
+    const reasons = [combined.reason];
+    if (vData?.reasonTh) reasons.push(`👁️ Vision (${vData.visionBias} ${vData.confidence}% • ${vData.pattern || 'Chart'}): ${vData.reasonTh}`);
+    if (aData?.reasonTh) reasons.push(`🤖 AI (${aData.aiSignal} ${aData.aiConfidence}%): ${aData.reasonTh}`);
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      atr14: ctxSnap.atr14,
+      rsi14: ctxSnap.rsi14,
+      supportLevel,
+      resistanceLevel,
+      signal: combined.signal,
+      confirmedSignal: combined.signal,
+      winProbability: combined.score || 50,
+      activePlan: AI_VISION_PLAN_ID,
+      zoneStatus: combined.signal !== 'HOLD' ? `AI_VISION_${combined.signal}` : 'AI_VISION_WAIT',
+      visionAnalysis: vData || null,
+      aiAnalysis: aData || null,
+      reasons,
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date().toISOString()
+    };
+    if (!this.ledger.activePlans || typeof this.ledger.activePlans !== 'object') this.ledger.activePlans = {};
+    this.ledger.activePlans[marketId] = AI_VISION_PLAN_ID;
+
+    // 3) เข้า 1 ไม้ต่อคู่เงินตามคะแนนรวมและ TP/SL ที่ AI บอกเท่านั้น
+    const hasOwnPos = kept.some((p) => p.marketId === marketId);
+    if (!isMarketEnabled || hasOwnPos || combined.signal === 'HOLD') return;
+    if (nowMs - Number(this.aiVisionErrAt[marketId] || 0) < cfg.errorCooldownMs) return;
+
+    const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
+    const reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
+    const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
+    const budget = capLotByRiskBudget({ marketId, balance, stopDist: combined.stopDist, lot: reqLot, minLot, isCent });
+    if (!budget.allowed) {
+      this.aiVisionErrAt[marketId] = nowMs;
+      this.pushActivity('AI_VISION_RISK_SKIP', marketId, budget.reason);
+      return;
+    }
+    const lot = budget.lot;
+    const side = combined.signal;
+    let entryPrice = Number(price.toFixed(spec.decimals));
+    let sl = combined.stopLoss;
+    let tp = combined.takeProfit;
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        this.aiVisionErrAt[marketId] = nowMs;
+        this.pushActivity('MT5_ERROR', marketId, `AI Vision เปิด ${side} ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:aiVisionOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side, lot });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || tp);
+      brokerSymbol = res.symbol || marketId;
+    }
+    const valuePerLotPerPoint = getValuePerLotPerPoint(marketId);
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_aiv_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: 'M5',
+      planUsed: AI_VISION_PLAN_ID,
+      side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      units: computePositionUnits(marketId, lot, isCent),
+      riskUsd: Number((Math.abs(entryPrice - sl) * lot * valuePerLotPerPoint).toFixed(2)),
+      score: combined.score,
+      probability: combined.score,
+      atr14,
+      zoneStatus: `AI_VISION_${side}`,
+      strategyPrinciple: `${AI_VISION_PLAN_ID} • ${combined.reason}`,
+      reasons,
+      trailingActivated: false,
+      breakEvenActivated: false,
+      openedAt: new Date().toISOString()
+    });
+    this.pushActivity(
+      'AI_VISION_OPEN',
+      marketId,
+      `เปิด ${side} ${lot} lot @ ${entryPrice} | SL ${sl} | TP ${tp} (${combined.score}% [${combined.tpSlSource}])${mt5Ticket ? ` #${mt5Ticket}` : ''}`
+    );
   }
 
   /**
@@ -5132,7 +5445,8 @@ class AutoTradingEngine {
         }
       }
 
-      const m5Last2mOnly = isM5Last2mOnlyMode(this.ledger);
+      const aiVisionOnly = isAiVisionOnlyMode(this.ledger);
+      const m5Last2mOnly = !aiVisionOnly && isM5Last2mOnlyMode(this.ledger);
       for (const marketId of Object.keys(TRADING_MARKETS)) {
         const isMarketEnabled = enabledMarketsSet.has(marketId);
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
@@ -5200,6 +5514,22 @@ class AutoTradingEngine {
             candles = Array.from(byKey.values()).slice(-1800);
           }
           this.historyCandles[marketId] = candles.slice(-1800);
+        }
+        // โหมด AI Vision + AI วิเคราะห์กราฟล้วน (v2.169.0): ข้าม PlanHunt/วิธีออกเดิมทั้งหมด ใช้คะแนน AI และ TP/SL ของ AI เท่านั้น (10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+        if (aiVisionOnly) {
+          await this.runAiVisionOnlyCycle({
+            marketId,
+            spec,
+            candles,
+            livePrice,
+            headlines,
+            brokerCap,
+            mt5Auth,
+            liveMt5Positions,
+            mt5PositionsSynced,
+            isMarketEnabled
+          });
+          continue;
         }
         // โหมดทดลองสูตรเดี่ยว M5 Last-2m: ข้าม PlanHunt/แผนอื่นทั้งหมดของคู่นี้ (10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
         if (m5Last2mOnly) {
@@ -6463,8 +6793,8 @@ class AutoTradingEngine {
       }
 
       // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ และผลรวมกำไรสุทธิทั้งพอร์ตเป็น + (> 0) ให้ปิด Order ที่เหลือทั้งหมดทันที
-      // โหมด M5 Last-2m ปิด TP Cascade / Basket / Hedge Recovery ทั้งหมด ให้สูตรเดียวคุมการออก (10 ธ.ค. 2026 ผู้ใช้สั่ง)
-      if (!m5Last2mOnly && this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
+      // โหมด AI Vision ล้วน / M5 Last-2m ปิด TP Cascade / Basket / Hedge Recovery ทั้งหมด (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (!aiVisionOnly && !m5Last2mOnly && this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
         const remainingUnrealized = (this.ledger.openPositions || []).reduce((sum, p) => {
           const hasMt5 = p.executionMode === 'MT5_LOCAL' && p.mt5Profit !== undefined && p.mt5Profit !== null && Number.isFinite(Number(p.mt5Profit));
           if (hasMt5) return sum + Number(p.mt5Profit);
@@ -6492,7 +6822,7 @@ class AutoTradingEngine {
         : Number(this.ledger.balanceUsd || 500);
       if (!this.basketPeakPnlByMarket) this.basketPeakPnlByMarket = {};
       const basketEval = evaluateBasketRiskAndClose({
-        openPositions: m5Last2mOnly ? [] : (this.ledger.openPositions || []),
+        openPositions: (aiVisionOnly || m5Last2mOnly) ? [] : (this.ledger.openPositions || []),
         latestAnalyses: this.ledger.latestAnalyses || {},
         balance: activeBalanceForBasket,
         basketPeakPnlByMarket: this.basketPeakPnlByMarket,
@@ -6975,10 +7305,16 @@ module.exports = {
   PAIR_DIRECTION_MIN_SL_FLOOR,
   M5_LAST2M_PLAN_ID,
   M5_LAST2M_CONFIG,
+  AI_VISION_PLAN_ID,
+  AI_VISION_ONLY_CONFIG,
+  STRATEGY_MODE_AI_VISION_ONLY,
   PROFITABLE_CORE_PLANS,
   DISABLED_LOSING_PLANS,
   STRATEGY_MODE_M5_LAST2M_ONLY,
   STRATEGY_MODE_LEGACY,
+  isAiVisionOnlyMode,
+  resolveAiTpSl,
+  combineAiVisionAndAnalyst,
   isM5Last2mOnlyMode,
   getM5CandlePhase,
   getM5CandleColor,

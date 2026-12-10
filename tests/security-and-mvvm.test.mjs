@@ -6857,8 +6857,8 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(M5_LAST2M_PLAN_ID, 'M5_LAST2M_FOLLOW');
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /if \(m5Last2mOnly\) \{\s*await this\.runM5Last2mCycle\(/);
-  assert.match(engineSrc, /openPositions: m5Last2mOnly \? \[\] :/);
-  assert.match(engineSrc, /!m5Last2mOnly && this\._tpCascadeTriggerMsg/);
+  assert.match(engineSrc, /openPositions: \(aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+  assert.match(engineSrc, /!aiVisionOnly && !m5Last2mOnly && this\._tpCascadeTriggerMsg/);
   const html = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
   assert.match(html, /id="btn-trading-strategy-mode"/);
 });
@@ -6906,4 +6906,64 @@ test('Prune 5 Losing Plans & Enforce 5 Profitable Core Plans + Default Core Mode
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
   assert.doesNotMatch(mainSrc, /'SCALP_EMA_MICRO_CROSS'/);
   assert.doesNotMatch(mainSrc, /'PLAN_B_TREND_PULLBACK'/);
+});
+
+test('AI Vision + AI Chart Analyst Pure Mode: Scoring, Conflict Hold, Higher-Confidence Fallback & AI TP/SL (v2.169.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    isAiVisionOnlyMode,
+    resolveAiTpSl,
+    combineAiVisionAndAnalyst,
+    AI_VISION_PLAN_ID
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  assert.equal(isAiVisionOnlyMode({}), true);
+  assert.equal(isAiVisionOnlyMode({ strategyMode: 'LEGACY_MULTI_PLAN' }), false);
+  assert.equal(AI_VISION_PLAN_ID, 'AI_VISION_ANALYST');
+
+  // 1) สวนทาง (BUY vs SELL) → งดเข้า HOLD
+  const conflict = combineAiVisionAndAnalyst({
+    vision: { ok: true, visionBias: 'BUY', confidence: 85, stopLoss: 3790, takeProfit: 3820 },
+    analyst: { ok: true, aiSignal: 'SELL', aiConfidence: 80, stopLoss: 3810, takeProfit: 3780 },
+    price: 3800, decimals: 2, brokerMinDist: 0.5
+  });
+  assert.equal(conflict.signal, 'HOLD');
+
+  // 2) ตัวหนึ่ง BUY อีกตัว NEUTRAL/HOLD → เข้าตามตัวที่มั่นใจสูง (>=65%) พร้อม TP/SL จาก AI
+  const oneSide = combineAiVisionAndAnalyst({
+    vision: { ok: true, visionBias: 'BUY', confidence: 74, stopLoss: 3792, takeProfit: 3816 },
+    analyst: { ok: true, aiSignal: 'HOLD', aiConfidence: 50, stopLoss: 0, takeProfit: 0 },
+    price: 3800, decimals: 2, brokerMinDist: 0.5
+  });
+  assert.equal(oneSide.signal, 'BUY');
+  assert.equal(oneSide.score, 74);
+  assert.equal(oneSide.stopLoss, 3792);
+  assert.equal(oneSide.takeProfit, 3816);
+
+  // 3) เห็นตรงกันทั้งคู่ (SELL+SELL) → บูสต์คะแนนและเลือก TP/SL จากตัวที่มั่นใจกว่า
+  const bothSell = combineAiVisionAndAnalyst({
+    vision: { ok: true, visionBias: 'SELL', confidence: 70, stopLoss: 3812, takeProfit: 3785 },
+    analyst: { ok: true, aiSignal: 'SELL', aiConfidence: 82, stopLoss: 3809, takeProfit: 3780 },
+    price: 3800, decimals: 2, brokerMinDist: 0.5
+  });
+  assert.equal(bothSell.signal, 'SELL');
+  assert.equal(bothSell.score, 81);
+  assert.equal(bothSell.stopLoss, 3809);
+  assert.equal(bothSell.takeProfit, 3780);
+  assert.equal(bothSell.tpSlSource, 'ANALYST');
+
+  // 4) ไม่มี TP/SL ที่ถูกต้อง → ข้าม (HOLD) เพื่อความปลอดภัย
+  assert.equal(resolveAiTpSl({ signal: 'BUY', price: 3800, vision: { ok: true, visionBias: 'BUY', confidence: 80, stopLoss: 3805, takeProfit: 3810 }, decimals: 2 }), null);
+  assert.equal(combineAiVisionAndAnalyst({
+    vision: { ok: true, visionBias: 'BUY', confidence: 80, stopLoss: 0, takeProfit: 0 },
+    price: 3800, decimals: 2
+  }).signal, 'HOLD');
+
+  // 5) ตรวจสอบ main.cjs และ tradingEngine.cjs เชื่อมต่อครบ
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
+  assert.match(mainSrc, /"stopLoss":0,"takeProfit":0/);
+  const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engineSrc, /if \(aiVisionOnly\) \{\s*await this\.runAiVisionOnlyCycle\(/);
+  assert.match(engineSrc, /openPositions: \(aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
 });

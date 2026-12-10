@@ -2375,12 +2375,13 @@ function renderTradingMonitor(state) {
   // แสดงสถานะสวิตช์สูตร M5 Last-2m (ไม่มีค่า = เปิดสูตรเดี่ยวตามค่าเริ่มต้นของ Engine) (10 ธ.ค. 2026)
   const modeBtn = $('btn-trading-strategy-mode');
   if (modeBtn) {
-    const m5Only = String(state.strategyMode || 'LEGACY_MULTI_PLAN') === 'M5_LAST2M_ONLY';
-    modeBtn.setAttribute('aria-pressed', m5Only ? 'true' : 'false');
-    modeBtn.style.color = m5Only ? '#34d399' : '';
-    modeBtn.dataset.tip = m5Only
-      ? 'สูตร M5 Last-2m อย่างเดียว: เปิดอยู่ (คลิกเพื่อกลับไปใช้ 5 แผนทำกำไรหลัก)'
-      : 'ใช้ 5 แผนทำกำไรหลักอยู่ (คลิกเพื่อเปิดทดลองสูตร M5 Last-2m)';
+    const mode = String(state.strategyMode || 'AI_VISION_ONLY');
+    const aiOnly = mode === 'AI_VISION_ONLY';
+    modeBtn.setAttribute('aria-pressed', aiOnly ? 'true' : 'false');
+    modeBtn.style.color = aiOnly ? '#34d399' : '';
+    modeBtn.dataset.tip = aiOnly
+      ? 'โหมด AI Vision + AI กราฟล้วน: เปิดอยู่ (TP/SL ตาม AI, คลิกเพื่อสลับเป็น 5 แผนหลัก)'
+      : 'ใช้ 5 แผนทำกำไรหลักอยู่ (คลิกเพื่อเปิดโหมด AI Vision + AI กราฟล้วน)';
   }
   const mt5Badge = $('badge-mt5-health');
   const m = state.mt5Status || {};
@@ -2764,11 +2765,11 @@ async function init() {
   if ($('btn-trading-strategy-mode')) {
     // สลับโหมดสูตรผ่าน IPC เดิม (setTradingStrategyConfig) — Logic ตัดสินอยู่ใน Engine เท่านั้น [RULE-4]
     $('btn-trading-strategy-mode').onclick = async () => {
-      const cur = String(latestTradingState?.strategyMode || 'LEGACY_MULTI_PLAN');
-      const next = cur === 'M5_LAST2M_ONLY' ? 'LEGACY_MULTI_PLAN' : 'M5_LAST2M_ONLY';
+      const cur = String(latestTradingState?.strategyMode || 'AI_VISION_ONLY');
+      const next = cur === 'AI_VISION_ONLY' ? 'LEGACY_MULTI_PLAN' : 'AI_VISION_ONLY';
       const st = await api.setTradingStrategyConfig?.({ strategyMode: next });
       if (st) renderTradingMonitor(st);
-      showToast(next === 'M5_LAST2M_ONLY' ? 'เปิดสูตร M5 Last-2m อย่างเดียว (ปิดแผนอื่นทั้งหมด)' : 'ใช้ 5 แผนทำกำไรหลัก (ตัดแผนขาดทุนออกหมดแล้ว)');
+      showToast(next === 'AI_VISION_ONLY' ? 'เปิดโหมด AI Vision + AI กราฟล้วน (TP/SL ตาม AI)' : 'สลับไปใช้ 5 แผนทำกำไรหลัก (Legacy Core)');
     };
   }
   const setMt5InstallUiBusy = (busy, label = 'MT5: Installing Python/Pkg...') => {

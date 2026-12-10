@@ -3473,9 +3473,10 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
     `4. ข่าววันนี้มีอะไรบ้าง: ${(analysis.headlines || []).join(' | ') || 'ยังไม่มีข่าวใหญ่'} — ข่าวนี้ทำให้คนส่วนใหญ่ในตลาดกำลังกลัว (Panic) หรือโลภ (FOMO)?`,
     `5. Technical ตอนนี้: RSI14=${analysis.rsi14}, ATR=${analysis.atr14}, Regime=${analysis.regime}, QuantSignal=${analysis.signal} | จิตวิทยาเบื้องต้น: ${sc.psychologyNote || '-'}`,
     `6. ผลจำลองกราฟ M5 วันนี้ตั้งแต่เปิดตลาด (${accountInfo?.todaySim?.todayBars || 0} แท่ง): ${JSON.stringify(accountInfo?.todaySim?.plans || {})} | Quant แนะนำ: ${accountInfo?.todaySim?.recommendedPlan || 'PLAN_A_FRACTALS'}`,
+    `7. ระยะขั้นต่ำ Broker (minStopDist): ${Number(analysis?.brokerCap?.minStopDist || 0)} — ต้องกำหนด stopLoss และ takeProfit ให้ห่างจากราคาปัจจุบัน (${analysis.price}) เกินระยะนี้และอยู่ถูกฝั่งเสมอ`,
     '',
-    'ช่วยเลือกกลยุทธ์ Scalping ที่เหมาะกับสภาพตลาดวันนี้มากที่สุด (เฉพาะ 5 แผนหลักที่ทำกำไรจริง: SCALP_SUPERTREND_ADX, PLAN_C_RANGE_REVERSAL, PLAN_A_FRACTALS, SCALP_SESSION_SWEEP, SCALP_BB_SQUEEZE_BOUNCE หรือ STAND_BY) และตอบ JSON:',
-    '{"selectedPlan":"SCALP_SUPERTREND_ADX|PLAN_C_RANGE_REVERSAL|PLAN_A_FRACTALS|SCALP_SESSION_SWEEP|SCALP_BB_SQUEEZE_BOUNCE|STAND_BY","aiSignal":"BUY|SELL|HOLD","aiConfidence":0,"allowAdditionalOrder":true,"newsImpact":"สรุปอารมณ์ข่าววันนี้แบบคนเทรด","sessionSummary":"เทียบโซนเวลานี้กับเมื่อวานแบบคนเล่าให้เพื่อนฟัง","psychologyNote":"ตอนนี้รายย่อยกับเจ้ามือกำลังคิดอะไรอยู่","reasonTh":"เหตุผลตัดสินใจเลือกกลยุทธ์ Scalping สั้นๆ 1 ประโยค"}'
+    'ช่วยวิเคราะห์กราฟและระบุทิศทาง (BUY/SELL/HOLD), ความมั่นใจ (0-100), พร้อมราคา stopLoss และ takeProfit ที่เหมาะสมที่สุด และตอบ JSON:',
+    '{"selectedPlan":"SCALP_SUPERTREND_ADX|PLAN_C_RANGE_REVERSAL|PLAN_A_FRACTALS|SCALP_SESSION_SWEEP|SCALP_BB_SQUEEZE_BOUNCE|STAND_BY","aiSignal":"BUY|SELL|HOLD","aiConfidence":0,"stopLoss":0,"takeProfit":0,"allowAdditionalOrder":true,"newsImpact":"สรุปอารมณ์ข่าววันนี้แบบคนเทรด","sessionSummary":"เทียบโซนเวลานี้กับเมื่อวานแบบคนเล่าให้เพื่อนฟัง","psychologyNote":"ตอนนี้รายย่อยกับเจ้ามือกำลังคิดอะไรอยู่","reasonTh":"เหตุผลตัดสินใจสั้นๆ 1 ประโยค"}'
   ].join('\n');
 
   const controller = new AbortController();
@@ -3545,6 +3546,8 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
       selectedPlan,
       aiSignal: ['BUY', 'SELL', 'HOLD'].includes(String(parsed.aiSignal).toUpperCase()) ? String(parsed.aiSignal).toUpperCase() : 'HOLD',
       aiConfidence: Number(parsed.aiConfidence || 50),
+      stopLoss: Number(parsed.stopLoss || 0),
+      takeProfit: Number(parsed.takeProfit || 0),
       allowAdditionalOrder: parsed.allowAdditionalOrder !== false,
       newsImpact: String(parsed.newsImpact || ''),
       sessionSummary: String(parsed.sessionSummary || ''),
@@ -3725,10 +3728,10 @@ async function askAiChartVision({ marketId, analysis, candles = [] }) {
   }
 
   const prompt = [
-    `วิเคราะห์ภาพกราฟ ${marketId} (M5) ปัจจุบัน ราคา=${analysis?.price || '-'}, RSI14=${analysis?.rsi14 || '-'}, แนวรับ=${analysis?.supportLevel || '-'}, แนวต้าน=${analysis?.resistanceLevel || '-'}`,
-    `สัญญาณเบื้องต้นจากสูตร: ${analysis?.signal || 'HOLD'} (${analysis?.winProbability || 50}%)`,
-    'มองภาพกราฟแบบเทรดเดอร์มืออาชีพ ดู Structure, Liquidity Sweep, ไส้เทียนกลับตัว และตอบ JSON เท่านั้น:',
-    '{"visionBias":"BUY|SELL|NEUTRAL","confidence":0,"pattern":"ชื่อทรงกราฟสั้นๆ","liquiditySweep":false,"reasonTh":"คำอธิบายภาพกราฟสั้นๆ 1 ประโยค"}'
+    `วิเคราะห์ภาพกราฟ ${marketId} (M5) ปัจจุบัน ราคา=${analysis?.price || '-'}, ATR14=${analysis?.atr14 || '-'}, RSI14=${analysis?.rsi14 || '-'}, แนวรับ=${analysis?.supportLevel || '-'}, แนวต้าน=${analysis?.resistanceLevel || '-'}`,
+    `ระยะขั้นต่ำ Broker (minStopDist): ${Number(analysis?.brokerCap?.minStopDist || 0)}`,
+    'มองภาพกราฟแบบเทรดเดอร์มืออาชีพ ดู Structure, Liquidity Sweep, ไส้เทียนกลับตัว พร้อมกำหนดราคา stopLoss และ takeProfit ตามโครงสร้างกราฟ และตอบ JSON เท่านั้น:',
+    '{"visionBias":"BUY|SELL|NEUTRAL","confidence":0,"stopLoss":0,"takeProfit":0,"pattern":"ชื่อทรงกราฟสั้นๆ","liquiditySweep":false,"reasonTh":"คำอธิบายภาพกราฟสั้นๆ 1 ประโยค"}'
   ].join('\n');
 
   const controller = new AbortController();
@@ -3782,6 +3785,8 @@ async function askAiChartVision({ marketId, analysis, candles = [] }) {
       ok: true,
       visionBias: bias,
       confidence: Math.max(0, Math.min(100, Number(parsed.confidence || 50))),
+      stopLoss: Number(parsed.stopLoss || 0),
+      takeProfit: Number(parsed.takeProfit || 0),
       pattern: String(parsed.pattern || 'Price Action'),
       liquiditySweep: Boolean(parsed.liquiditySweep),
       reasonTh: String(parsed.reasonTh || ''),
