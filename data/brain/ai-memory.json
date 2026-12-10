@@ -1,6 +1,6 @@
 {
-  "version": "2.70.0",
-  "updatedAt": "2026-12-10T04:44:24.892Z",
+  "version": "2.170.0",
+  "updatedAt": "2026-12-10T09:45:00.000Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.169.0",
+  "bundledVersion": "2.170.0",
   "lessonsLog": [
     {
       "version": "2.167.0",

@@ -403,6 +403,8 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "M5": mt5.TIMEFRAME_M5,
                 "M15": mt5.TIMEFRAME_M15,
                 "H1": mt5.TIMEFRAME_H1,
+                "H4": mt5.TIMEFRAME_H4,
+                "D1": mt5.TIMEFRAME_D1,
             }
             tf_val = tf_map.get(tf_str, mt5.TIMEFRAME_M5)
             sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
@@ -436,7 +438,14 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             symbols_req = payload.get("symbols") or ["XAUUSD", "USDJPY", "EURUSD", "GBPUSD", "BTCUSD"]
             tf_str = str(payload.get("timeframe", "M5")).upper()
             count = max(25, min(350, int(payload.get("count", 300))))
-            tf_map = {"M1": mt5.TIMEFRAME_M1, "M5": mt5.TIMEFRAME_M5, "M15": mt5.TIMEFRAME_M15, "H1": mt5.TIMEFRAME_H1}
+            tf_map = {
+                "M1": mt5.TIMEFRAME_M1,
+                "M5": mt5.TIMEFRAME_M5,
+                "M15": mt5.TIMEFRAME_M15,
+                "H1": mt5.TIMEFRAME_H1,
+                "H4": mt5.TIMEFRAME_H4,
+                "D1": mt5.TIMEFRAME_D1,
+            }
             tf_val = tf_map.get(tf_str, mt5.TIMEFRAME_M5)
 
             positions = mt5.positions_get() or []
@@ -473,7 +482,22 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                         })
                 live_p = float(tick.bid) if tick and tick.bid > 0 else (c_list[-1]["close"] if c_list else 0.0)
                 broker_cap = _extract_broker_cap(sym_info, tick) if sym_info is not None else None
-                markets_out[str(base_sym)] = {"symbol": sym, "livePrice": live_p, "candles": c_list, "brokerCap": broker_cap}
+                # ดึงแท่งเทียน Multi-Timeframe (D1, H4, H1) ล่าสุด 10 แท่งสำหรับ Logic 4Hr+1D Follow (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+                mtf_candles: Dict[str, List[Dict[str, Any]]] = {}
+                for mtf_name, mtf_enum in (("D1", mt5.TIMEFRAME_D1), ("H4", mt5.TIMEFRAME_H4), ("H1", mt5.TIMEFRAME_H1)):
+                    m_rates = mt5.copy_rates_from_pos(sym, mtf_enum, 0, 10)
+                    m_list: List[Dict[str, Any]] = []
+                    if m_rates is not None and len(m_rates) > 0:
+                        for mr in m_rates:
+                            mo, mh, ml, mc = float(mr["open"]), float(mr["high"]), float(mr["low"]), float(mr["close"])
+                            if mo > 0 and mh > 0 and ml > 0 and mc > 0 and mh >= ml:
+                                m_list.append({
+                                    "openTime": datetime.fromtimestamp(int(mr["time"]), tz=timezone.utc).isoformat(),
+                                    "open": mo, "high": mh, "low": ml, "close": mc,
+                                    "volume": int(mr["tick_volume"]),
+                                })
+                    mtf_candles[mtf_name] = m_list
+                markets_out[str(base_sym)] = {"symbol": sym, "livePrice": live_p, "candles": c_list, "mtfCandles": mtf_candles, "brokerCap": broker_cap}
 
             orders = mt5.orders_get() or []
             pending_items = [{

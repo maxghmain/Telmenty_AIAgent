@@ -3149,12 +3149,12 @@ test('1-Second Chained Scan Loop & Smart Ledger Throttle (v2.65.0)', async () =>
     await engine.init();
 
     // PAPER mode enforces >= 3000ms safety floor (FastScan3s v2.105.0)
-    assert.equal(engine.ledger.scanIntervalMs, 3000);
-    assert.equal(engine.resolveEffectiveScanIntervalMs(), 3000);
+    assert.equal(engine.ledger.scanIntervalMs, 5000);
+    assert.equal(engine.resolveEffectiveScanIntervalMs(), 5000);
 
     // MT5_LOCAL mode supports 1000ms when configured
     engine.ledger.executionMode = 'MT5_LOCAL';
-    assert.equal(engine.resolveEffectiveScanIntervalMs(), 3000);
+    assert.equal(engine.resolveEffectiveScanIntervalMs(), 5000);
 
     // Configurable via setStrategyConfig
     await engine.setStrategyConfig({ scanIntervalMs: 3000 });
@@ -4698,7 +4698,7 @@ test('3-Second Fast Scan, Non-Blocking News, No Verbose AI Essay & TP Extension 
   assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
 
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engineSrc, /scanIntervalMs:\s*3000/);
+  assert.match(engineSrc, /scanIntervalMs:\s*5000/);
   assert.match(engineSrc, /this\.newsInFlight/);
   assert.match(engineSrc, /hasFullHistory \? 60 : 300/);
   assert.match(engineSrc, /analysis\.activePlan !== TRADING_PLANS\.M5_CANDLE_PULLBACK/);
@@ -6857,8 +6857,8 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(M5_LAST2M_PLAN_ID, 'M5_LAST2M_FOLLOW');
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /if \(m5Last2mOnly\) \{\s*await this\.runM5Last2mCycle\(/);
-  assert.match(engineSrc, /openPositions: \(aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
-  assert.match(engineSrc, /!aiVisionOnly && !m5Last2mOnly && this\._tpCascadeTriggerMsg/);
+  assert.match(engineSrc, /openPositions: \(mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+  assert.match(engineSrc, /!mtfOnly && !aiVisionOnly && !m5Last2mOnly && this\._tpCascadeTriggerMsg/);
   const html = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
   assert.match(html, /id="btn-trading-strategy-mode"/);
 });
@@ -6964,6 +6964,72 @@ test('AI Vision + AI Chart Analyst Pure Mode: Scoring, Conflict Hold, Higher-Con
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
   assert.match(mainSrc, /"stopLoss":0,"takeProfit":0/);
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engineSrc, /if \(aiVisionOnly\) \{\s*await this\.runAiVisionOnlyCycle\(/);
-  assert.match(engineSrc, /openPositions: \(aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+  assert.match(engineSrc, /if \(mtfOnly\) \{\s*await this\.runMtf4h1dFollowCycle\(/);
+  assert.match(engineSrc, /openPositions: \(mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+});
+
+test('MTF 4Hr + 1D Follow Only Strategy, 1Hr Re-entry Gate & Historical Avg TP/SL (v2.170.0)', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    STRATEGY_MODE_MTF_4H_1D_FOLLOW,
+    MTF_4H_1D_PLAN_ID,
+    MTF_AVG_STATS_TPSL,
+    getCandleDirection,
+    resolveMtfAvgTpSl,
+    evaluateMtf4h1dSignal
+  } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  assert.equal(STRATEGY_MODE_MTF_4H_1D_FOLLOW, 'MTF_4H_1D_FOLLOW');
+  assert.equal(MTF_4H_1D_PLAN_ID, 'MTF_4H_1D_FOLLOW');
+  assert.equal(getCandleDirection({ open: 100, close: 105 }), 'BUY');
+  assert.equal(getCandleDirection({ open: 105, close: 100 }), 'SELL');
+  assert.equal(getCandleDirection({ open: 100, close: 100 }), 'HOLD');
+
+  // 1) 4Hr + 1D สีเดียวกัน (ฟ้า+ฟ้า) -> Follow BUY
+  const bull = evaluateMtf4h1dSignal({
+    h4Candles: [{ openTime: 1000, open: 3790, close: 3800 }],
+    d1Candles: [{ openTime: 1000, open: 3780, close: 3800 }],
+    h1Candles: [{ openTime: 1000, open: 3795, close: 3800 }],
+    lossState: null
+  });
+  assert.equal(bull.signal, 'BUY');
+
+  // 2) 4Hr + 1D คนละสี -> งดเข้า HOLD
+  const mismatch = evaluateMtf4h1dSignal({
+    h4Candles: [{ openTime: 1000, open: 3800, close: 3790 }],
+    d1Candles: [{ openTime: 1000, open: 3780, close: 3800 }],
+    h1Candles: [{ openTime: 1000, open: 3795, close: 3790 }],
+    lossState: null
+  });
+  assert.equal(mismatch.signal, 'HOLD');
+
+  // 3) แพ้ล่าสุดในแท่ง 1Hr เดิม -> ต้องรอแท่ง 1Hr ใหม่ที่ทิศทางเดียวกับ 4Hr
+  const tH1 = 1_700_000_000_000;
+  const waitNewH1 = evaluateMtf4h1dSignal({
+    h4Candles: [{ openTime: tH1, open: 3790, close: 3800 }],
+    d1Candles: [{ openTime: tH1, open: 3780, close: 3800 }],
+    h1Candles: [{ openTime: tH1, open: 3795, close: 3800 }],
+    lossState: { at: tH1 + 1000, side: 'BUY', h1CandleTimeMs: tH1 }
+  });
+  assert.equal(waitNewH1.signal, 'HOLD');
+  assert.equal(waitNewH1.waiting1hConfirm, true);
+
+  // 4) แท่ง 1Hr ใหม่ปิด/วิ่งเป็นทางเดียวกับ 4Hr -> Follow ต่อได้
+  const confirmH1 = evaluateMtf4h1dSignal({
+    h4Candles: [{ openTime: tH1, open: 3790, close: 3800 }],
+    d1Candles: [{ openTime: tH1, open: 3780, close: 3800 }],
+    h1Candles: [{ openTime: tH1 + 3_600_000, open: 3798, close: 3803 }],
+    lossState: { at: tH1 + 1000, side: 'BUY', h1CandleTimeMs: tH1 }
+  });
+  assert.equal(confirmH1.signal, 'BUY');
+  assert.equal(confirmH1.confirmedBy1h, true);
+
+  // 5) ตรวจสอบ TP/SL สถิติเฉลี่ยครบทุก 6 คู่
+  for (const sym of ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD']) {
+    assert.ok(MTF_AVG_STATS_TPSL[sym]?.slDist > 0);
+    assert.ok(MTF_AVG_STATS_TPSL[sym]?.tpDist > MTF_AVG_STATS_TPSL[sym]?.slDist);
+    const tpSl = resolveMtfAvgTpSl({ marketId: sym, signal: 'BUY', price: 1000, decimals: 2, brokerMinDist: 0.1 });
+    assert.ok(tpSl.stopLoss < 1000 && tpSl.takeProfit > 1000);
+  }
 });
