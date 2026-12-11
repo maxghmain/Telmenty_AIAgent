@@ -7033,3 +7033,90 @@ test('MTF 4Hr + 1D Follow Only Strategy, 1Hr Re-entry Gate & Historical Avg TP/S
     assert.ok(tpSl.stopLoss < 1000 && tpSl.takeProfit > 1000);
   }
 });
+
+// v2.171.0: แก้บัค Logout เองทุก ~8 ชม. แล้วหยุดเทรด — ต้องต่ออายุ Token จริงผ่าน /api/agent/auth/refresh (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+test('Real Token Refresh: 401 -> refresh -> retry, proactive heartbeat refresh, hard reject revokes (v2.171.0)', async () => {
+  const os = await import('node:os');
+  const { createCloudClient } = require(path.join(ROOT, 'electron/cloudClient.cjs'));
+  const uid = '11111111-2222-3333-4444-555555555555';
+  const mkToken = (expMs, sid = 'sid-1', sig = 'sig') => `${uid}.${expMs}.${sid}.${sig}`;
+  const seed = (dir, token) => fs.writeFileSync(path.join(dir, 'cloud-auth.enc.json'), JSON.stringify({
+    serverUrl: 'https://telment-platform.pages.dev',
+    tokenEnc: `b64:${Buffer.from(token, 'utf8').toString('base64')}`,
+    expiresAt: Date.now() + 3600_000,
+    user: { id: uid, username: 'trader', role: 'SUPERADMIN' },
+    hasSubmittedKey: true, ownKeys: [], poolKeys: [], localWorkerEnabled: false
+  }), 'utf8');
+  const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status });
+  const origFetch = globalThis.fetch;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-refresh-test-'));
+  try {
+    // 1) Token หมดอายุจริงแล้ว (เครื่อง Sleep) -> API อื่นได้ 401 -> ต้อง Refresh แล้วยิงซ้ำ ไม่ Revoke
+    const expired = mkToken(Date.now() - 3600_000);
+    const fresh = mkToken(Date.now() + 8 * 3600_000, 'sid-1', 'sig2');
+    seed(tmpDir, expired);
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const auth = init?.headers?.Authorization || '';
+      calls.push(u.replace(/^https?:\/\/[^/]+/, ''));
+      if (u.endsWith('/api/agent/auth/refresh')) return json({ ok: true, token: fresh, expiresAt: Date.now() + 8 * 3600_000 });
+      if (auth === `Bearer ${fresh}`) return json({ ok: true, hasSubmittedKey: true, ownKeys: [], poolKeys: [] });
+      return json({ ok: false, error: 'Unauthorized' }, 401);
+    };
+    let revoked = 0;
+    const client = createCloudClient({ dataRoot: tmpDir, safeStorage: null, onSessionRevoked: () => { revoked += 1; } });
+    await client.load();
+    const keys = await client.listKeys();
+    assert.equal(keys.ok, true, 'Request เดิมต้องสำเร็จหลัง Refresh');
+    assert.equal(revoked, 0, 'Token หมดอายุธรรมดาต้องไม่ถูก Logout');
+    assert.ok(calls.includes('/api/agent/auth/refresh'));
+    assert.equal(client.getPublicState().hasToken, true);
+    const saved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cloud-auth.enc.json'), 'utf8'));
+    assert.equal(Buffer.from(saved.tokenEnc.slice(4), 'base64').toString('utf8'), fresh, 'ต้องบันทึก Token ใหม่ลง ~/.telmenty');
+
+    // 2) Heartbeat: Token เหลือ < 2 ชม. -> ต่ออายุล่วงหน้าก่อนเรียก /me
+    calls.length = 0;
+    const nearExp = mkToken(Date.now() + 30 * 60_000);
+    seed(tmpDir, nearExp);
+    const c2 = createCloudClient({ dataRoot: tmpDir, safeStorage: null });
+    await c2.load();
+    const hb = await c2.refreshSessionHeartbeat();
+    assert.equal(hb?.ok, true);
+    assert.deepEqual(calls.slice(0, 2), ['/api/agent/auth/refresh', '/api/agent/auth/me']);
+
+    // 3) Server ยืนยันว่าเครื่องอื่นเข้ามาแทน -> ต้อง Revoke (Logout) จริง
+    seed(tmpDir, expired);
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith('/api/agent/auth/refresh')) {
+        return json({ ok: false, code: 'SESSION_REVOKED_OTHER_DEVICE', error: 'บัญชีนี้ถูกเชื่อมต่อจากเครื่องอื่นแล้ว' }, 401);
+      }
+      return json({ ok: false, error: 'Unauthorized' }, 401);
+    };
+    let revoked3 = 0;
+    const c3 = createCloudClient({ dataRoot: tmpDir, safeStorage: null, onSessionRevoked: () => { revoked3 += 1; } });
+    await c3.load();
+    await c3.listKeys();
+    assert.equal(revoked3, 1);
+    assert.equal(c3.getPublicState().hasToken, false);
+    assert.match(c3.getPublicState().revokedReason, /เครื่องอื่น/);
+
+    // 4) Server เก่ายังไม่มี /refresh (404) + /me 429 -> ห้าม Revoke (Backward Compatible)
+    seed(tmpDir, expired);
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith('/api/agent/auth/refresh')) return new Response('<html>Not Found</html>', { status: 404 });
+      if (u.endsWith('/api/agent/auth/me')) return json({ ok: false, error: 'Too Many Requests' }, 429);
+      return json({ ok: false, error: 'Unauthorized' }, 401);
+    };
+    let revoked4 = 0;
+    const c4 = createCloudClient({ dataRoot: tmpDir, safeStorage: null, onSessionRevoked: () => { revoked4 += 1; } });
+    await c4.load();
+    await c4.listKeys();
+    assert.equal(revoked4, 0);
+    assert.equal(c4.getPublicState().hasToken, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

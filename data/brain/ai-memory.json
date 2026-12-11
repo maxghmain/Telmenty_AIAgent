@@ -1,6 +1,6 @@
 {
-  "version": "2.170.0",
-  "updatedAt": "2026-12-10T09:45:00.000Z",
+  "version": "2.171.0",
+  "updatedAt": "2026-12-11T10:30:00.000Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.170.0",
+  "bundledVersion": "2.171.0",
   "lessonsLog": [
     {
       "version": "2.167.0",
@@ -2599,6 +2599,13 @@
       "source": "User directive: pure AI Vision + AI Analyst trading with AI TP/SL",
       "lesson": "Stripped all legacy indicator/exit/basket/trailing mechanisms in AI_VISION_ONLY mode so AI Vision + AI Chart Analyst jointly score entries and supply exact SL/TP.",
       "action": "Added stopLoss/takeProfit to askTradingAiAnalyst & askAiChartVision in main.cjs, implemented combineAiVisionAndAnalyst() + runAiVisionOnlyCycle() in tradingEngine.cjs, set AI_VISION_ONLY as default strategyMode."
+    },
+    {
+      "version": "2.171.0",
+      "date": "2026-12-11",
+      "source": "VPS logs cloud:sessionRevoked 'Unauthorized' (2026-12-07T16:12Z, 12-08T09:15Z, 12-08T19:59Z) vs D1 agent_trade_orders gaps 3-10h",
+      "lesson": "Server Bearer token has a fixed 8h TTL and was never re-issued; client-side 'sliding' only extended a local number. Every ~8h the token died, the app wiped the session (looked like a self-logout) and the trading loop stayed paused until a manual login.",
+      "action": "Added POST /api/agent/auth/refresh (same sessionId, 7-day grace for expired tokens). Desktop refreshes 2h before expiry on heartbeat and on any 401 before deciding to revoke; revoke only on hard server reject (other device / access denied / >7 days)."
     }
   ]
 }

@@ -19,6 +19,13 @@ function normalizeServerUrl(url) {
   return clean;
 }
 
+// ต่ออายุ Token ล่วงหน้าเมื่อเหลืออายุจริงน้อยกว่า 2 ชม. (Token Server อายุ 8 ชม. → ต่อทุก ~6 ชม. ผ่าน Heartbeat 60s) (11 ธ.ค. 2026)
+const TOKEN_REFRESH_AHEAD_MS = 2 * 3600_000;
+// Route ฝั่ง Auth ที่ห้ามวนกลับมา Refresh อัตโนมัติเมื่อเจอ 401 (กัน Loop และกัน Login ผิดรหัสไปต่ออายุ Token เก่า)
+const AUTH_ROUTES_NO_AUTO_REFRESH = new Set(['/api/agent/auth/login', '/api/agent/auth/refresh', '/api/agent/auth/exchange']);
+// Code ที่ /refresh ตอบกลับแล้วถือว่า Session ตายจริง ต้อง Login ใหม่
+const HARD_REFRESH_REJECT_CODES = new Set(['INVALID_TOKEN', 'UNAUTHORIZED', 'SESSION_REVOKED', 'SESSION_REVOKED_OTHER_DEVICE', 'TELMENTY_ACCESS_DENIED']);
+
 function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
   const authFile = path.join(dataRoot, 'cloud-auth.enc.json');
   const deviceFile = path.join(dataRoot, 'device-id.json');
@@ -176,6 +183,24 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
         if (st === 401 || st === 403) return true;
         return ['SESSION_REVOKED', 'INVALID_TOKEN', 'UNAUTHORIZED', 'TELMENTY_ACCESS_DENIED'].includes(String(resObj.code || '').toUpperCase());
       };
+
+      // ลองต่ออายุ Token ก่อนทุกครั้ง: 401 ส่วนใหญ่เกิดจาก Token ครบ 8 ชม. ไม่ใช่ถูกเตะจริง
+      // ต่อสำเร็จ = ยิง Request เดิมซ้ำ 1 ครั้งแล้วจบ ไม่ล้าง Token / ไม่หยุด Trading Loop (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (!AUTH_ROUTES_NO_AUTO_REFRESH.has(routePath)) {
+        const ref = await refreshToken().catch(() => ({ ok: false, hard: false }));
+        if (ref.ok) {
+          return apiFetch(routePath, { method, body, skipRevokeOn401: true }).then((retry) => {
+            if (retry && typeof retry === 'object') delete retry._httpStatus;
+            return retry;
+          });
+        }
+        if (ref.hard) {
+          await revokeLocalSession(ref.error || data?.error);
+          return data;
+        }
+        // Server เวอร์ชันเก่ายังไม่มี /refresh (404) หรือเน็ตสะดุด -> ใช้วิธีตรวจ /me แบบเดิมต่อ
+      }
+
       let confirmedRevoked = false;
       try {
         if (routePath !== '/api/agent/auth/me') {
@@ -191,20 +216,67 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
       }
 
       if (confirmedRevoked) {
-        state.token = '';
-        state.user = null;
-        state.expiresAt = 0;
-        state.revokedReason = data?.error || 'Session หมดอายุหรือถูกเชื่อมต่อจากเครื่องอื่นแล้ว';
-        await save().catch(() => {});
-        if (typeof onSessionRevoked === 'function') {
-          onSessionRevoked(state.revokedReason, getPublicState());
-        }
+        await revokeLocalSession(data?.error);
       }
     }
     if (skipRevokeOn401 && data && typeof data === 'object') {
       data._httpStatus = resp.status;
     }
     return data;
+  }
+
+  /** ล้าง Session ในเครื่อง (เหมือน Logout) เมื่อ Server ยืนยันแล้วว่า Session ใช้ไม่ได้จริง แล้วแจ้ง main.cjs ให้พัก Trading Loop */
+  async function revokeLocalSession(reason) {
+    if (!state.token) return;
+    state.token = '';
+    state.user = null;
+    state.expiresAt = 0;
+    state.revokedReason = reason || 'Session หมดอายุหรือถูกเชื่อมต่อจากเครื่องอื่นแล้ว';
+    await save().catch(() => {});
+    if (typeof onSessionRevoked === 'function') {
+      onSessionRevoked(state.revokedReason, getPublicState());
+    }
+  }
+
+  /** อ่านวันหมดอายุจริงที่ Server ฝังไว้ใน Token รูปแบบ <userId>.<expiresAtMs>.<sessionId>.<sig> (0 = อ่านไม่ได้) */
+  function readTokenExpiry(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 4) return 0;
+    const exp = Number(parts[1]);
+    return Number.isFinite(exp) ? exp : 0;
+  }
+
+  /**
+   * ต่ออายุ Bearer Token จริงผ่าน POST /api/agent/auth/refresh (ใช้ sessionId เดิม ไม่เตะเครื่องอื่น)
+   * ปัญหาเดิม : Server ออก Token อายุ 8 ชม. ตายตัว ส่วน "Sliding" ฝั่ง Desktop แค่ยืดตัวเลขในเครื่อง
+   *             ครบ 8 ชม. = 401 → ล้าง Token → หยุดเทรดจนกว่าจะ Login ใหม่ (ช่วงว่าง 3–10 ชม. ใน agent_trade_orders)
+   * คืนค่า { ok } เมื่อได้ Token ใหม่, { hard: true } เมื่อ Server ปฏิเสธจริง (ถูกตัด/เครื่องอื่น/หมดเกิน 7 วัน)
+   * (11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-19]
+   */
+  let refreshInFlight = null;
+  async function refreshToken() {
+    if (!state.token) return { ok: false, hard: false };
+    if (refreshInFlight) return refreshInFlight;
+    const tokenAtStart = state.token;
+    refreshInFlight = (async () => {
+      const res = await apiFetch('/api/agent/auth/refresh', { method: 'POST', body: {}, skipRevokeOn401: true });
+      const st = Number(res?._httpStatus || 0);
+      if (res?.ok && res.token && readTokenExpiry(res.token) > Date.now()) {
+        // กันกรณีผู้ใช้ Logout/Login ใหม่ระหว่างรอ: เขียนทับเฉพาะเมื่อยังเป็น Token ชุดเดิม
+        if (state.token !== tokenAtStart) return { ok: true };
+        state.token = String(res.token);
+        state.expiresAt = Math.max(Number(res.expiresAt || 0), state.expiresAt);
+        state.revokedReason = '';
+        await save().catch(() => {});
+        return { ok: true };
+      }
+      const code = String(res?.code || '').toUpperCase();
+      const hard = (st === 401 || st === 403) && HARD_REFRESH_REJECT_CODES.has(code);
+      return { ok: false, hard, error: res?.error || '' };
+    })().catch(() => ({ ok: false, hard: false })).finally(() => {
+      refreshInFlight = null;
+    });
+    return refreshInFlight;
   }
 
   async function login({ serverUrl, username, password }) {
@@ -414,7 +486,18 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
   async function refreshSessionHeartbeat() {
     if (!state.token) return null;
     if (heartbeatInFlight) return heartbeatInFlight;
-    heartbeatInFlight = apiFetch('/api/agent/auth/me').finally(() => {
+    heartbeatInFlight = (async () => {
+      // ต่ออายุ Token จริงก่อนหมด (หรือหลังเครื่อง Sleep จนหมดไปแล้วแต่ยังไม่เกิน 7 วัน) แล้วค่อยเช็ค /me (11 ธ.ค. 2026)
+      const realExp = readTokenExpiry(state.token);
+      if (realExp && realExp - Date.now() < TOKEN_REFRESH_AHEAD_MS) {
+        const ref = await refreshToken();
+        if (ref.hard) {
+          await revokeLocalSession(ref.error);
+          return { ok: false, error: ref.error || 'Session ถูกยกเลิก' };
+        }
+      }
+      return apiFetch('/api/agent/auth/me');
+    })().finally(() => {
       heartbeatInFlight = null;
     });
     return heartbeatInFlight;
@@ -520,6 +603,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     login,
     loginViaWebBrowser,
     refreshSessionHeartbeat,
+    refreshToken,
     logout,
     listKeys,
     submitKey,
