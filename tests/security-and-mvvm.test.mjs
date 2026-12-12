@@ -7120,3 +7120,119 @@ test('Real Token Refresh: 401 -> refresh -> retry, proactive heartbeat refresh, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// v2.172.0 หมวดจัดการ Order: สูตร SL อิงเส้นราคา, จัดกลุ่ม SL เก่า, ปิดทุกไม้, บอทหยุดเมื่ออยู่หมวด Order (11 ธ.ค. 2026)
+// ============================================================================
+test('v2.172.0 Order Manager: price-line SL rule (loss trail / lock profit / break-even / fallback) for XAUUSD', async () => {
+  const om = require('../electron/orderManager.cjs');
+  const cfg = om.normalizeSlSettings({}, 'XAUUSD');
+  assert.deepEqual([cfg.trailDistance, cfg.minLockProfit, cfg.breakEvenPips, cfg.pipSize], [2, 1, 10, 0.1]);
+  const meta = (bid, ask, minStopDist = 0.3) => ({ bid, ask, digits: 2, minStopDist });
+  // ขาดทุน: SL ห่างเส้นราคา $2
+  assert.deepEqual(om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(1998, 1998.2), cfg), { newSl: 1996, reason: 'LOSS_TRAIL' });
+  // กำไรพอ: ล็อกกำไร (2005 - 2 = 2003 ล็อก $3 ≥ $1)
+  assert.deepEqual(om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2005, 2005.2), cfg), { newSl: 2003, reason: 'LOCK_PROFIT' });
+  // กำไรน้อย (ล็อกได้ $0.5 < $1): กันทุน = 2000 + 10 pip (0.1) = 2001
+  const be = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2002.5, 2002.7), cfg);
+  assert.equal(be.reason, 'BREAK_EVEN');
+  assert.equal(Number(be.newSl.toFixed(2)), 2001);
+  // ใกล้เกินจนกันทุนไม่ได้ (Bid 2001.2, ระยะ Broker 0.5) → ถอยไปใช้ห่างเส้นราคา $2
+  const fb = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2001.2, 2001.4, 0.5), cfg);
+  assert.equal(fb.reason, 'BREAK_EVEN_TOO_CLOSE_FALLBACK');
+  assert.equal(Number(fb.newSl.toFixed(2)), 1999.2);
+  // SELL สลับฝั่ง: Ask 1995 → SL 1997 (ล็อก $3)
+  assert.deepEqual(om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(1994.8, 1995), cfg), { newSl: 1997, reason: 'LOCK_PROFIT' });
+  // SELL ขาดทุน: Ask 2003 → SL 2005
+  assert.deepEqual(om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(2002.8, 2003), cfg), { newSl: 2005, reason: 'LOSS_TRAIL' });
+  assert.equal(om.baseSymbolOf('XAUUSDm'), 'XAUUSD');
+  assert.equal(om.baseSymbolOf('eurusd.r'), 'EURUSD');
+});
+
+test('v2.172.0 Order Manager: buildSlPlan groups different old SLs, keeps better SL, skips invalid fixed SL', async () => {
+  const om = require('../electron/orderManager.cjs');
+  const snapshot = {
+    symbols: { XAUUSDm: { bid: 2005, ask: 2005.2, digits: 2, minStopDist: 0.3 }, EURUSDm: { bid: 1.1, ask: 1.1001, digits: 5, minStopDist: 0.0002 } },
+    positions: [
+      { ticket: 1, symbol: 'XAUUSDm', side: 'BUY', volume: 0.01, priceOpen: 2000, sl: 1990, tp: 0, profit: 5 },
+      { ticket: 2, symbol: 'XAUUSDm', side: 'BUY', volume: 0.02, priceOpen: 2000, sl: 2004, tp: 0, profit: 10 },
+      { ticket: 3, symbol: 'XAUUSDm', side: 'BUY', volume: 0.01, priceOpen: 2000, sl: 1990, tp: 0, profit: 5 },
+      { ticket: 9, symbol: 'EURUSDm', side: 'SELL', volume: 0.1, priceOpen: 1.2, sl: 0, tp: 0, profit: 100 }
+    ],
+    pendingOrders: [{ ticket: 50, symbol: 'XAUUSDm', type: 2 }, { ticket: 51, symbol: 'EURUSDm', type: 3 }]
+  };
+  const plan = om.buildSlPlan({ snapshot, market: 'XAUUSD' });
+  assert.equal(plan.items.length, 3, 'เฉพาะไม้ของคู่ที่เลือก');
+  assert.equal(plan.oldSlGroups.length, 2, 'SL เดิมไม่เท่ากัน ต้องแยกกลุ่ม');
+  const t1 = plan.items.find((i) => i.ticket === 1);
+  assert.equal(t1.action, 'MODIFY');
+  assert.equal(t1.newSl, 2003);
+  assert.equal(t1.estPnlAtNewSl, 3, 'ประมาณ P&L ที่ SL ใหม่จากอัตรา $/ราคาของไม้');
+  const t2 = plan.items.find((i) => i.ticket === 2);
+  assert.equal(t2.action, 'KEEP', 'SL เดิม 2004 ดีกว่า 2003 ต้องคงไว้');
+  assert.equal(plan.summary.modifyCount, 2);
+  // ปิด keepBetterSl → แก้ทุกไม้
+  const plan2 = om.buildSlPlan({ snapshot, market: 'XAUUSD', settings: { keepBetterSl: false } });
+  assert.equal(plan2.summary.modifyCount, 3);
+  // ราคาตายตัวผิดฝั่ง (BUY SL สูงกว่า Bid) → ข้ามทุกไม้ ห้ามส่ง
+  const bad = om.buildSlPlan({ snapshot, market: 'XAUUSD', mode: om.SL_MODE_FIXED, fixedSl: 2010 });
+  assert.equal(bad.summary.skipCount, 3);
+  assert.equal(bad.summary.modifyCount, 0);
+  // ปิดทุกไม้: แยกคู่เงิน / ALL และเลือกรวม Pending
+  const cp = om.buildClosePlan({ snapshot, market: 'XAUUSD', includePending: true });
+  assert.deepEqual(cp.positions.map((p) => p.ticket), [1, 2, 3]);
+  assert.deepEqual(cp.pending.map((p) => p.ticket), [50]);
+  assert.equal(cp.estProfit, 20);
+  const all = om.buildClosePlan({ snapshot, market: 'ALL', includePending: false });
+  assert.equal(all.positions.length, 4);
+  assert.equal(all.pending.length, 0);
+  const sum = om.summarizeByMarket(snapshot.positions, snapshot.pendingOrders);
+  assert.equal(sum.XAUUSD.count, 3);
+  assert.equal(sum.EURUSD.pendingCount, 1);
+});
+
+test('v2.172.0 Order Manager: ORDER_MANAGER category stops the bot and gates live actions', async () => {
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const { OrderManagerService } = require('../electron/orderManager.cjs');
+  const os = require('node:os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-om-'));
+  try {
+    const eng = new AutoTradingEngine({ dataDir: tmpDir, isAuthorizedFn: () => true });
+    eng.initialized = true;
+    assert.equal(eng.ledger.tradingCategory, 'AUTO');
+    await eng.setTradingCategory('ORDER_MANAGER');
+    assert.equal(eng.isOrderManagerCategory(), true);
+    eng.startLoop();
+    assert.equal(eng.loopActive, false, 'หมวดจัดการ Order ห้ามเริ่ม Loop บอท');
+    const before = eng.scanning;
+    await eng.scanAndTradeOnce();
+    assert.equal(eng.scanning, before, 'ห้ามสแกน/เทรดในหมวดจัดการ Order');
+    const saved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'trading', 'ledger.json'), 'utf8'));
+    assert.equal(saved.tradingCategory, 'ORDER_MANAGER', 'บันทึกหมวดลง .telmenty เพื่อเปิดโปรแกรมใหม่แล้วบอทไม่กลับมาเทรดเอง');
+
+    const svc = new OrderManagerService({ dataDir: tmpDir, getEngine: () => eng });
+    const mismatch = await svc.closeAll({ market: 'XAUUSD', confirmText: 'xau' });
+    assert.equal(mismatch.code, 'CONFIRM_MISMATCH');
+    await svc.setCategory('AUTO', 'TEST');
+    eng.stopLoop({ preserveAutoEnabled: true });
+    const gated = await svc.closeAll({ market: 'XAUUSD', confirmText: 'XAUUSD' });
+    assert.equal(gated.code, 'NOT_ORDER_MANAGER', 'หมวด Auto ห้ามปิดไม้ผ่านหน้าจัดการ Order');
+    const remote = await svc.executeRemoteCommand({ type: 'APPLY_SL', payload: { market: 'XAUUSD' }, expiresAt: Date.now() - 1000 });
+    assert.equal(remote.status, 'EXPIRED', 'คำสั่งเว็บที่หมดอายุห้ามทำ');
+    const audit = fs.readFileSync(path.join(tmpDir, 'order-manager', 'audit.jsonl'), 'utf8');
+    assert.match(audit, /SET_CATEGORY/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v2.172.0 Order Manager: preload exposes order manager API via contextBridge and view escapes HTML', async () => {
+  const preload = fs.readFileSync(path.join(ROOT, 'electron', 'preload.cjs'), 'utf8');
+  for (const k of ['getOrderManagerView', 'setTradingCategory', 'previewOrderManagerSl', 'applyOrderManagerSl', 'closeAllOrderManager']) {
+    assert.match(preload, new RegExp(k));
+  }
+  const view = fs.readFileSync(path.join(ROOT, 'src', 'views', 'orderManagerView.js'), 'utf8');
+  assert.doesNotMatch(view, /window\.prompt\(|window\.confirm\(/, 'ห้ามใช้ window.prompt/confirm ใช้ Custom Modal');
+  const { escapeHtml } = await import('../src/views/orderManagerView.js');
+  assert.equal(escapeHtml('<img onerror=x>'), '&lt;img onerror=x&gt;');
+});

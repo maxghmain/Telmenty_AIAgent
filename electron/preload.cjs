@@ -100,6 +100,21 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
     return () => ipcRenderer.removeListener('trading:stateUpdated', handler);
   },
 
+  // 5b. หมวดจัดการ Order (เปลี่ยน SL ทุกไม้ / ปิดทุกไม้ / สลับหมวด Auto ↔ Order) (11 ธ.ค. 2026 ผู้ใช้สั่ง) [Security 5.1]
+  getOrderManagerView: () => ipcRenderer.invoke('orderManager:getView'),
+  setTradingCategory: (payload) => ipcRenderer.invoke('orderManager:setCategory', payload),
+  saveOrderManagerSettings: (payload) => ipcRenderer.invoke('orderManager:saveSettings', payload),
+  previewOrderManagerSl: (payload) => ipcRenderer.invoke('orderManager:previewSl', payload),
+  applyOrderManagerSl: (payload) => ipcRenderer.invoke('orderManager:applySl', payload),
+  previewOrderManagerCloseAll: (payload) => ipcRenderer.invoke('orderManager:previewCloseAll', payload),
+  closeAllOrderManager: (payload) => ipcRenderer.invoke('orderManager:closeAll', payload),
+  onOrderManagerChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('orderManager:changed', handler);
+    return () => ipcRenderer.removeListener('orderManager:changed', handler);
+  },
+
   // 6. Agent Session Persistence & Brain State (~/.telmenty)
   listSessions: () => ipcRenderer.invoke('sessions:list'),
   loadSession: (sessionId) => ipcRenderer.invoke('sessions:load', sessionId),

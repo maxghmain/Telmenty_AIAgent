@@ -1019,3 +1019,29 @@ textarea { resize: vertical; }
   gap: 6px;
   margin-top: 8px;
 }
+
+/* ===== หมวดจัดการ Order (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง) — Icon-first, ข้อความโชว์ตอน Hover [RULE-20] ===== */
+.order-manager-panel { display: flex; flex-direction: column; gap: 10px; padding: 10px 4px; max-height: 70vh; overflow: auto; }
+.om-kpis, .om-markets, .om-row, .om-groups, .om-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.om-kpi { padding: 5px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); font-size: 12px; }
+.om-up { color: var(--ok); }
+.om-down { color: var(--danger); }
+.om-error { padding: 6px 10px; border: 1px solid var(--warn); border-radius: 8px; color: #fde68a; font-size: 12px; }
+.om-mkt.active { border-color: var(--accent); background: rgba(79, 140, 255, 0.18); }
+.om-section { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; background: var(--bg); display: flex; flex-direction: column; gap: 8px; }
+.om-actions { flex-direction: row; }
+.om-title { font-weight: 600; }
+.om-group { padding: 3px 8px; border: 1px dashed var(--border); border-radius: 6px; font-size: 12px; }
+.om-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.om-table th, .om-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.om-table th:first-child, .om-table td:first-child { text-align: left; }
+.om-spacer { flex: 1; }
+.om-chk { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; }
+.om-result { padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.om-modal-backdrop { z-index: 200; }
+.om-modal { width: min(760px, 94vw); max-height: 86vh; }
+.om-modal-body { overflow: auto; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.om-modal-foot { display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
+.om-form label { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+.om-form input[type="number"] { width: 140px; }
+.icon-btn.btn-warn { border-color: var(--warn); color: #fde68a; }

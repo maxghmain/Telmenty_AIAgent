@@ -1,6 +1,6 @@
 {
-  "version": "2.171.0",
-  "updatedAt": "2026-12-11T10:30:00.000Z",
+  "version": "2.172.0",
+  "updatedAt": "2026-12-11T12:00:00.000Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.171.0",
+  "bundledVersion": "2.172.0",
   "lessonsLog": [
     {
       "version": "2.167.0",
@@ -2606,6 +2606,13 @@
       "source": "VPS logs cloud:sessionRevoked 'Unauthorized' (2026-12-07T16:12Z, 12-08T09:15Z, 12-08T19:59Z) vs D1 agent_trade_orders gaps 3-10h",
       "lesson": "Server Bearer token has a fixed 8h TTL and was never re-issued; client-side 'sliding' only extended a local number. Every ~8h the token died, the app wiped the session (looked like a self-logout) and the trading loop stayed paused until a manual login.",
       "action": "Added POST /api/agent/auth/refresh (same sessionId, 7-day grace for expired tokens). Desktop refreshes 2h before expiry on heartbeat and on any 401 before deciding to revoke; revoke only on hard server reject (other device / access denied / >7 days)."
+    },
+    {
+      "version": "2.172.0",
+      "date": "2026-12-11",
+      "source": "User directive: Order Manager category (bulk SL change per pair, close-all, web control with realtime P&L, multi-user)",
+      "lesson": "Manual order management must never run alongside the auto bot: the category is persisted in ledger.json and enforced at startLoop() and the top of scanAndTradeOnce(); live SL edits use strict broker-distance checks instead of silent clamping, previews expire in 60s and web commands expire in 30s, and every query is scoped to user_id + device_id.",
+      "action": "Added electron/orderManager.cjs (price-line SL rule: losing -> trail $2 from price, profit lock >= $1 -> trail, else break-even +10 pip), mt5Bridge order_manager_snapshot + strict modify_position, desktop Order Manager panel with confirm modals, D1 queue tables agent_order_commands / agent_order_snapshots and web page /app/telmenty-order-manager."
     }
   ]
 }

@@ -556,6 +556,8 @@
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="4" height="8" rx="0.8"/><path d="M5 2v2M5 12v2" stroke-linecap="round"/><circle cx="11.5" cy="8" r="3" /><path d="M11.5 6.5V8l1 0.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <span class="badge" id="badge-mt5-health" data-tip="สถานะการเชื่อมต่อ Exness MT5">MT5: Unchecked</span>
+          <!-- สวิตช์หมวดหน้าเทรด: Auto ↔ จัดการ Order (เลือกจัดการ Order = บอทหยุด) (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง) -->
+          <button type="button" class="icon-btn btn-xs" id="btn-trading-category" aria-pressed="false" data-tip="หมวด: Auto / จัดการ Order (Category)"></button>
         </div>
         <div class="inline-row" style="gap:8px; align-items:center;">
           <button type="button" class="icon-btn btn-trading-lg btn-danger" id="btn-trading-toggle" data-tip="เริ่ม / หยุด Auto-Trading Loop">
@@ -594,6 +596,9 @@
           <button type="button" class="icon-btn btn-trading-lg btn-ghost" id="btn-trading-close" data-tip="ปิดหน้าต่าง (Esc)">✕ ปิด</button>
         </div>
       </div>
+
+      <!-- หน้าจัดการ Order (เปลี่ยน SL ทุกไม้ / ปิดทุกไม้ / P&L Realtime) วาดโดย src/views/orderManagerView.js (v2.172.0) -->
+      <div id="order-manager-panel" class="order-manager-panel hidden"></div>
 
       <div class="trading-studio-grid">
         <div class="trading-studio-left">

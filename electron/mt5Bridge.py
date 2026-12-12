@@ -541,6 +541,63 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 })
             return {"ok": True, "positions": items}
 
+        if action == "order_manager_snapshot":
+            # หน้าจัดการ Order (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง): ดึงไม้ที่เปิดอยู่ทุกไม้ (รวมไม้ที่เปิดเองนอกบอท) + ราคา Bid/Ask
+            # + ระยะ SL ขั้นต่ำของ Broker ต่อ Symbol ในคำสั่งเดียว เพื่อคำนวณ SL ใหม่และแสดง P&L Realtime ได้แม่นยำ
+            acc = mt5.account_info()
+            positions = mt5.positions_get() or []
+            sym_meta: Dict[str, Any] = {}
+            pos_out: List[Dict[str, Any]] = []
+            for p in positions:
+                sym = str(p.symbol)
+                if sym not in sym_meta:
+                    s_info = mt5.symbol_info(sym)
+                    s_tick = mt5.symbol_info_tick(sym)
+                    cap = _extract_broker_cap(s_info, s_tick) if s_info is not None else {"digits": 2, "point": 0.01, "minStopDist": 0.0}
+                    sym_meta[sym] = {
+                        "bid": float(s_tick.bid) if s_tick else 0.0,
+                        "ask": float(s_tick.ask) if s_tick else 0.0,
+                        "digits": int(cap["digits"]),
+                        "point": float(cap["point"]),
+                        "minStopDist": float(cap["minStopDist"]),
+                    }
+                pos_out.append({
+                    "ticket": int(p.ticket),
+                    "symbol": sym,
+                    "side": "BUY" if p.type == 0 else "SELL",
+                    "volume": float(p.volume),
+                    "priceOpen": float(p.price_open),
+                    "priceCurrent": float(p.price_current),
+                    "sl": float(p.sl),
+                    "tp": float(p.tp),
+                    "profit": float(p.profit),
+                    "swap": float(p.swap),
+                    "magic": int(p.magic),
+                    "comment": str(p.comment or ""),
+                    "openTime": int(p.time),
+                })
+            orders = mt5.orders_get() or []
+            pend_out = [{
+                "ticket": int(o.ticket),
+                "symbol": str(o.symbol),
+                "type": int(o.type),
+                "volume": float(o.volume_current),
+                "priceOpen": float(o.price_open),
+                "sl": float(o.sl),
+                "tp": float(o.tp),
+            } for o in orders]
+            return {
+                "ok": True,
+                "login": acc.login if acc else None,
+                "server": acc.server if acc else "",
+                "balance": float(acc.balance) if acc else 0.0,
+                "equity": float(acc.equity) if acc else 0.0,
+                "currency": str(acc.currency) if acc and acc.currency else "USD",
+                "positions": pos_out,
+                "pendingOrders": pend_out,
+                "symbols": sym_meta,
+            }
+
         if action == "order_send":
             acc = mt5.account_info()
             is_cent = bool(acc and str(acc.currency or "").upper() == "USC")
@@ -632,6 +689,18 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             new_tp = float(payload.get("tp", pos.tp) or pos.tp)
             is_buy = pos.type == 0
             cur_ref = float(tick.bid if is_buy else tick.ask) if tick else float(pos.price_current)
+            # strict=True (หน้าจัดการ Order v2.172.0): ห้ามแอบเลื่อน SL ให้ต่างจากที่ผู้ใช้ยืนยันใน Modal
+            # ถ้า SL ใกล้ราคาเกินระยะ Broker ให้ปฏิเสธพร้อมเหตุผลแทน (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+            if bool(payload.get("strict", False)) and new_sl > 0:
+                too_close = (is_buy and new_sl > cur_ref - min_dist) or ((not is_buy) and new_sl < cur_ref + min_dist)
+                if too_close:
+                    return {
+                        "ok": False,
+                        "code": "SL_TOO_CLOSE",
+                        "error": f"SL {round(new_sl, digits)} ใกล้ราคา {cur_ref} เกินระยะขั้นต่ำ Broker ({min_dist})",
+                        "minStopDist": min_dist,
+                        "refPrice": cur_ref,
+                    }
             if is_buy and new_sl > cur_ref - min_dist:
                 new_sl = cur_ref - min_dist
             elif (not is_buy) and new_sl < cur_ref + min_dist:

@@ -512,6 +512,18 @@ async function modifyMt5Position(ticket, sl, tp = 0, auth = {}) {
   return await runMt5BridgeCommand({ action: 'modify_position', ticket, sl, tp, ...auth }, timeoutMs);
 }
 
+/** หน้าจัดการ Order: แก้ SL แบบ strict = ถ้าผิดระยะ Broker ให้ปฏิเสธ ห้ามแอบขยับ SL เอง (11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+async function modifyMt5PositionStrict(ticket, sl, auth = {}) {
+  const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
+  return await runMt5BridgeCommand({ action: 'modify_position', ticket, sl, tp: 0, strict: true, ...auth }, timeoutMs);
+}
+
+/** หน้าจัดการ Order: ดึงไม้ทั้งหมด + Bid/Ask + ระยะ SL ขั้นต่ำ Broker ในคำสั่งเดียว (11 ธ.ค. 2026 ผู้ใช้สั่ง) */
+async function getMt5OrderManagerSnapshot(auth = {}) {
+  const timeoutMs = (auth && auth.login) ? 35_000 : 15_000;
+  return await runMt5BridgeCommand({ action: 'order_manager_snapshot', ...auth }, timeoutMs);
+}
+
 async function getMt5Positions(auth = {}) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
   return await runMt5BridgeCommand({ action: 'positions_get', ...auth }, timeoutMs);
@@ -594,6 +606,8 @@ module.exports = {
   closeMt5Position,
   getMt5ClosedDealInfo,
   modifyMt5Position,
+  modifyMt5PositionStrict,
+  getMt5OrderManagerSnapshot,
   getMt5Positions,
   getMt5Candles,
   getMt5MarketSnapshot

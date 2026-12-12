@@ -22,6 +22,7 @@ const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv } = require('./tradingEngine.cjs');
 const { findMt5TerminalPath, installMt5Package, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
+const { OrderManagerService } = require('./orderManager.cjs');
 const {
   appendBrainTranscript,
   externalizeStepOutput,
@@ -585,6 +586,8 @@ function cleanupAllWindowsAndTimers() {
     try { clearInterval(t); } catch { /* ignore */ }
   }
   appTimers.length = 0;
+  // หยุด Loop ส่ง Snapshot/รับคำสั่งเว็บของหมวดจัดการ Order (11 ธ.ค. 2026)
+  try { if (omSyncTimer) clearTimeout(omSyncTimer); omSyncTimer = null; } catch { /* ignore */ }
   try {
     if (tradingEngine && typeof tradingEngine.stopLoop === 'function') {
       tradingEngine.stopLoop();
@@ -3835,6 +3838,135 @@ function ensureTradingEngine() {
   return tradingEngine;
 }
 
+// ============================================================================
+// หมวดจัดการ Order (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
+// Business Logic ทั้งหมดอยู่ใน Service (electron/orderManager.cjs) — IPC ทำหน้าที่ Normalize Input แล้วส่งต่อเท่านั้น
+// ============================================================================
+let orderManagerService = null;
+function ensureOrderManager() {
+  if (!orderManagerService) {
+    orderManagerService = new OrderManagerService({
+      dataDir: path.join(os.homedir(), '.telmenty'),
+      getMt5Auth: getDecryptedMt5Auth,
+      getEngine: ensureTradingEngine,
+      logError: logAppError,
+      onChanged: (info) => {
+        // แจ้งหน้าจอให้รีเฟรชทันทีเมื่อเว็บสั่งเปลี่ยนหมวด/SL/ปิดไม้ และเร่งส่ง Snapshot ขึ้นเว็บรอบถัดไป
+        scheduleOrderManagerSync(300);
+        for (const w of BrowserWindow.getAllWindows()) {
+          if (!w.isDestroyed()) w.webContents.send('orderManager:changed', info || {});
+        }
+      }
+    });
+  }
+  return orderManagerService;
+}
+
+/** แปลง Input จาก Renderer ให้เป็นชนิดที่ถูกต้องเสมอ (กัน TypeError / ค่าแปลกปลอม) [Security 5.1] */
+function normalizeOmMarket(v, allowAll = false) {
+  const s = String(v ?? '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 12);
+  if (allowAll && s === 'ALL') return 'ALL';
+  return /^[A-Z]{6}$/.test(s) ? s : '';
+}
+
+ipcMain.handle('orderManager:getView', async () => ensureOrderManager().getView());
+ipcMain.handle('orderManager:setCategory', async (_event, payload = {}) => {
+  return ensureOrderManager().setCategory(String(payload?.category || ''), 'DESKTOP');
+});
+ipcMain.handle('orderManager:saveSettings', async (_event, payload = {}) => {
+  const market = normalizeOmMarket(payload?.market);
+  if (!market) return { ok: false, error: 'คู่เงินไม่ถูกต้อง' };
+  const s = payload?.settings && typeof payload.settings === 'object' ? payload.settings : {};
+  return ensureOrderManager().saveSettings(market, {
+    trailDistance: Number(s.trailDistance),
+    minLockProfit: Number(s.minLockProfit),
+    breakEvenPips: Number(s.breakEvenPips),
+    pipSize: Number(s.pipSize),
+    keepBetterSl: s.keepBetterSl !== false
+  });
+});
+ipcMain.handle('orderManager:previewSl', async (_event, payload = {}) => {
+  const market = normalizeOmMarket(payload?.market);
+  if (!market) return { ok: false, error: 'กรุณาเลือกคู่เงิน' };
+  return ensureOrderManager().previewSl({
+    market,
+    mode: String(payload?.mode || 'PRICE_LINE_RULE').toUpperCase() === 'FIXED_PRICE' ? 'FIXED_PRICE' : 'PRICE_LINE_RULE',
+    fixedSl: Number(payload?.fixedSl || 0)
+  });
+});
+ipcMain.handle('orderManager:applySl', async (_event, payload = {}) => {
+  return ensureOrderManager().applySlFromPreview(String(payload?.previewId || '').slice(0, 64), 'DESKTOP');
+});
+ipcMain.handle('orderManager:previewCloseAll', async (_event, payload = {}) => {
+  const market = normalizeOmMarket(payload?.market, true) || 'ALL';
+  return ensureOrderManager().previewCloseAll({ market, includePending: payload?.includePending !== false });
+});
+ipcMain.handle('orderManager:closeAll', async (_event, payload = {}) => {
+  const market = normalizeOmMarket(payload?.market, true) || 'ALL';
+  return ensureOrderManager().closeAll({
+    market,
+    includePending: payload?.includePending !== false,
+    confirmText: String(payload?.confirmText || '').slice(0, 12),
+    source: 'DESKTOP'
+  });
+});
+
+/**
+ * Loop ส่ง Snapshot ขึ้นเว็บ + รับคำสั่งจากเว็บ (11 ธ.ค. 2026 ผู้ใช้สั่ง: P&L Realtime และสั่งงานผ่านเว็บ)
+ * - ทุก 3 วินาทีเมื่ออยู่หมวด ORDER_MANAGER หรือมีคนเปิดหน้าเว็บดูอยู่ (Server ตอบ fastMode)
+ * - ทุก 15 วินาทีในกรณีอื่น เพื่อลดภาระ MT5 Bridge ของบอท
+ * - ทำเฉพาะตอน Login Telment แล้ว (Online เฉพาะบัญชีที่ Login ในเครื่องนี้เท่านั้น)
+ */
+let omSyncTimer = null;
+let omSyncInFlight = false;
+let omFastMode = false;
+function scheduleOrderManagerSync(delayMs = null) {
+  if (omSyncTimer) clearTimeout(omSyncTimer);
+  omSyncTimer = setTimeout(runOrderManagerSyncOnce, Number.isFinite(delayMs) ? delayMs : 3000);
+  omSyncTimer.unref?.();
+}
+async function runOrderManagerSyncOnce() {
+  omSyncTimer = null;
+  let nextDelay = 15_000;
+  if (!omSyncInFlight) {
+    omSyncInFlight = true;
+    try {
+      const pub = cloudClient.getPublicState();
+      if (pub.loggedIn) {
+        const om = ensureOrderManager();
+        const category = await om.getCategory();
+        const snap = await om.snapshot().catch(() => null);
+        // ส่งค่าตั้งสูตร SL ของเครื่องไปด้วย เพื่อให้หน้าเว็บแสดงตัวอย่าง SL ใหม่ด้วยค่าเดียวกับที่แอปจะใช้จริง
+        const slSettings = await om.getSettings().catch(() => ({}));
+        const res = await cloudClient.syncOrderManager({
+          category,
+          appVersion: app.getVersion(),
+          snapshot: snap?.ok
+            ? { ok: true, at: snap.at, balance: snap.balance, equity: snap.equity, floatingPnl: snap.floatingPnl, currency: snap.currency, login: snap.login, server: snap.server, positions: snap.positions, pendingOrders: snap.pendingOrders, symbols: snap.symbols, byMarket: snap.byMarket, slSettings }
+            : { ok: false, at: new Date().toISOString(), error: snap?.error || 'MT5 offline', code: snap?.code || '' }
+        }).catch(() => null);
+        omFastMode = Boolean(res?.fastMode);
+        const commands = Array.isArray(res?.commands) ? res.commands.slice(0, 5) : [];
+        for (const cmd of commands) {
+          const out = await om.executeRemoteCommand(cmd).catch((err) => ({ ok: false, status: 'FAILED', error: err?.message || 'error' }));
+          await cloudClient.completeOrderManagerCommand({
+            commandId: cmd.id,
+            status: out.status || (out.ok ? 'DONE' : 'FAILED'),
+            result: out.result || null,
+            error: out.error || ''
+          }).catch(() => {});
+        }
+        if (category === 'ORDER_MANAGER' || omFastMode || commands.length > 0) nextDelay = 3000;
+      }
+    } catch (err) {
+      logAppError('orderManager:sync', err);
+    } finally {
+      omSyncInFlight = false;
+    }
+  }
+  scheduleOrderManagerSync(nextDelay);
+}
+
 ipcMain.handle('trading:getMt5Config', async () => {
   const auth = await getDecryptedMt5Auth();
   return {
@@ -4209,6 +4341,9 @@ app.whenReady().then(async () => {
   }, 8_000);
   workerTimer.unref?.();
   appTimers.push(workerTimer);
+
+  // เริ่ม Loop หมวดจัดการ Order (ส่ง P&L ขึ้นเว็บ + รับคำสั่งจากเว็บ) หลังโหลด Ledger/Session เสร็จ (11 ธ.ค. 2026)
+  scheduleOrderManagerSync(5000);
   try {
     const raw = await fs.readFile(HUB_DYNAMIC_FILE, 'utf8');
     const saved = JSON.parse(raw);

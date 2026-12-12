@@ -86,6 +86,7 @@ if (typeof window !== 'undefined') {
   };
 }
 import { AgentSessionViewModel } from './viewmodels/AgentSessionViewModel.js';
+import { initOrderManagerView } from './views/orderManagerView.js';
 
 const api = window.promptStudioAPI;
 
@@ -2287,9 +2288,13 @@ function scheduleTradingRender(state) {
   });
 }
 
+// หน้าจัดการ Order (v2.172.0): สร้างครั้งเดียวตอน init และเปิด/ปิด Poll ตาม Modal เทรด (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+let orderManagerView = null;
+
 function startTradingRealtimePolling() {
   // รีเซ็ต Dirty-Check Signature เมื่อเปิด Modal เพื่อบังคับวาดเฟรมแรกทันที และใช้ Push Event จาก Engine แทน setInterval (1 ธ.ค.)
   lastTradingRenderSig = '';
+  orderManagerView?.onStudioOpened().catch(() => {});
 }
 
 function stopTradingRealtimePolling() {
@@ -2297,6 +2302,7 @@ function stopTradingRealtimePolling() {
     cancelAnimationFrame(tradingRenderRaf);
     tradingRenderRaf = null;
   }
+  orderManagerView?.onStudioClosed();
 }
 
 function renderTradingChartNow(state) {
@@ -2907,6 +2913,11 @@ async function init() {
       }
       showToast(res?.ok ? `เชื่อมต่อ Exness MT5 สำเร็จ (#${res.login})` : (res?.error || 'ไม่สามารถเชื่อมต่อ MT5'));
     };
+  }
+  try {
+    orderManagerView = initOrderManagerView({ api, $, showToast });
+  } catch (err) {
+    console.error('initOrderManagerView error:', err);
   }
   api.onTradingStateUpdated?.((st) => scheduleTradingRender(st));
   api.getTradingState?.().then((st) => { if (st) renderTradingMonitor(st); }).catch(() => {});

@@ -4022,6 +4022,9 @@ function createDefaultLedger() {
     // ค่าเริ่มต้น (10 ธ.ค. 2026 ผู้ใช้สั่ง: Logic อื่นเอาออกให้หมด เหลือเฉพาะ 4Hr + 1D Follow + ยืนยัน 1Hr หลังแพ้)
     strategyMode: STRATEGY_MODE_MTF_4H_1D_FOLLOW,
     mtfLossState: {},
+    // หมวดหน้าเทรด: 'AUTO' = บอทเทรดอัตโนมัติ / 'ORDER_MANAGER' = หน้าจัดการ Order อย่างเดียว บอทหยุดทุกการเปิด-แก้-ปิดไม้
+    // (11 ธ.ค. 2026 ผู้ใช้สั่ง: เลือกหมวดนี้แล้วโหมด Auto ต้องไม่ทำงาน, เว็บสลับได้) [RULE-17, RULE-19]
+    tradingCategory: 'AUTO',
     enabledMarkets: Object.keys(TRADING_MARKETS),
     lastFractalSignalKeys: {},
     mt5Status: { ok: false, code: 'UNCHECKED', error: '' },
@@ -4446,7 +4449,39 @@ class AutoTradingEngine {
     }, waitMs);
   }
 
+  /** อยู่หมวดจัดการ Order หรือไม่ (บอทต้องไม่เปิด/แก้/ปิดไม้ใดๆ) (11 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  isOrderManagerCategory() {
+    return this.ledger?.tradingCategory === 'ORDER_MANAGER';
+  }
+
+  /**
+   * สลับหมวดหน้าเทรด AUTO ↔ ORDER_MANAGER (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+   * - เข้า ORDER_MANAGER: หยุด Loop ทันทีแต่คง autoEnabled เดิมไว้ เพื่อกลับมาเทรดต่อได้เมื่อสลับกลับ
+   * - กลับ AUTO: เริ่ม Loop ใหม่ถ้าเดิมเปิด Auto ไว้และสิทธิ์ Cloud ยังใช้ได้
+   * บันทึกลง ledger.json เพื่อให้เปิดโปรแกรมใหม่ก็ยังอยู่หมวดเดิม (บอทไม่เผลอกลับมาเทรดเอง) [RULE-19]
+   */
+  async setTradingCategory(category) {
+    const next = String(category || '').toUpperCase() === 'ORDER_MANAGER' ? 'ORDER_MANAGER' : 'AUTO';
+    const prev = this.isOrderManagerCategory() ? 'ORDER_MANAGER' : 'AUTO';
+    this.ledger.tradingCategory = next;
+    if (next === 'ORDER_MANAGER') {
+      this.stopLoop({ preserveAutoEnabled: true });
+      if (prev !== next) this.pushActivity('CATEGORY_ORDER_MANAGER', 'SYSTEM', 'สลับเป็นหมวดจัดการ Order: หยุดบอท Auto (ไม่เปิด/แก้/ปิดไม้เอง)');
+    } else {
+      if (prev !== next) this.pushActivity('CATEGORY_AUTO', 'SYSTEM', 'สลับกลับหมวด Auto: บอทกลับมาสแกนและเทรดตามปกติ');
+      if (this.ledger.autoEnabled && this.isAuthorizedFn()) this.startLoop();
+    }
+    await this.saveLedger().catch(() => {});
+    this.onStateUpdate(this.getState());
+    return this.getState();
+  }
+
   startLoop(intervalMs = null) {
+    // หมวดจัดการ Order: ห้ามเริ่ม Loop เด็ดขาด (รวมกรณี Heartbeat/Auth กลับมาแล้วพยายาม Auto-Resume) (11 ธ.ค. 2026)
+    if (this.isOrderManagerCategory()) {
+      this.onStateUpdate(this.getState());
+      return;
+    }
     if (this.loopActive) return;
     this.loopIntervalOverrideMs = Number.isFinite(intervalMs) ? Number(intervalMs) : null;
     this.loopActive = true;
@@ -5704,6 +5739,11 @@ class AutoTradingEngine {
   }
 
   async scanAndTradeOnce() {
+    // ด่านแรกสุด: หมวดจัดการ Order = บอทไม่ทำอะไรกับไม้เลย (กันทั้ง Loop ค้าง, ปุ่ม Scan และ Timer ที่ค้างอยู่) (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (this.isOrderManagerCategory()) {
+      if (this.loopActive || this.timer) this.stopLoop({ preserveAutoEnabled: true });
+      return this.getState();
+    }
     if (!this.isAuthorizedFn()) {
       const now = Date.now();
       if ((now - Number(this.lastAuthPauseNoticeAt || 0)) >= 20_000) {

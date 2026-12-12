@@ -545,6 +545,30 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
   }
 
   /**
+   * หมวดจัดการ Order: ส่ง Snapshot ไม้ + P&L ขึ้นเว็บ และรับคำสั่งที่ค้างของ "เครื่องนี้ + บัญชีนี้" กลับมาในรอบเดียว
+   * (ลดจำนวน Request ไม่ให้ชน Rate Limit) (11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
+  async function syncOrderManager({ category = 'AUTO', snapshot = null, appVersion = '' } = {}) {
+    if (!state.token) return { ok: false, commands: [] };
+    const dev = await getDeviceIdentity().catch(() => ({ deviceId: '', deviceName: '' }));
+    if (!dev.deviceId) return { ok: false, commands: [] };
+    return apiFetch('/api/agent/order-manager/sync', {
+      method: 'POST',
+      body: { deviceId: dev.deviceId, deviceName: dev.deviceName || '', category, snapshot, appVersion }
+    });
+  }
+
+  /** รายงานผลคำสั่งจากเว็บกลับขึ้น Server (DONE / FAILED / EXPIRED) */
+  async function completeOrderManagerCommand({ commandId, status, result = null, error = '' } = {}) {
+    if (!state.token || !commandId) return { ok: false };
+    const dev = await getDeviceIdentity().catch(() => ({ deviceId: '' }));
+    return apiFetch('/api/agent/order-manager/complete', {
+      method: 'POST',
+      body: { deviceId: dev.deviceId || '', commandId: String(commandId), status: String(status || 'FAILED'), result, error: String(error || '').slice(0, 500) }
+    });
+  }
+
+  /**
    * ตรวจสอบเวอร์ชันแพทช์ล่าสุดจาก Telment Cloud Server (/api/agent/release/latest) (9 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
   async function checkLatestRelease(currentVersion = '0.0.0') {
@@ -613,6 +637,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     seedBrain,
     recordTradeOrder,
     listTradeOrders,
+    syncOrderManager,
+    completeOrderManagerCommand,
     checkLatestRelease,
     downloadReleaseToFile,
     setLocalWorkerEnabled,
