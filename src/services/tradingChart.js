@@ -190,3 +190,216 @@ export function renderCandlestickChart(canvas, opts = {}) {
   ctx.textAlign = 'left';
   ctx.fillText(`${opts.title || 'Market'} (15m • EMA20)`, padLeft, 14);
 }
+
+/**
+ * วาดกราฟ Replay Backtest แบบ MT5 Strategy Tester (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * - แสดงแท่งเทียนถึง cursorIdx พร้อมลูกศรเปิด Order (▲ BUY / ▼ SELL), จุดปิด (✕), เส้นเชื่อมกำไร/ขาดทุน และเส้น SL
+ */
+export function renderBacktestReplayChart(canvas, opts = {}) {
+  if (!canvas || typeof canvas.getContext !== 'function') return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const width = canvas.width || 720;
+  const height = canvas.height || 260;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#0b1220';
+  ctx.fillRect(0, 0, width, height);
+
+  const allCandles = Array.isArray(opts.candles) ? opts.candles : [];
+  if (allCandles.length < 3) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('ไม่มีข้อมูลแท่งเทียนสำหรับ Replay คู่นี้', width / 2, height / 2);
+    return;
+  }
+
+  const maxIdx = Math.max(2, Math.min(allCandles.length - 1, Number(opts.cursorIdx ?? allCandles.length - 1)));
+  // รองรับยืด-หดกราฟ (Zoom In/Out 15..240 แท่ง) เพื่อให้ดูจังหวะกราฟวิ่งและจุดเข้า-ออกได้ชัดเจน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const windowSize = Math.max(15, Math.min(240, Math.round(Number(opts.windowSize || 54))));
+  const winStart = Math.max(0, maxIdx - windowSize + 1);
+  const candles = allCandles.slice(winStart, maxIdx + 1);
+  const decimals = Number.isFinite(opts.decimals) ? opts.decimals : 2;
+
+  const padLeft = 14;
+  const padRight = 72;
+  const padTop = 26;
+  const padBottom = 22;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+
+  let minP = Infinity;
+  let maxP = -Infinity;
+  for (const c of candles) {
+    if (c.low < minP) minP = c.low;
+    if (c.high > maxP) maxP = c.high;
+  }
+  const trades = Array.isArray(opts.trades) ? opts.trades : [];
+  const visibleTrades = trades.filter((t) => {
+    const o = Number(t.openBarIdx);
+    const cl = Number(t.closeBarIdx);
+    return (o >= winStart && o <= maxIdx) || (cl >= winStart && cl <= maxIdx) || (o <= maxIdx && cl >= winStart);
+  });
+  for (const t of visibleTrades) {
+    if (Number(t.entryPrice) > 0) { minP = Math.min(minP, t.entryPrice); maxP = Math.max(maxP, t.entryPrice); }
+    if (Number(t.exitPrice) > 0) { minP = Math.min(minP, t.exitPrice); maxP = Math.max(maxP, t.exitPrice); }
+  }
+  const range = Math.max(maxP - minP, 0.0001);
+  minP -= range * 0.06;
+  maxP += range * 0.06;
+  const fullRange = maxP - minP;
+  const yOf = (p) => padTop + ((maxP - p) / fullRange) * plotH;
+  const stepX = plotW / Math.max(1, candles.length);
+  const xOfBar = (globalIdx) => padLeft + (globalIdx - winStart) * stepX + stepX / 2;
+
+  // Grid & Price axis
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'left';
+  for (let i = 0; i <= 4; i += 1) {
+    const p = minP + (fullRange * i) / 4;
+    const y = yOf(p);
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(width - padRight, y);
+    ctx.stroke();
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(p.toFixed(decimals), width - padRight + 6, y + 3);
+  }
+
+  // Candlesticks
+  const bodyW = Math.max(3, Math.min(10, stepX * 0.62));
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    const x = padLeft + i * stepX + stepX / 2;
+    const isBull = c.close >= c.open;
+    const color = isBull ? '#22c55e' : '#ef4444';
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x, yOf(c.high));
+    ctx.lineTo(x, yOf(c.low));
+    ctx.stroke();
+    const yOpen = yOf(c.open);
+    const yClose = yOf(c.close);
+    ctx.fillRect(x - bodyW / 2, Math.min(yOpen, yClose), bodyW, Math.max(1.5, Math.abs(yClose - yOpen)));
+  }
+
+  // วาดเส้นเชื่อมจุดเปิด-ปิด Order, ลูกศรเข้า, และจุดออก (เหมือน MT5 Strategy Tester)
+  for (const t of visibleTrades) {
+    const oIdx = Number(t.openBarIdx);
+    const cIdx = Number(t.closeBarIdx);
+    const isSelected = opts.selectedTrade && opts.selectedTrade === t;
+    const isBuy = t.side === 'BUY';
+    const isWin = Number(t.pnlUsd || 0) >= 0;
+    const lineCol = isWin ? '#34d399' : '#f87171';
+
+    // 1) เส้นเชื่อมจุดเปิด -> ปิด
+    if (oIdx <= maxIdx && cIdx <= maxIdx && oIdx >= 0 && cIdx >= 0) {
+      const x1 = xOfBar(Math.max(winStart, oIdx));
+      const y1 = yOf(t.entryPrice);
+      const x2 = xOfBar(Math.min(maxIdx, cIdx));
+      const y2 = yOf(t.exitPrice);
+      ctx.save();
+      ctx.setLineDash(isSelected ? [] : [4, 3]);
+      ctx.strokeStyle = isSelected ? '#fbbf24' : lineCol;
+      ctx.lineWidth = isSelected ? 2.2 : 1.4;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2) จุดเปิด Order (▲ BUY สีฟ้า / ▼ SELL สีชมพูแดง) พร้อมป้ายขนาดชัดเจน (15 ธ.ค. 2026 max-nakorn)
+    if (oIdx >= winStart && oIdx <= maxIdx) {
+      const xo = xOfBar(oIdx);
+      const yo = yOf(t.entryPrice);
+      ctx.fillStyle = isBuy ? '#38bdf8' : '#fb7185';
+      ctx.beginPath();
+      if (isBuy) {
+        ctx.moveTo(xo, yo - 8);
+        ctx.lineTo(xo - 6, yo + 5);
+        ctx.lineTo(xo + 6, yo + 5);
+      } else {
+        ctx.moveTo(xo, yo + 8);
+        ctx.lineTo(xo - 6, yo - 5);
+        ctx.lineTo(xo + 6, yo - 5);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.font = 'bold 9px sans-serif';
+      ctx.fillText(isBuy ? 'BUY' : 'SELL', xo - 10, isBuy ? yo + 15 : yo - 8);
+    }
+
+    // 3) จุดปิด Order (✕) + ป้าย PnL กำไร (เขียว) / ขาดทุน (แดง) แบบมีพื้นหลังอ่านง่าย
+    if (cIdx >= winStart && cIdx <= maxIdx) {
+      const xc = xOfBar(cIdx);
+      const yc = yOf(t.exitPrice);
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(xc - 4.5, yc - 4.5);
+      ctx.lineTo(xc + 4.5, yc + 4.5);
+      ctx.moveTo(xc + 4.5, yc - 4.5);
+      ctx.lineTo(xc - 4.5, yc + 4.5);
+      ctx.stroke();
+      const pnlLabel = `${Number(t.pnlUsd) >= 0 ? '+' : ''}$${Number(t.pnlUsd || 0).toFixed(2)}`;
+      ctx.font = 'bold 9.5px sans-serif';
+      const tw = ctx.measureText(pnlLabel).width;
+      const bx = Math.min(width - padRight - tw - 8, xc + 6);
+      const by = Math.max(padTop + 2, yc - 14);
+      ctx.fillStyle = isWin ? 'rgba(6, 78, 59, 0.88)' : 'rgba(127, 29, 29, 0.88)';
+      ctx.fillRect(bx - 3, by, tw + 6, 13);
+      ctx.fillStyle = isWin ? '#6ee7b7' : '#fca5a5';
+      ctx.fillText(pnlLabel, bx, by + 10);
+    }
+
+    // 4) เส้น Entry + เส้น SL ของไม้ที่กำลังเปิดอยู่ ณ cursorIdx (เห็นกราฟวิ่งชน SL แบบเรียลไทม์)
+    if (oIdx <= maxIdx && cIdx > maxIdx) {
+      if (Number(t.entryPrice) > 0) {
+        const yEn = yOf(t.entryPrice);
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = isBuy ? '#38bdf8' : '#fb7185';
+        ctx.beginPath();
+        ctx.moveTo(padLeft, yEn);
+        ctx.lineTo(width - padRight, yEn);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = isBuy ? '#38bdf8' : '#fb7185';
+        ctx.font = 'bold 9.5px sans-serif';
+        ctx.fillText(`${t.side} @ ${Number(t.entryPrice).toFixed(decimals)}`, padLeft + 4, yEn - 3);
+      }
+      if (Number(t.stopLoss) > 0) {
+        const ySl = yOf(t.stopLoss);
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.moveTo(padLeft, ySl);
+        ctx.lineTo(width - padRight, ySl);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = '10px sans-serif';
+        ctx.fillText(`SL ${Number(t.stopLoss).toFixed(decimals)}`, padLeft + 4, ySl - 3);
+      }
+    }
+  }
+
+  const curBar = candles[candles.length - 1];
+  const curTime = String(curBar?.openTime || '').replace('T', ' ').slice(0, 16);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = 'bold 11px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`${opts.marketId || ''} • Bar ${maxIdx + 1}/${allCandles.length} • ${curTime} • Close ${Number(curBar.close).toFixed(decimals)} • Zoom ${windowSize}b`, padLeft, 15);
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText(`${opts.tickSourceLabel ? `${opts.tickSourceLabel} • ` : ''}▲ BUY ▼ SELL ✕ Exit`, width - padRight, 15);
+  ctx.textAlign = 'left';
+}

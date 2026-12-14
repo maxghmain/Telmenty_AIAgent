@@ -87,6 +87,7 @@ if (typeof window !== 'undefined') {
 }
 import { AgentSessionViewModel } from './viewmodels/AgentSessionViewModel.js';
 import { initOrderManagerView } from './views/orderManagerView.js';
+import { createBacktestPlayerController } from './views/backtestPlayerView.js';
 
 const api = window.promptStudioAPI;
 
@@ -2431,6 +2432,36 @@ function renderTradingMonitor(state) {
       <div class="trading-kpi-card"><span class="muted">Win Rate</span><strong>${Number(state.winRate || 0)}% (${state.wins || 0}W/${state.losses || 0}L)</strong></div>
     `;
   }
+  const newsBanner = $('trading-news-banner');
+  if (newsBanner) {
+    const cal = state.economicCalendar || {};
+    const todayEvs = Array.isArray(cal.todayEvents) ? cal.todayEvents : [];
+    const highCount = Number(cal.highCountToday || todayEvs.filter((e) => e.impact === 'High').length || 0);
+    const medCount = Number(cal.mediumCountToday || todayEvs.filter((e) => e.impact === 'Medium').length || 0);
+    if (cal.locked) {
+      newsBanner.style.borderColor = '#ef4444';
+      newsBanner.innerHTML = `
+        <div class="inline-row" style="justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span style="font-size:12px; color:#fca5a5;"><strong>🔴 ห้ามเทรดช่วงข่าวแดง:</strong> ${escapeHtml(cal.reason || cal.activeEvent || 'งดออกไม้ ±30 นาที')}</span>
+          <span class="badge badge-warn" style="font-size:10px;" title="ข่าวเศรษฐกิจที่มีผลต่อทองคำและคู่เงินวันนี้">ข่าววันนี้: แดง ${highCount} • ส้ม ${medCount}</span>
+        </div>`;
+    } else if (todayEvs.length > 0) {
+      newsBanner.style.borderColor = highCount > 0 ? '#f59e0b' : '';
+      const chips = todayEvs.slice(0, 5).map((ev) => {
+        const icon = ev.impact === 'High' ? '🔴' : '🟠';
+        const tip = `${ev.country} (${ev.impact}) ${ev.timeIct} น. ICT | Forecast: ${ev.forecast || '-'} | Prev: ${ev.previous || '-'}`;
+        return `<span class="badge ${ev.impact === 'High' ? 'badge-warn' : ''}" style="font-size:10px;" title="${escapeHtml(tip)}">${icon} ${escapeHtml(ev.timeIct)} ${escapeHtml(ev.country)}: ${escapeHtml(ev.title)}</span>`;
+      }).join(' ');
+      newsBanner.innerHTML = `
+        <div class="inline-row" style="justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:12px; color:#fde68a;" title="ปฏิทินข่าวเศรษฐกิจที่มีผลต่อทองคำ (USD) และคู่เงินหลักวันนี้ (เวลาไทย ICT)"><strong>📰 ข่าวเศรษฐกิจวันนี้ (${todayEvs.length}):</strong></span>
+          <div class="inline-row" style="gap:4px; flex-wrap:wrap;">${chips}${todayEvs.length > 5 ? `<span class="muted" style="font-size:10px;">+${todayEvs.length - 5} ข่าว</span>` : ''}</div>
+        </div>`;
+    } else {
+      newsBanner.style.borderColor = '';
+      newsBanner.innerHTML = `<div class="muted" style="font-size:11px;" title="ดึงจากปฏิทินข่าวเศรษฐกิจรายสัปดาห์ (ForexFactory) ทุก 30 นาที">🟢 <strong>ข่าวเศรษฐกิจวันนี้:</strong> ไม่มีข่าวแรง (High/Medium) ที่มีผลต่อทองคำและคู่เงินหลัก</div>`;
+    }
+  }
   const allMarkets = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD'];
   const enabledList = Array.isArray(state.enabledMarkets) ? state.enabledMarkets : allMarkets;
   const enabledSet = new Set(enabledList);
@@ -2468,6 +2499,17 @@ function renderTradingMonitor(state) {
         </div>`;
       }
       const sc = m.sessionContext || {};
+      const mn = m.marketNews || null;
+      const mnToday = Array.isArray(mn?.todayEvents) ? mn.todayEvents : [];
+      const mnTip = mnToday.length > 0
+        ? mnToday.map((ev) => `${ev.impact === 'High' ? '🔴' : '🟠'} ${ev.timeIct} น. [${ev.country}] ${ev.title}${ev.forecast ? ` (F:${ev.forecast})` : ''}`).join(' | ')
+        : `ไม่มีข่าว High/Medium ที่มีผลต่อ ${id} (${(mn?.currencies || []).join('/') || 'USD'}) ในวันนี้`;
+      const mnBadgeText = mn?.locked
+        ? `🔴 ช่วงข่าวแดง ±30 น.: ${mn.activeEvent || 'งดออกไม้'}`
+        : (mnToday.length > 0
+          ? `${Number(mn.highCountToday || 0) > 0 ? '🔴' : '🟠'} ข่าววันนี้ (${mnToday.length}): ${mn.nextEvent ? `${mn.nextEvent.timeIct} น. ${mn.nextEvent.country} ${mn.nextEvent.title}` : mnToday[0].title}`
+          : `🟢 วันนี้ไม่มีข่าวแรง (${(mn?.currencies || []).join('/') || 'USD'})`);
+      const mnColor = mn?.locked ? '#fca5a5' : (Number(mn?.highCountToday || 0) > 0 ? '#fda4af' : (mnToday.length > 0 ? '#fdba74' : '#86efac'));
       const ai = m.aiAnalysis || null;
       const vis = m.visionAnalysis || null;
       return `
@@ -2484,6 +2526,7 @@ function renderTradingMonitor(state) {
           <div class="muted" style="font-size:11px; color:#c4b5fd;">📐 ${escapeHtml(m.patternSummary?.labelTh || 'ไซด์เวย์ปกติ')}</div>
           ${vis ? `<div class="muted" style="font-size:11px; color:#f9a8d4;">👁️ Vision (${escapeHtml(vis.visionBias)} ${vis.confidence}% • ${escapeHtml(vis.pattern || '')}): ${escapeHtml(vis.reasonTh || '-')}</div>` : ''}
           <div class="muted" style="font-size:11px; margin-top:4px; color:#93c5fd;">🌐 ${escapeHtml(sc.sessionName || '-')} (${escapeHtml(sc.ictHour || '')})</div>
+          <div class="muted" style="font-size:11px; color:${mnColor};" title="${escapeHtml(mnTip)}">🗓️ ${escapeHtml(mnBadgeText)}</div>
           <div class="muted" style="font-size:11px;">📅 ${escapeHtml(ai?.sessionSummary || sc.yesterdaySummary || '-')}</div>
           <div class="muted" style="font-size:11px; color:#fcd34d;">🧠 ${escapeHtml(ai?.psychologyNote || sc.psychologyNote || '-')}</div>
           ${ai?.newsImpact ? `<div class="muted" style="font-size:11px; color:#a7f3d0;">📰 AI (${escapeHtml(ai.modelUsed || 'LLM')} • รอบถัดไป ~${Number(m.aiTtlSec || 0)}วิ): ${escapeHtml(ai.newsImpact)}</div>` : ''}
@@ -2856,29 +2899,19 @@ async function init() {
     };
   }
   let latestBacktestReport = null;
+  const backtestPlayer = createBacktestPlayerController({ api, showToast });
   if ($('btn-trading-backtest-7d')) {
     $('btn-trading-backtest-7d').onclick = async () => {
       const btn = $('btn-trading-backtest-7d');
       const box = $('trading-backtest-result');
       const days = Number($('trading-backtest-days')?.value || 7);
       if (btn) btn.disabled = true;
-      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน (Dynamic AI Scalping)...`);
+      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน (MT5 Strategy Tester • M1_ENGULF_BOUNCE)...`);
       try {
         const res = await api.runTradingBacktest7d?.({ days });
         latestBacktestReport = res?.ok ? res : null;
         if (box && res?.ok) {
-          box.classList.remove('hidden');
-          const pnlColor = Number(res.netPnlUsd) >= 0 ? '#34d399' : '#f87171';
-          box.innerHTML = `
-            <div class="inline-row" style="justify-content:space-between; align-items:center;">
-              <strong>ผลทดสอบย้อนหลัง ${Number(res.days || 7)} วัน (${escapeHtml(res.timeframe || 'M5')} • Lot ${Number(res.minLot || 0.01).toFixed(2)}–${Number(res.maxLot || 1).toFixed(2)})</strong>
-              <strong style="color:${pnlColor}">${Number(res.netPnlUsd) >= 0 ? '+' : ''}${Number(res.netPnlUsd || 0).toFixed(2)}</strong>
-            </div>
-            <div class="muted" style="font-size:12px; margin-top:4px;">เทรด ${res.totalTrades} ไม้ • Winrate ${res.winRate}% (${res.wins}W/${res.losses}L) • PF ${res.profitFactor} • MaxDD ${res.maxDrawdownPct}%</div>
-            ${res.dateRange ? `<div class="muted" style="font-size:11px; margin-top:2px;">ช่วงข้อมูล: ${escapeHtml(res.dateRange)} (${Number(res.totalBars || 0).toLocaleString()} แท่ง)</div>` : ''}
-            ${res.planUsage ? `<div class="muted" style="font-size:11px; margin-top:3px; color:#93c5fd;">Dynamic Plans: ${escapeHtml(Object.entries(res.planUsage).map(([k, v]) => `${k}=${v}`).join(' | ') || 'ยังไม่เปิดไม้')}</div>` : ''}
-            ${res.aiReview ? `<div style="font-size:12px; margin-top:6px; white-space:pre-line; color:#cbd5e1;">${escapeHtml(res.aiReview)}</div>` : ''}
-          `;
+          backtestPlayer.renderPanel(box, res);
         }
       } finally {
         if (btn) btn.disabled = false;
@@ -2887,8 +2920,8 @@ async function init() {
   }
   if ($('btn-trading-backtest-export')) {
     $('btn-trading-backtest-export').onclick = async () => {
-      const res = await api.exportTradingBacktest?.({ report: latestBacktestReport, format: 'csv' });
-      if (res?.ok) showToast(`Export Backtest CSV สำเร็จ: ${res.filePath}`);
+      const res = await api.exportTradingBacktest?.({ report: latestBacktestReport, format: 'html' });
+      if (res?.ok) showToast(`Export รายงาน HTML Backtest สำเร็จ: ${res.filePath}`);
       else if (res && !res.canceled) showToast(res.error || 'ยังไม่มีผล Backtest สำหรับ Export');
     };
   }
@@ -2926,6 +2959,109 @@ async function init() {
 
 let currentCloudState = null;
 let lastPrivilegedPoolSig = '';
+// ระบบเฝ้าตรวจเวลาใช้งานคงเหลือ + แจ้งเตือนเป็นรอบ (4 ชม. / 15 นาที / 1 นาทีสุดท้ายพร้อมนับถอยหลัง) + ปิดออเดอร์ทั้งหมดและเตะออก (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+let activeUsageExpiresAt = 0;
+let activeUsagePrivileged = false;
+let activeUsageLoggedIn = false;
+let expiryWarnState = { last4hAt: 0, last15mAt: 0, final1mShown: false, logoutSent: false };
+let usageExpiryTicker = null;
+
+function formatUsageRemainingTh(ms) {
+  if (!ms || ms <= 0) return 'หมดอายุแล้ว';
+  const days = Math.floor(ms / 86_400_000);
+  const hours = Math.floor((ms % 86_400_000) / 3_600_000);
+  const mins = Math.floor((ms % 3_600_000) / 60_000);
+  const secs = Math.floor((ms % 60_000) / 1000);
+  if (days > 0) return `เหลือ ${days} วัน ${hours} ชม.`;
+  if (hours > 0) return `เหลือ ${hours} ชม. ${mins} นาที`;
+  if (mins > 0) return `เหลือ ${mins} นาที ${secs} วิ`;
+  return `เหลือ ${secs} วินาที`;
+}
+
+function showUsageExpiryModal({ title, body, countdownSec = 0 }) {
+  const modal = $('modal-expiry-warning');
+  const titleEl = $('expiry-warn-title');
+  const bodyEl = $('expiry-warn-body');
+  const cdWrap = $('expiry-countdown-wrap');
+  const cdClock = $('expiry-countdown-clock');
+  if (!modal) return;
+  if (titleEl) titleEl.textContent = title;
+  if (bodyEl) bodyEl.textContent = body;
+  if (cdWrap && cdClock) {
+    if (countdownSec > 0) {
+      cdWrap.classList.remove('hidden');
+      cdClock.textContent = `${countdownSec}s`;
+    } else {
+      cdWrap.classList.add('hidden');
+    }
+  }
+  modal.classList.remove('hidden');
+}
+
+function tickUsageExpiryMonitor() {
+  const badge = $('badge-usage-expiry');
+  if (!activeUsageLoggedIn) {
+    badge?.classList.add('hidden');
+    return;
+  }
+  if (activeUsagePrivileged || !activeUsageExpiresAt || activeUsageExpiresAt <= 0) {
+    if (badge) {
+      badge.textContent = '⏳ ถาวร';
+      badge.className = 'badge badge-ok';
+      badge.classList.remove('hidden');
+    }
+    return;
+  }
+  const now = Date.now();
+  const remMs = activeUsageExpiresAt - now;
+  if (badge) {
+    badge.textContent = `⏳ ${formatUsageRemainingTh(remMs)}`;
+    badge.className = `badge ${remMs <= 3_600_000 ? 'badge-danger' : (remMs <= 86_400_000 ? 'badge-warn' : 'badge-ok')}`;
+    badge.classList.remove('hidden');
+  }
+  if (remMs <= 0) {
+    $('modal-expiry-warning')?.classList.add('hidden');
+    if (!expiryWarnState.logoutSent) {
+      expiryWarnState.logoutSent = true;
+      api.triggerAccountExpiredLogout?.({
+        message: 'เวลาใช้งานของคุณหมดอายุแล้ว ระบบได้ปิดออเดอร์ที่เปิดอยู่ทั้งหมดและออกจากระบบแล้ว กรุณาเติมยอดการใช้งาน'
+      }).catch(() => {});
+    }
+    return;
+  }
+  // 1 นาทีสุดท้าย: เตือนครั้งสุดท้ายพร้อมนับถอยหลังทุกวินาทีก่อนปิดออเดอร์ทั้งหมดและเตะออก
+  if (remMs <= 60_000) {
+    const sec = Math.max(1, Math.ceil(remMs / 1000));
+    showUsageExpiryModal({
+      title: '🚨 แจ้งเตือนครั้งสุดท้าย! เหลือเวลาใช้งานไม่ถึง 1 นาที',
+      body: 'ระบบจะปิด Order ที่เปิดอยู่ทั้งหมดและออกจากระบบอัตโนมัติเมื่อนับถอยหลังครบ 0 วินาที กรุณาเติมยอดการใช้งานเพื่อใช้งานต่อ',
+      countdownSec: sec
+    });
+    expiryWarnState.final1mShown = true;
+    return;
+  }
+  // เหลือไม่เกิน 1 ชม.: เตือนทุกๆ 15 นาที
+  if (remMs <= 3_600_000) {
+    if (now - expiryWarnState.last15mAt >= 15 * 60_000) {
+      expiryWarnState.last15mAt = now;
+      showUsageExpiryModal({
+        title: '⚠️ เหลือเวลาใช้งานไม่ถึง 1 ชั่วโมง!',
+        body: `เวลาใช้งานของคุณ${formatUsageRemainingTh(remMs)} (หมดอายุ ${new Date(activeUsageExpiresAt).toLocaleString('th-TH')}) กรุณาเติมยอดการใช้งาน หรือระวังการเปิด Order ค้างไว้ (ระบบจะปิดออเดอร์ทั้งหมดอัตโนมัติเมื่อครบเวลา)`
+      });
+    }
+    return;
+  }
+  // เหลือไม่ถึง 1 วัน (24 ชม.): เตือนทุกๆ 4 ชม.
+  if (remMs <= 86_400_000) {
+    if (now - expiryWarnState.last4hAt >= 4 * 3_600_000) {
+      expiryWarnState.last4hAt = now;
+      showUsageExpiryModal({
+        title: '⚠️ เวลาใช้งานเหลือไม่ถึง 1 วัน',
+        body: `เวลาใช้งานของคุณ${formatUsageRemainingTh(remMs)} (หมดอายุ ${new Date(activeUsageExpiresAt).toLocaleString('th-TH')}) กรุณาเติมยอดการใช้งาน หรือระวังการเปิด Order ค้างไว้`
+      });
+    }
+  }
+}
 
 function renderCloudAuthState(cs) {
   currentCloudState = cs || null;
@@ -2941,6 +3077,27 @@ function renderCloudAuthState(cs) {
     lastPrivilegedPoolSig = '';
   }
   const gateScreen = $('auth-gate-screen');
+  activeUsageLoggedIn = Boolean(cs?.loggedIn);
+  activeUsagePrivileged = Boolean(cs?.isPrivileged);
+  const nextExp = Number(cs?.telmentyExpiresAt || cs?.user?.telmentyExpiresAt || 0);
+  if (nextExp !== activeUsageExpiresAt) {
+    activeUsageExpiresAt = nextExp;
+    expiryWarnState = { last4hAt: 0, last15mAt: 0, final1mShown: false, logoutSent: false };
+  }
+  const gateAlert = $('gate-expiry-alert');
+  if (gateAlert) {
+    const reason = String(cs?.revokedReason || '').trim();
+    if (!cs?.loggedIn && reason) {
+      gateAlert.textContent = `⛔ ${reason}`;
+      gateAlert.classList.remove('hidden');
+    } else if (cs?.loggedIn) {
+      gateAlert.classList.add('hidden');
+    }
+  }
+  tickUsageExpiryMonitor();
+  if (!usageExpiryTicker) {
+    usageExpiryTicker = setInterval(tickUsageExpiryMonitor, 1000);
+  }
   const mainWs = $('main-app-workspace');
   const gateLoginStep = $('gate-step-login');
   const gateKeyStep = $('gate-step-key');
@@ -2949,15 +3106,31 @@ function renderCloudAuthState(cs) {
   const gateLocalChk = $('chk-gate-local-worker');
   const localKeyBadge = $('badge-active-key');
 
-  const unlocked = Boolean(cs?.loggedIn && cs?.unlocked);
+  const canEnterApp = Boolean(cs?.loggedIn);
+  const chatUnlocked = Boolean(cs?.loggedIn && (cs?.chatUnlocked ?? cs?.unlocked));
   if (gateScreen && mainWs) {
-    if (unlocked) {
+    if (canEnterApp) {
       gateScreen.classList.add('hidden');
       mainWs.classList.remove('hidden');
     } else {
       gateScreen.classList.remove('hidden');
       mainWs.classList.add('hidden');
     }
+  }
+  const chatGateBanner = $('chat-key-gate-banner');
+  const chatInputEl = $('chat-input');
+  const btnSendChatEl = $('btn-send-chat');
+  if (chatGateBanner) {
+    const lockChat = Boolean(cs?.loggedIn && !chatUnlocked);
+    chatGateBanner.classList.toggle('hidden', !lockChat);
+    chatGateBanner.style.display = lockChat ? 'flex' : 'none';
+    if (chatInputEl) {
+      chatInputEl.disabled = lockChat;
+      chatInputEl.placeholder = lockChat
+        ? '🔒 กรุณาเพิ่ม API Key ส่วนตัวเพื่อใช้งาน Telmenty Agentic AI Chat (ระบบเทรดอัตโนมัติใช้งานได้ทันที)'
+        : 'วางภาพด้วย Ctrl+V หรือพิมพ์คำสั่งได้เลย... Enter เพื่อส่ง / Shift+Enter ขึ้นบรรทัดใหม่';
+    }
+    if (btnSendChatEl) btnSendChatEl.disabled = lockChat;
   }
   if (gateSrv && cs?.serverUrl && document.activeElement !== gateSrv) {
     gateSrv.value = cs.serverUrl;
@@ -2969,9 +3142,9 @@ function renderCloudAuthState(cs) {
       gateKeyStep.classList.add('hidden');
     } else {
       gateLoginStep.classList.add('hidden');
-      gateKeyStep.classList.remove('hidden');
+      gateKeyStep.classList.add('hidden');
       if (gateUserBadge) {
-        gateUserBadge.textContent = `${cs.user?.username || 'User'} • ขั้นตอนที่ 2: กรุณาใส่ 1 API Key`;
+        gateUserBadge.textContent = `${cs.user?.username || 'User'} • เข้าสู่ระบบแล้ว`;
       }
     }
   }
@@ -3023,13 +3196,23 @@ function renderCloudAuthState(cs) {
   if (badge) {
     badge.textContent = cs.unlocked
       ? (cs.isPrivileged ? `Admin: ${cs.user?.username}` : 'AI Pool: Connected')
-      : 'Cloud: Need 1 Key';
-    badge.className = `badge ${cs.unlocked ? 'badge-ok' : 'badge-warn'}`;
+      : 'Trading Pool: Ready';
+    badge.className = `badge ${cs.unlocked ? 'badge-ok' : 'badge-ok'}`;
   }
   if (summaryEl) {
     summaryEl.textContent = cs.isPrivileged
       ? `${cs.user?.username} (${cs.role}) • Pool Unlocked`
-      : `${cs.user?.username} • ${cs.unlocked ? 'AI Pool Ready' : 'กรุณาใส่ Key อย่างน้อย 1 Key'}`;
+      : `${cs.user?.username} • ${cs.unlocked ? 'Trading + Agentic Chat Ready' : 'เทรดอัตโนมัติพร้อมใช้ (ใส่ Key เพิ่มเพื่อเปิด Agentic Chat)'}`;
+  }
+  const btnChatOpenTrading = $('btn-chat-open-trading');
+  if (btnChatOpenTrading && !btnChatOpenTrading.dataset.bound) {
+    btnChatOpenTrading.dataset.bound = '1';
+    btnChatOpenTrading.addEventListener('click', () => $('btn-toolbar-trading')?.click());
+  }
+  const btnChatOpenCloudKey = $('btn-chat-open-cloud-key');
+  if (btnChatOpenCloudKey && !btnChatOpenCloudKey.dataset.bound) {
+    btnChatOpenCloudKey.dataset.bound = '1';
+    btnChatOpenCloudKey.addEventListener('click', () => $('btn-cloud-auth')?.click());
   }
   if (adminTelEl) {
     if (cs.isPrivileged && cs.lastProxyTelemetry) {
@@ -3077,6 +3260,18 @@ function renderCloudAuthState(cs) {
 }
 
 function initCloudAuthUi() {
+  $('btn-expiry-warn-ok')?.addEventListener('click', () => {
+    $('modal-expiry-warning')?.classList.add('hidden');
+  });
+  api.onCloudAccountExpired?.((info) => {
+    const gateAlert = $('gate-expiry-alert');
+    const msg = info?.message || 'เวลาใช้งานของคุณหมดอายุแล้ว กรุณาเติมยอดการใช้งาน';
+    if (gateAlert) {
+      gateAlert.textContent = `⛔ ${msg}`;
+      gateAlert.classList.remove('hidden');
+    }
+    showToast(msg);
+  });
   const modal = $('modal-cloud-auth');
   $('btn-cloud-auth')?.addEventListener('click', async () => {
     modal?.classList.remove('hidden');
@@ -3098,7 +3293,13 @@ function initCloudAuthUi() {
         renderCloudAuthState(res.state);
         showToast('เข้าสู่ระบบผ่านเว็บ Telment สำเร็จ!');
       } else {
-        showToast(res?.error || 'Login ผ่านเว็บไม่สำเร็จ');
+        const errMsg = res?.error || 'Login ผ่านเว็บไม่สำเร็จ';
+        const gateAlert = $('gate-expiry-alert');
+        if (gateAlert) {
+          gateAlert.textContent = `⛔ ${errMsg}`;
+          gateAlert.classList.remove('hidden');
+        }
+        showToast(errMsg);
       }
     } finally {
       if (btn) btn.disabled = false;
@@ -3114,7 +3315,13 @@ function initCloudAuthUi() {
       renderCloudAuthState(res.state);
       showToast('เข้าสู่ระบบ Telment Cloud สำเร็จ');
     } else {
-      showToast(res?.error || 'Login ไม่สำเร็จ');
+      const errMsg = res?.error || 'Login ไม่สำเร็จ';
+      const gateAlert = $('gate-expiry-alert');
+      if (gateAlert) {
+        gateAlert.textContent = `⛔ ${errMsg}`;
+        gateAlert.classList.remove('hidden');
+      }
+      showToast(errMsg);
     }
   });
   $('btn-gate-logout')?.addEventListener('click', async () => {
@@ -3151,7 +3358,13 @@ function initCloudAuthUi() {
         renderCloudAuthState(res.state);
         showToast('เข้าสู่ระบบผ่านเว็บ Telment สำเร็จ!');
       } else {
-        showToast(res?.error || 'Login ผ่านเว็บไม่สำเร็จ');
+        const errMsg = res?.error || 'Login ผ่านเว็บไม่สำเร็จ';
+        const gateAlert = $('gate-expiry-alert');
+        if (gateAlert) {
+          gateAlert.textContent = `⛔ ${errMsg}`;
+          gateAlert.classList.remove('hidden');
+        }
+        showToast(errMsg);
       }
     } finally {
       if (btn) btn.disabled = false;
@@ -3167,7 +3380,13 @@ function initCloudAuthUi() {
       renderCloudAuthState(res.state);
       showToast('เข้าสู่ระบบ Telment Cloud สำเร็จ');
     } else {
-      showToast(res?.error || 'Login ไม่สำเร็จ');
+      const errMsg = res?.error || 'Login ไม่สำเร็จ';
+      const gateAlert = $('gate-expiry-alert');
+      if (gateAlert) {
+        gateAlert.textContent = `⛔ ${errMsg}`;
+        gateAlert.classList.remove('hidden');
+      }
+      showToast(errMsg);
     }
   });
   $('btn-cloud-logout')?.addEventListener('click', async () => {

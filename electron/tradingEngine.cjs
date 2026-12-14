@@ -16,7 +16,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
-const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
+const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
 const {
   DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
   normalizeSlSettings: normalizeOrderManagerSlSettings,
@@ -464,9 +464,8 @@ const TRADING_PLANS = {
  */
 function computePositionUnits(marketId = 'XAUUSD', lot = 0.01, isCent = false) {
   const safeLot = Math.max(0.01, Number(lot || 0.01));
-  const usdPerPointPerLot = marketId === 'USDJPY'
-    ? 650
-    : (marketId === 'EURUSD' || marketId === 'GBPUSD' ? 100_000 : (marketId === 'BTCUSD' ? 1 : 100));
+  // ใช้ getValuePerLotPerPoint() กลางเพื่อให้ทุกคู่เงินรวมถึง AUDUSD (100,000) คำนวณ PnL ตรงกับตลาดจริง (15 ธ.ค. 2026 max-nakorn)
+  const usdPerPointPerLot = getValuePerLotPerPoint(marketId);
   // บัญชี Cent (Exness USC): 1 Cent Lot = 0.01 Standard Lot, ผลลัพธ์เป็นหน่วย USC (100 USC = 1 USD)
   const units = isCent ? safeLot * (usdPerPointPerLot * 0.1) : safeLot * usdPerPointPerLot;
   return Number(units.toFixed(4));
@@ -1513,7 +1512,9 @@ const STRATEGY_MODE_M1_ENGULF_BOUNCE = 'M1_ENGULF_BOUNCE';
 const M1_ENGULF_BOUNCE_PLAN_ID = 'M1_ENGULF_BOUNCE';
 const M1_ENGULF_BOUNCE_CONFIG = Object.freeze({
   candleMs: 60_000,
-  setupMaxAgeBars: 3, // อายุ Setup รอเด้งสูงสุด 3 แท่ง M1 (3 นาที)
+  // ขยายอายุ Setup จาก 3 เป็น 5 แท่ง M1 เพื่อไม่ให้ Setup หมดอายุก่อนราคาเด้งถึงจุดเข้า (14 ธ.ค. 2026 max-nakorn)
+  // setupMaxAgeBars: 3,
+  setupMaxAgeBars: 5,
   noMoneyCooldownMs: 60_000, // พัก 60 วิหาก MT5 แจ้ง No money เพื่อไม่ให้ spam log
   errorCooldownMs: 15_000,
   slModifyCooldownMs: 3_000,
@@ -1552,7 +1553,9 @@ function detectM1TwoCandleEngulfSetup(m1Candles = [], options = {}) {
   const body1 = Math.abs(prev1.close - prev1.open);
   const body2 = Math.abs(prev2.close - prev2.open);
   const minBody = Math.max(Number(options.minBody || 0), 1e-9);
-  if (!(body1 >= minBody && body2 > body1)) return null;
+  // กันแท่งจิ๋วที่เนื้อเทียนเล็กกว่า 1.5x Spread (ลดการเปิดไม้กิน Spread ฟรีใน AUDUSD / USDJPY) (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const minEngulfBody = Math.max(minBody, Number(options.minEngulfBody || 0));
+  if (!(body1 >= minBody && body2 >= body1 && body2 >= minEngulfBody)) return null;
 
   const prev1Red = prev1.close < prev1.open;
   const prev1Green = prev1.close > prev1.open;
@@ -1564,7 +1567,9 @@ function detectM1TwoCandleEngulfSetup(m1Candles = [], options = {}) {
     return {
       side: 'SELL',
       setupKey: prev2.openMs,
-      triggerPrice: Math.max(prev1.high, prev2.high),
+      // ใช้จุดสูงสุดระหว่าง High แท่งแรกกับราคาปิดแท่งกิน (แทนยอดไส้บนสุด prev2.high ที่ราคาไม่ค่อยกลับไปแตะจน HOLD ตลอด) (14 ธ.ค. 2026 max-nakorn)
+      // triggerPrice: Math.max(prev1.high, prev2.high),
+      triggerPrice: Math.max(prev1.high, prev2.close),
       invalidatePrice: Math.min(prev1.low, prev2.low),
       prev1: { openMs: prev1.openMs, open: prev1.open, high: prev1.high, low: prev1.low, close: prev1.close },
       prev2: { openMs: prev2.openMs, open: prev2.open, high: prev2.high, low: prev2.low, close: prev2.close },
@@ -1577,7 +1582,9 @@ function detectM1TwoCandleEngulfSetup(m1Candles = [], options = {}) {
     return {
       side: 'BUY',
       setupKey: prev2.openMs,
-      triggerPrice: Math.min(prev1.low, prev2.low),
+      // ใช้จุดต่ำสุดระหว่าง Low แท่งแรกกับราคาปิดแท่งกิน เพื่อไม่ให้รอไส้ล่างสุดจนพลาดจังหวะเข้า (14 ธ.ค. 2026 max-nakorn)
+      // triggerPrice: Math.min(prev1.low, prev2.low),
+      triggerPrice: Math.min(prev1.low, prev2.close),
       invalidatePrice: Math.max(prev1.high, prev2.high),
       prev1: { openMs: prev1.openMs, open: prev1.open, high: prev1.high, low: prev1.low, close: prev1.close },
       prev2: { openMs: prev2.openMs, open: prev2.open, high: prev2.high, low: prev2.low, close: prev2.close },
@@ -1608,7 +1615,9 @@ function evaluateM1EngulfBounceSignal({ candles = [], livePrice = 0, brokerCap =
   const liveCandle = sorted[sorted.length - 1];
   const px = Number(livePrice) > 0 ? Number(livePrice) : liveCandle.close;
   const minBody = Math.max(Math.pow(10, -Math.max(0, Number(decimals || 2))), Number(brokerCap?.point || 0));
-  const detected = detectM1TwoCandleEngulfSetup(sorted, { minBody, setupMaxAgeBars });
+  const spread = Math.max(0, Number(brokerCap?.spread || 0));
+  const minEngulfBody = spread > 0 ? spread * 1.5 : minBody;
+  const detected = detectM1TwoCandleEngulfSetup(sorted, { minBody, minEngulfBody, setupMaxAgeBars });
   const tradedKey = Number(lastTradedSetupKey || 0);
 
   // เลือก Setup ที่ใช้งานอยู่: ถ้ามี Setup ใหม่ที่ยังไม่เคยเทรด ให้แทนที่ของเดิมทันที
@@ -1728,14 +1737,16 @@ function evaluateM1EngulfBounceSignal({ candles = [], livePrice = 0, brokerCap =
 /**
  * คำนวณ Initial SL ตอนเปิดไม้ตามสูตร Order Manager อิงเส้นราคา (ไม่ตั้ง Hard TP — ใช้ Trailing SL ปิด Order)
  */
-function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSettings = null, decimals = 2 } = {}) {
+function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSettings = null, decimals = 2, atrM1 = 0 } = {}) {
   const px = Number(entryPrice || 0);
   if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return null;
   const cfg = normalizeOrderManagerSlSettings(slSettings, marketId);
   const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
   const spread = Math.max(0, Number(brokerCap?.spread || 0));
   const minStop = Math.max(0, Number(brokerCap?.minStopDist || 0));
-  const slDist = Math.max(cfg.trailDistance, minStop + spread, Math.pow(10, -digits) * 10);
+  // Dynamic ATR SL (15 ธ.ค. 2026 ผู้ใช้สั่ง): ขยาย SL อัตโนมัติตาม 2.2x ATR_M1 เมื่อตลาดผันผวนแรง (กันไส้เทียนกวาด SL ใน 9-30 วิ)
+  const atrFloor = Number(atrM1) > 0 ? Number(atrM1) * 2.2 : 0;
+  const slDist = Math.max(cfg.trailDistance, atrFloor, minStop + spread, Math.pow(10, -digits) * 10);
   const stopLoss = side === 'BUY'
     ? Number((px - slDist).toFixed(digits))
     : Number((px + slDist).toFixed(digits));
@@ -4249,8 +4260,33 @@ async function fetchGoogleNewsHeadlines(query) {
   }
 }
 
+const MARKET_NEWS_CURRENCIES = {
+  XAUUSD: ['USD'],
+  EURUSD: ['EUR', 'USD'],
+  GBPUSD: ['GBP', 'USD'],
+  USDJPY: ['USD', 'JPY'],
+  AUDUSD: ['AUD', 'USD'],
+  BTCUSD: ['USD']
+};
+
 /**
- * ดึงปฏิทินข่าวเศรษฐกิจแรงสูง (Economic Calendar: NFP, CPI, FOMC) เพื่อป้องกันพอร์ตแตกช่วงข่าวแดง (5 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ * แปลงรหัสตลาด (เช่น XAUUSD, EURUSD, AUDUSD) เป็นรหัสสกุลเงินที่มีผลกระทบทางข่าวเศรษฐกิจ (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function getMarketNewsCurrencies(marketId) {
+  const sym = String(marketId || '').trim().toUpperCase();
+  if (MARKET_NEWS_CURRENCIES[sym]) return MARKET_NEWS_CURRENCIES[sym];
+  if (sym.startsWith('XAU') || sym.startsWith('XAG') || sym.startsWith('BTC')) return ['USD'];
+  if (/^[A-Z]{6}$/.test(sym)) {
+    const base = sym.slice(0, 3);
+    const quote = sym.slice(3, 6);
+    return base === quote ? [base] : [base, quote];
+  }
+  return ['USD'];
+}
+
+/**
+ * ดึงปฏิทินข่าวเศรษฐกิจแรงสูงและปานกลาง (Economic Calendar: NFP, CPI, FOMC, BoJ, RBA, ECB) รายสัปดาห์
+ * อัปเดต: รองรับ High + Medium และขยายสกุลเงิน AUD/CAD/CHF/NZD เพื่อให้การ์ดแต่ละคู่แสดงข่าววันนี้ได้ครบ (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
  */
 async function fetchEconomicCalendarEvents() {
   const controller = new AbortController();
@@ -4261,14 +4297,24 @@ async function fetchEconomicCalendarEvents() {
     const data = await res.json();
     if (!Array.isArray(data)) return [];
     return data
-      .filter((ev) => ev && String(ev.impact || '').toLowerCase() === 'high' && /^(USD|EUR|GBP|JPY)$/i.test(String(ev.country || '')))
-      .map((ev) => ({
-        title: String(ev.title || ''),
-        country: String(ev.country || ''),
-        impact: 'High',
-        dateIso: String(ev.date || ''),
-        timeMs: Date.parse(String(ev.date || ''))
-      }))
+      .filter((ev) => {
+        if (!ev) return false;
+        const imp = String(ev.impact || '').toLowerCase();
+        const ccy = String(ev.country || '').trim().toUpperCase();
+        return (imp === 'high' || imp === 'medium') && /^(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD)$/.test(ccy);
+      })
+      .map((ev) => {
+        const impRaw = String(ev.impact || '').toLowerCase();
+        return {
+          title: String(ev.title || ''),
+          country: String(ev.country || '').trim().toUpperCase(),
+          impact: impRaw === 'high' ? 'High' : 'Medium',
+          forecast: String(ev.forecast || ''),
+          previous: String(ev.previous || ''),
+          dateIso: String(ev.date || ''),
+          timeMs: Date.parse(String(ev.date || ''))
+        };
+      })
       .filter((ev) => Number.isFinite(ev.timeMs) && ev.title);
   } catch {
     return [];
@@ -4278,31 +4324,74 @@ async function fetchEconomicCalendarEvents() {
 }
 
 /**
- * ตรวจสอบว่าขณะนี้อยู่ในช่วงข่าวเศรษฐกิจแรงสูง (±30 นาที) หรือช่วง Non-Farm Payrolls วันศุกร์แรกของเดือน (19:00–22:15 ICT)
+ * ตรวจสอบข่าวเศรษฐกิจที่มีผลต่อตลาดวันนี้ (ตามเวลาไทย ICT) และเช็กช่วงงดออกไม้ข่าวแดง (±30 นาที)
+ * หากระบุ marketId จะกรองเฉพาะสกุลเงินของคู่นั้น (เช่น XAUUSD -> USD, AUDUSD -> AUD/USD) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
-function evaluateEconomicCalendarLock(events = [], nowMs = Date.now()) {
+function evaluateEconomicCalendarLock(events = [], nowMs = Date.now(), marketId = null) {
   const ict = new Date(nowMs + 7 * 3600_000);
+  const ictDateKey = `${ict.getUTCFullYear()}-${String(ict.getUTCMonth() + 1).padStart(2, '0')}-${String(ict.getUTCDate()).padStart(2, '0')}`;
   const isFriday = ict.getUTCDay() === 5;
   const isFirstWeek = ict.getUTCDate() <= 7;
   const ictMinutes = ict.getUTCHours() * 60 + ict.getUTCMinutes();
-  const inBuiltinNfp = isFriday && isFirstWeek && ictMinutes >= (19 * 60) && ictMinutes <= (22 * 60 + 15);
+  const currencies = marketId ? getMarketNewsCurrencies(marketId) : null;
+  const hasUsd = !currencies || currencies.includes('USD');
+  const inBuiltinNfp = hasUsd && isFriday && isFirstWeek && ictMinutes >= (19 * 60) && ictMinutes <= (22 * 60 + 15);
 
-  const nearby = (Array.isArray(events) ? events : []).filter((ev) => {
+  const scoped = (Array.isArray(events) ? events : []).filter((ev) => {
+    if (!ev || !Number.isFinite(Number(ev.timeMs))) return false;
+    if (!currencies) return true;
+    return currencies.includes(String(ev.country || '').trim().toUpperCase());
+  });
+
+  const formatEv = (ev) => {
+    const evIct = new Date(Number(ev.timeMs) + 7 * 3600_000);
+    const timeIct = `${String(evIct.getUTCHours()).padStart(2, '0')}:${String(evIct.getUTCMinutes()).padStart(2, '0')}`;
+    const diffMin = Math.round((Number(ev.timeMs) - nowMs) / 60_000);
+    return {
+      title: String(ev.title || ''),
+      country: String(ev.country || ''),
+      impact: ev.impact === 'Medium' ? 'Medium' : 'High',
+      forecast: String(ev.forecast || ''),
+      previous: String(ev.previous || ''),
+      timeMs: Number(ev.timeMs),
+      timeIct,
+      diffMin
+    };
+  };
+
+  const todayEvents = scoped
+    .filter((ev) => {
+      const evIct = new Date(Number(ev.timeMs) + 7 * 3600_000);
+      const key = `${evIct.getUTCFullYear()}-${String(evIct.getUTCMonth() + 1).padStart(2, '0')}-${String(evIct.getUTCDate()).padStart(2, '0')}`;
+      return key === ictDateKey;
+    })
+    .sort((a, b) => a.timeMs - b.timeMs)
+    .map(formatEv);
+
+  const nearbyHigh = scoped.filter((ev) => {
+    if (String(ev.impact || '').toLowerCase() !== 'high') return false;
     const diffMin = (ev.timeMs - nowMs) / 60_000;
     return diffMin >= -30 && diffMin <= 30;
   });
-  const upcoming = (Array.isArray(events) ? events : [])
-    .filter((ev) => ev.timeMs >= nowMs - 30 * 60_000 && ev.timeMs <= nowMs + 12 * 3600_000)
+  const upcoming = scoped
+    .filter((ev) => ev.timeMs >= nowMs - 30 * 60_000 && ev.timeMs <= nowMs + 18 * 3600_000)
     .sort((a, b) => a.timeMs - b.timeMs)
-    .slice(0, 5);
+    .slice(0, 8)
+    .map(formatEv);
+  const nextEvent = upcoming[0] || todayEvents.find((ev) => ev.diffMin >= -30) || todayEvents[0] || null;
 
-  if (nearby.length > 0) {
-    const ev = nearby[0];
+  if (nearbyHigh.length > 0) {
+    const ev = formatEv(nearbyHigh[0]);
     return {
       locked: true,
       activeEvent: `${ev.country}: ${ev.title}`,
-      reason: `งดออกไม้ช่วงข่าวแดง (${ev.country}: ${ev.title} ±30 นาที)`,
-      upcomingEvents: upcoming
+      reason: `งดออกไม้ช่วงข่าวแดง (${ev.country}: ${ev.title} ${ev.timeIct} น. ±30 นาที)`,
+      currencies: currencies || ['ALL'],
+      upcomingEvents: upcoming,
+      todayEvents,
+      nextEvent,
+      highCountToday: todayEvents.filter((e) => e.impact === 'High').length,
+      mediumCountToday: todayEvents.filter((e) => e.impact === 'Medium').length
     };
   }
   if (inBuiltinNfp) {
@@ -4310,10 +4399,25 @@ function evaluateEconomicCalendarLock(events = [], nowMs = Date.now()) {
       locked: true,
       activeEvent: 'USD: Non-Farm Payrolls (NFP Window)',
       reason: 'งดออกไม้ช่วงข่าว Non-Farm Payrolls (ศุกร์แรกของเดือน 19:00–22:15 ICT)',
-      upcomingEvents: upcoming
+      currencies: currencies || ['ALL'],
+      upcomingEvents: upcoming,
+      todayEvents,
+      nextEvent,
+      highCountToday: todayEvents.filter((e) => e.impact === 'High').length + 1,
+      mediumCountToday: todayEvents.filter((e) => e.impact === 'Medium').length
     };
   }
-  return { locked: false, activeEvent: '', reason: '', upcomingEvents: upcoming };
+  return {
+    locked: false,
+    activeEvent: '',
+    reason: '',
+    currencies: currencies || ['ALL'],
+    upcomingEvents: upcoming,
+    todayEvents,
+    nextEvent,
+    highCountToday: todayEvents.filter((e) => e.impact === 'High').length,
+    mediumCountToday: todayEvents.filter((e) => e.impact === 'Medium').length
+  };
 }
 
 function normalizeEnabledMarkets(raw) {
@@ -4399,6 +4503,7 @@ class AutoTradingEngine {
     this.yesterdayCache = {};
     this.historyCandles = {};
     this.runtimeCandles = {};
+    this.m1SlCooldownUntil = {};
     this.lastYesterdayRefreshAt = 0;
     this.lastLedgerSaveAt = 0;
     this.lastScanLogAt = 0;
@@ -4753,6 +4858,24 @@ class AutoTradingEngine {
   }
 
   /**
+   * ดึงปฏิทินข่าวเศรษฐกิจรายสัปดาห์แบบ Non-Blocking ทุก 30 นาที (ใช้ร่วมกันทุกโหมด) (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
+  refreshEconomicCalendarIfNeeded() {
+    if (!this.calendarCache || (Date.now() - Number(this.calendarCache.at || 0)) >= 1_800_000) {
+      if (!this.calendarInFlight) {
+        this.calendarInFlight = true;
+        fetchEconomicCalendarEvents()
+          .then((evs) => {
+            this.calendarCache = { at: Date.now(), events: evs };
+            this.emitState();
+          })
+          .catch(() => {})
+          .finally(() => { this.calendarInFlight = false; });
+      }
+    }
+  }
+
+  /**
    * คำนวณรอบเวลาสแกนที่เหมาะสม (1 วินาทีสำหรับ MT5_LOCAL และ >= 5 วินาทีสำหรับ PAPER เพื่อกัน Yahoo 429) (2 ธ.ค. ผู้ใช้สั่ง)
    */
   resolveEffectiveScanIntervalMs() {
@@ -4925,8 +5048,22 @@ class AutoTradingEngine {
       reasons,
       openedAt: closed.openedAt || new Date(openedMs).toISOString(),
       closedAt: closed.closedAt || new Date(closedMs).toISOString(),
-      durationSec: Math.max(0, Math.round((closedMs - openedMs) / 1000))
+      durationSec: Math.max(0, Math.round((closedMs - openedMs) / 1000)),
+      // Telemetry เชิงลึกระหว่างถือไม้ (ตาราง agent_trade_orders) สำหรับวิเคราะห์และลดการโดน SL บ่อย (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+      mfePoints: Number(closed.mfePoints || 0),
+      maePoints: Number(closed.maePoints || 0),
+      atrM1AtEntry: Number(closed.atrM1AtEntry ?? closed.atr14 ?? 0),
+      spreadAtEntry: Number(closed.spreadAtEntry || 0),
+      htfTrendM5: String(closed.htfTrendM5 || 'SIDEWAY'),
+      slTrailCount: Number(closed.slTrailCount || 0),
+      beReached: Boolean(closed.breakEvenActivated || closed.beReached)
     };
+
+    // หลังโดน SL ขาดทุน ให้พักคู่เงินนั้น 3 นาที (180s) ป้องกันยิงไม้ใหม่ซ้ำเข้าแท่งเดิมทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (pnlUsd < 0 && /SL|STOP_LOSS|STOP_OUT/i.test(String(closed.closeReason || ''))) {
+      if (!this.m1SlCooldownUntil) this.m1SlCooldownUntil = {};
+      this.m1SlCooldownUntil[marketId] = Date.now() + 180_000;
+    }
 
     if (typeof this.pushCloudTradeOrder === 'function') {
       Promise.resolve(this.pushCloudTradeOrder(entry)).catch(() => {});
@@ -5515,6 +5652,12 @@ class AutoTradingEngine {
         if (Number(liveMt5.sl) > 0) pos.stopLoss = Number(liveMt5.sl);
       }
 
+      // เก็บสถิติ MFE (กำไรสูงสุดที่เคยไปถึง) และ MAE (ติดลบสูงสุดที่เคยลาก) แบบเรียลไทม์ทุก Scan (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const favDist = pos.side === 'BUY' ? Math.max(0, price - Number(pos.entryPrice || 0)) : Math.max(0, Number(pos.entryPrice || 0) - price);
+      const advDist = pos.side === 'BUY' ? Math.max(0, Number(pos.entryPrice || 0) - price) : Math.max(0, price - Number(pos.entryPrice || 0));
+      pos.mfePoints = Math.max(Number(pos.mfePoints || 0), Number(favDist.toFixed(spec.decimals + 1)));
+      pos.maePoints = Math.max(Number(pos.maePoints || 0), Number(advDist.toFixed(spec.decimals + 1)));
+
       // คำนวณและเลื่อน SL อัตโนมัติทุก Scan (สูตร Order Manager อิงเส้นราคา: กันทุน → ล็อกกำไรขยับตามเรื่อยๆ)
       const trail = computeM1OrderManagerTrailingSl({
         pos,
@@ -5532,6 +5675,7 @@ class AutoTradingEngine {
               .catch((e) => ({ ok: false, error: e?.message || 'Modify SL failed' }));
             if (modRes?.ok) {
               pos.stopLoss = Number(modRes.sl || trail.newSl);
+              pos.slTrailCount = Number(pos.slTrailCount || 0) + 1;
               if (trail.isBreakEven) pos.breakEvenActivated = true;
               if (trail.isLockProfit) pos.trailingActivated = true;
               this.pushActivity(
@@ -5545,6 +5689,7 @@ class AutoTradingEngine {
           }
         } else {
           pos.stopLoss = trail.newSl;
+          pos.slTrailCount = Number(pos.slTrailCount || 0) + 1;
           if (trail.isBreakEven) pos.breakEvenActivated = true;
           if (trail.isLockProfit) pos.trailingActivated = true;
           this.pushActivity(
@@ -5590,13 +5735,18 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
+    const atr14 = calcATR(candles.slice(-30), 14);
+    const closes = candles.slice(-60).map((c) => Number(c.close));
+    const rsi14 = calcRSI(closes.slice(-30), 14);
+    const ema20Now = closes.length >= 20 ? closes.slice(-20).reduce((a, b) => a + b, 0) / 20 : price;
+    const ema50Now = closes.length >= 50 ? closes.slice(-50).reduce((a, b) => a + b, 0) / 50 : ema20Now;
+    const trendGap = atr14 > 0 ? (ema20Now - ema50Now) / atr14 : 0;
+    const htfTrendM5 = trendGap >= 0.45 ? 'UP' : (trendGap <= -0.45 ? 'DOWN' : 'SIDEWAY');
+
     const previewSl = m1Eval.signal !== 'HOLD'
-      ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals })
+      ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals, atrM1: atr14 })
       : null;
 
-    const atr14 = calcATR(candles.slice(-30), 14);
-    const closes = candles.slice(-30).map((c) => Number(c.close));
-    const rsi14 = calcRSI(closes, 14);
     const highs = candles.slice(-20).map((c) => Number(c.high));
     const lows = candles.slice(-20).map((c) => Number(c.low));
     const supportLevel = lows.length ? Number(Math.min(...lows).toFixed(spec.decimals)) : price;
@@ -5610,12 +5760,27 @@ class AutoTradingEngine {
       m1Eval.reason,
       `SL อิงเส้นราคา: Trail ${slSettings.trailDistance} | Lock ≥ ${slSettings.minLockProfit} | BE +${slSettings.breakEvenPips} pip`
     ];
-    this.ledger.latestAnalyses[marketId] = {
+    // คำนวณ Session Context (🌐 โซนเวลา / 📅 สรุปเมื่อวาน / 🧠 จิตวิทยาตลาด) + ปฏิทินข่าวรายคู่ + AI Analyst Cache (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    this.refreshEconomicCalendarIfNeeded();
+    const marketNews = evaluateEconomicCalendarLock(this.calendarCache?.events || [], nowMs, marketId);
+    const sessionContext = detectMarketSessionContext(candles, rsi14, m1Eval.zoneStatus || 'MID_RANGE', 'NEUTRAL', new Date(nowMs));
+    const aiRefreshMs = 90_000;
+    const aiCached = this.aiCache?.[marketId];
+    const aiData = aiCached?.data || null;
+    const aiTtlSec = aiCached?.nextAt ? Math.max(0, Math.round((aiCached.nextAt - nowMs) / 1000)) : Math.round(aiRefreshMs / 1000);
+    if (aiData?.reasonTh) {
+      reasons.unshift(`AI (${aiData.modelUsed || 'LLM'}): ${aiData.reasonTh}`);
+    }
+
+    const analysisSnapshot = {
       ...(this.ledger.latestAnalyses[marketId] || {}),
       marketId,
       price,
       atr14: Number(atr14.toFixed(spec.decimals + 2)),
       rsi14: Number(rsi14.toFixed(1)),
+      ema20: Number(ema20Now.toFixed(spec.decimals)),
+      ema50: Number(ema50Now.toFixed(spec.decimals)),
+      htfTrendM5,
       supportLevel,
       resistanceLevel,
       compositeScore: m1Eval.score,
@@ -5626,10 +5791,41 @@ class AutoTradingEngine {
       confirmedSignal: m1Eval.signal,
       activePlan: M1_ENGULF_BOUNCE_PLAN_ID,
       zoneStatus: m1Eval.zoneStatus || 'M1_SCAN_WAIT',
+      sessionContext,
+      marketNews,
+      aiAnalysis: aiData,
+      aiTtlSec,
       reasons,
       disabledByUser: !isMarketEnabled,
       updatedAt: new Date().toISOString()
     };
+    this.ledger.latestAnalyses[marketId] = analysisSnapshot;
+
+    // เรียก AI Analyst เบื้องหลังทุก 90 วินาที (Non-blocking + ใช้ D1 ai_analysis_cache กลาง) เพื่อให้การ์ดแสดงข้อมูล AI ครบทุกคู่
+    if (this.askAiAnalyst && isMarketEnabled && (!aiCached || (nowMs - Number(aiCached.at || 0)) >= aiRefreshMs) && !this.aiInFlight?.[marketId]) {
+      if (!this.aiInFlight) this.aiInFlight = {};
+      this.aiInFlight[marketId] = true;
+      const balForAi = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
+      this.askAiAnalyst(analysisSnapshot, {
+        balance: balForAi,
+        currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
+        openPositionsCount: kept.length,
+        sameMarketCount: kept.filter((p) => p.marketId === marketId).length,
+        aiMemorySummary: this.getAiMemorySummary(marketId)
+      }).then((aiRes) => {
+        if (aiRes && aiRes.ok) {
+          const doneAt = Date.now();
+          this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + aiRefreshMs, ttlSec: Math.round(aiRefreshMs / 1000), data: aiRes };
+          if (this.ledger.latestAnalyses?.[marketId]) {
+            this.ledger.latestAnalyses[marketId].aiAnalysis = aiRes;
+            this.ledger.latestAnalyses[marketId].aiTtlSec = Math.round(aiRefreshMs / 1000);
+            this.emitState();
+          }
+        }
+      }).catch(() => {}).finally(() => {
+        if (this.aiInFlight) this.aiInFlight[marketId] = false;
+      });
+    }
     if (!this.ledger.activePlans || typeof this.ledger.activePlans !== 'object') this.ledger.activePlans = {};
     this.ledger.activePlans[marketId] = M1_ENGULF_BOUNCE_PLAN_ID;
 
@@ -5638,6 +5834,38 @@ class AutoTradingEngine {
     if (!isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
     if (nowMs < Number(this.m1NoMoneyUntil[marketId] || 0)) return;
     if ((nowMs - Number(this.m1ErrAt[marketId] || 0)) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+
+    // ด่านกันแพ้รัวๆ (15 ธ.ค. 2026 ผู้ใช้สั่ง):
+    // 3.0) ข่าวแดงเศรษฐกิจแรงสูง ±30 นาที (High Impact News Blackout)
+    if (marketNews?.locked) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'NEWS_BLACKOUT_HOLD';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(marketNews.reason);
+      this.pushActivity('NEWS_BLACKOUT_HOLD', marketId, marketNews.reason);
+      return;
+    }
+    // 3.1) SL Cooldown 3 นาทีหลังโดน SL ขาดทุน (กันยิงไม้ซ้ำเข้าแท่งเดิมภายในไม่กี่วินาที)
+    const slCdUntil = Number(this.m1SlCooldownUntil?.[marketId] || 0);
+    if (nowMs < slCdUntil) {
+      const remSec = Math.ceil((slCdUntil - nowMs) / 1000);
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_SL_COOLDOWN';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(`พักหลังโดน SL อีก ${remSec} วินาที (กันแพ้ซ้ำแท่งเดิม)`);
+      return;
+    }
+    // 3.2) เคารพสถานะ Quarantine ของสมอง AI ในช่วงเวลา ICT ปัจจุบัน (ตาราง agent_brain_buckets)
+    const sessionWin = get4HourSessionWindow([], nowMs).label;
+    const bKey = `${marketId}__${M1_ENGULF_BOUNCE_PLAN_ID}__${sessionWin}`;
+    const bRow = this.aiMemory?.buckets?.[bKey];
+    if (bRow?.quarantined && (!bRow.quarantinedUntil || Number(bRow.quarantinedUntil) > nowMs)) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_BRAIN_QUARANTINED';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(`สมอง AI กักกันช่วง ${sessionWin} ชั่วคราว (แพ้ติด ${bRow.consecutiveLosses || 0} ไม้)`);
+      return;
+    }
+    // 3.3) กรองไม่ให้สวนเทรนด์แรง (Strong Breakout Impulse Guard)
+    if ((htfTrendM5 === 'UP' && rsi14 >= 68 && m1Eval.signal === 'SELL') || (htfTrendM5 === 'DOWN' && rsi14 <= 32 && m1Eval.signal === 'BUY')) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_IMPULSE_FILTER';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้ามการสวนเทรนด์แรง (${htfTrendM5} • RSI ${rsi14.toFixed(1)})`);
+      return;
+    }
 
     const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
     const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
@@ -5694,6 +5922,12 @@ class AutoTradingEngine {
       score: m1Eval.score,
       probability: m1Eval.score,
       atr14,
+      atrM1AtEntry: Number(atr14.toFixed(spec.decimals + 2)),
+      spreadAtEntry: Number(brokerCap?.spread || 0),
+      htfTrendM5,
+      mfePoints: 0,
+      maePoints: 0,
+      slTrailCount: 0,
       zoneStatus: m1Eval.zoneStatus,
       strategyPrinciple: `${M1_ENGULF_BOUNCE_PLAN_ID} • ${m1Eval.reason}`,
       reasons,
@@ -6487,17 +6721,9 @@ class AutoTradingEngine {
           livePrice = Number(batchM.livePrice || candles[candles.length - 1]?.close || 0);
           feedSource = 'MT5_REALTIME';
         }
-        // ดึงปฏิทินข่าวเศรษฐกิจแรงสูง (NFP/CPI/FOMC) แบบ Non-Blocking ทุก 30 นาที (5 ธ.ค. 2026 ผู้ใช้สั่ง)
-        if (!this.calendarCache || (Date.now() - this.calendarCache.at) >= 1_800_000) {
-          if (!this.calendarInFlight) {
-            this.calendarInFlight = true;
-            fetchEconomicCalendarEvents()
-              .then((evs) => { this.calendarCache = { at: Date.now(), events: evs }; })
-              .catch(() => {})
-              .finally(() => { this.calendarInFlight = false; });
-          }
-        }
-        const calendarLock = evaluateEconomicCalendarLock(this.calendarCache?.events || []);
+        // ดึงปฏิทินข่าวเศรษฐกิจแรงสูงและปานกลางแบบ Non-Blocking ทุก 30 นาที
+        this.refreshEconomicCalendarIfNeeded();
+        const calendarLock = evaluateEconomicCalendarLock(this.calendarCache?.events || [], Date.now(), marketId);
 
         // ดึงข่าว Google News แบบ Non-Blocking เบื้องหลัง ไม่ให้ขวางรอบ Scan 3 วินาที (3 ธ.ค. 2026 ผู้ใช้สั่ง)
         const cachedNews = this.newsCache[marketId];
@@ -6610,6 +6836,7 @@ class AutoTradingEngine {
         this.ledger.activePlans[marketId] = analysis.activePlan || chosenPlan;
         analysis.todaySim = todaySim;
         analysis.feedSource = feedSource;
+        analysis.marketNews = calendarLock;
         if (analysis.sessionContext?.yesterdayBias && analysis.sessionContext.yesterdayBias !== 'UNKNOWN') {
           this.yesterdayCache[marketId] = {
             yesterdayBias: analysis.sessionContext.yesterdayBias,
@@ -7822,8 +8049,9 @@ class AutoTradingEngine {
       }
 
       // TP Cascade Close All (9 ธ.ค. 2026 ผู้ใช้สั่ง): หากมีไม้ที่ได้กำไรโดนปิดเพราะถึง TP แม้เพียง 1 ไม้ และผลรวมกำไรสุทธิทั้งพอร์ตเป็น + (> 0) ให้ปิด Order ที่เหลือทั้งหมดทันที
-      // โหมด AI Vision ล้วน / M5 Last-2m ปิด TP Cascade / Basket / Hedge Recovery ทั้งหมด (10 ธ.ค. 2026 ผู้ใช้สั่ง)
-      if (!mtfOnly && !aiVisionOnly && !m5Last2mOnly && this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
+      // โหมด M1_ENGULF_BOUNCE / AI Vision ล้วน / M5 Last-2m ปิด TP Cascade / Basket / Peak Trailing Close ทั้งหมด
+      // ป้องกัน XAUUSD พารวบปิด AUDUSD และ USDJPY ทิ้งตั้งแต่ยังติดลบ Spread (14 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+      if (!m1EngulfOnly && !mtfOnly && !aiVisionOnly && !m5Last2mOnly && this._tpCascadeTriggerMsg && (this.ledger.openPositions || []).length > 0) {
         const remainingUnrealized = (this.ledger.openPositions || []).reduce((sum, p) => {
           const hasMt5 = p.executionMode === 'MT5_LOCAL' && p.mt5Profit !== undefined && p.mt5Profit !== null && Number.isFinite(Number(p.mt5Profit));
           if (hasMt5) return sum + Number(p.mt5Profit);
@@ -7851,7 +8079,7 @@ class AutoTradingEngine {
         : Number(this.ledger.balanceUsd || 500);
       if (!this.basketPeakPnlByMarket) this.basketPeakPnlByMarket = {};
       const basketEval = evaluateBasketRiskAndClose({
-        openPositions: (mtfOnly || aiVisionOnly || m5Last2mOnly) ? [] : (this.ledger.openPositions || []),
+        openPositions: (m1EngulfOnly || mtfOnly || aiVisionOnly || m5Last2mOnly) ? [] : (this.ledger.openPositions || []),
         latestAnalyses: this.ledger.latestAnalyses || {},
         balance: activeBalanceForBasket,
         basketPeakPnlByMarket: this.basketPeakPnlByMarket,
@@ -7980,16 +8208,102 @@ class AutoTradingEngine {
     let maxDrawdownPct = 0;
     const closedTrades = [];
     const perMarketStats = {};
+    const replayCandlesByMarket = {};
+    const tickSourceByMarket = {};
+    const equityCurve = [{ idx: 0, balance: Number(startBal.toFixed(2)), at: '' }];
     let earliestBarTime = '';
     let latestBarTime = '';
     let totalBars = 0;
+    let totalTicksSimulated = 0;
     let timeframeUsed = M5_ONLY_TIMEFRAME;
     const reqBarsMt5 = Math.min(80000, cleanDays * 1440);
 
+    // ฟังก์ชันรวม Real Broker Ticks เป็นแท่ง M1 พร้อมเก็บ Tick จริง (bid/ask) ภายในแต่ละแท่ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const groupBrokerTicksToM1 = (rawTicks, decimals) => {
+      const barMap = new Map();
+      for (const tk of rawTicks) {
+        const tMs = Number(tk?.t || 0);
+        const bid = Number(tk?.bid || 0);
+        const ask = Number(tk?.ask || bid);
+        if (!Number.isFinite(tMs) || tMs <= 0 || !Number.isFinite(bid) || bid <= 0) continue;
+        const minuteKey = Math.floor(tMs / 60_000) * 60_000;
+        let b = barMap.get(minuteKey);
+        if (!b) {
+          b = {
+            openTime: new Date(minuteKey).toISOString(),
+            open: bid,
+            high: bid,
+            low: bid,
+            close: bid,
+            ticks: []
+          };
+          barMap.set(minuteKey, b);
+        } else {
+          if (bid > b.high) b.high = bid;
+          if (bid < b.low) b.low = bid;
+          b.close = bid;
+        }
+        b.ticks.push({ bid: Number(bid.toFixed(decimals)), ask: Number(Math.max(bid, ask).toFixed(decimals)) });
+      }
+      return Array.from(barMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, b]) => b);
+    };
+
+    // ฟังก์ชันสังเคราะห์ Sub-Bar Ticks แบบละเอียด 8 จุด/แท่ง เมื่อไม่มีข้อมูล Tick จริงจาก Broker (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const synthesizeDetailedTicks = (bar, spread, decimals) => {
+      const o = Number(bar.open);
+      const h = Number(bar.high);
+      const l = Number(bar.low);
+      const c = Number(bar.close);
+      const isBull = c >= o;
+      const mid1 = isBull ? (o + l) / 2 : (o + h) / 2;
+      const mid2 = (l + h) / 2;
+      const mid3 = isBull ? (h + c) / 2 : (l + c) / 2;
+      const pathPts = isBull
+        ? [o, mid1, l, mid2, (mid2 + h) / 2, h, mid3, c]
+        : [o, mid1, h, mid2, (mid2 + l) / 2, l, mid3, c];
+      return pathPts.map((p) => {
+        const bid = Number(p.toFixed(decimals));
+        return { bid, ask: Number((bid + spread).toFixed(decimals)) };
+      });
+    };
+
     for (const mId of targetMarkets) {
       const spec = TRADING_MARKETS[mId];
+      const slSettings = await this.loadOrderManagerSlSettings(mId);
+      const defaultSpread = Math.max(Math.pow(10, -spec.decimals) * 10, (slSettings.pipSize || 0.01) * 1.2);
       let candles = Array.isArray(candlesByMarket?.[mId]) ? candlesByMarket[mId] : [];
-      let brokerCap = null;
+      let tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: 'Historical Fallback', tickCount: 0 };
+      let brokerCap = {
+        digits: spec.decimals,
+        point: Math.pow(10, -spec.decimals),
+        spread: defaultSpread,
+        minStopDist: defaultSpread * 1.5
+      };
+
+      // 1) พยายามดึง Real Historical Ticks จาก Broker ที่เชื่อมต่อก่อนเสมอ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
+        const tickRes = await getMt5Ticks(mId, Math.min(cleanDays, 14), 35_000, auth || {}).catch(() => null);
+        if (tickRes?.ok && Array.isArray(tickRes.ticks) && tickRes.ticks.length >= 200) {
+          const grouped = groupBrokerTicksToM1(tickRes.ticks, spec.decimals);
+          if (grouped.length >= 30) {
+            candles = grouped;
+            timeframeUsed = 'M1 (Broker Ticks)';
+            tickSourceInfo = {
+              source: 'BROKER_MT5_TICKS',
+              broker: String(tickRes.broker || 'MT5 Broker'),
+              tickCount: tickRes.ticks.length
+            };
+            const sampleSpreads = tickRes.ticks.slice(-200).map((t) => Math.max(0, Number(t.ask) - Number(t.bid))).filter((s) => s > 0);
+            if (sampleSpreads.length > 0) {
+              const avgSpread = sampleSpreads.reduce((a, b) => a + b, 0) / sampleSpreads.length;
+              brokerCap = { ...brokerCap, spread: Number(avgSpread.toFixed(spec.decimals)), minStopDist: Number((avgSpread * 1.5).toFixed(spec.decimals)) };
+            }
+          }
+        }
+      }
+
       if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
         const mt5Res = await getMt5Candles(mId, 'M1', reqBarsMt5, auth || {}).catch(() => null);
         if (mt5Res?.ok && Array.isArray(mt5Res.candles) && mt5Res.candles.length >= 40) {
@@ -7998,10 +8312,10 @@ class AutoTradingEngine {
           const spanDays = Number.isFinite(mt5FirstMs) && Number.isFinite(mt5LastMs)
             ? (mt5LastMs - mt5FirstMs) / 86_400_000
             : 0;
-          // ตรวจสอบว่า MT5 คืน History ครอบคลุมวันจริง (>= 45% ของวันที่เลือก); หากไม่พอให้ Fallback ดึงจาก Yahoo (2 ธ.ค. ผู้ใช้แจ้ง)
           if (spanDays >= Math.max(1.5, cleanDays * 0.45)) {
             candles = mt5Res.candles;
             timeframeUsed = 'M1';
+            tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: 'MT5 M1 Candles', tickCount: candles.length * 8 };
           }
         }
       }
@@ -8015,230 +8329,169 @@ class AutoTradingEngine {
           candles = yRes.candles || [];
           if (candles.length >= 40) timeframeUsed = 'M5 (Yahoo 8-60D)';
         } else {
-          // Yahoo Finance 5m รองรับสูงสุด 60d; หากเลือก 90–365 วันให้ดึง 60m เพื่อทดสอบครบถึง 1 ปี (2 ธ.ค. ผู้ใช้สั่ง)
           const yRange = cleanDays >= 365 ? '1y' : `${cleanDays}d`;
           const yRes = await fetchYahooCandles(spec.yahooSymbol, '60m', yRange, true).catch(() => ({ candles: [] }));
           candles = yRes.candles || [];
           if (candles.length >= 40) timeframeUsed = 'H1 (Yahoo >60D)';
         }
       }
-      const rawValid = candles.filter((c) => Number.isFinite(c?.close) && Number.isFinite(c?.high) && Number.isFinite(c?.low) && c.close > 0 && c.high >= c.low);
-      // จำกัดจำนวนแท่งสูงสุดไม่เกิน 12,000 แท่ง (Sampling สม่ำเสมอหากเกิน) เพื่อไม่ให้ Backtest 90–365 วันหน่วงเกินไป (2 ธ.ค. ผู้ใช้สั่ง)
+      const rawValid = candles.filter((c) => Number.isFinite(c?.open) && Number.isFinite(c?.close) && Number.isFinite(c?.high) && Number.isFinite(c?.low) && c.open > 0 && c.close > 0 && c.high >= c.low);
       const maxBacktestBars = 12_000;
       const valid = rawValid.length > maxBacktestBars
         ? rawValid.filter((_, i) => i % Math.ceil(rawValid.length / maxBacktestBars) === 0 || i === rawValid.length - 1)
         : rawValid;
       if (valid.length < 30) {
         perMarketStats[mId] = { bars: valid.length, trades: 0, wins: 0, losses: 0, pnlUsd: 0 };
+        replayCandlesByMarket[mId] = [];
         continue;
       }
+      const replayOffset = Math.max(0, valid.length - 2000);
+      replayCandlesByMarket[mId] = valid.slice(replayOffset).map((c) => ({
+        openTime: c.openTime || c.time || '',
+        open: Number(c.open),
+        high: Number(c.high),
+        low: Number(c.low),
+        close: Number(c.close)
+      }));
       totalBars += valid.length;
       const firstT = String(valid[0]?.openTime || '');
       const lastT = String(valid[valid.length - 1]?.openTime || '');
       if (firstT && (!earliestBarTime || firstT < earliestBarTime)) earliestBarTime = firstT;
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
 
-      let openPosList = [];
-      let pendingList = [];
-      let lastKey = '';
+      // จำลองกลยุทธ์หลักจริง M1_ENGULF_BOUNCE + เลื่อน SL สูตร Order Manager แบบ MT5 Strategy Tester (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+      let openPos = null;
+      let pendingSetup = null;
+      let lastTradedSetupKey = 0;
       let mWins = 0;
       let mLosses = 0;
       let mPnl = 0;
-      const startIdx = Math.max(25, cleanPeriod * 2 + 5);
-      let cachedDayKey = '';
-      let cachedPlan = TRADING_PLANS.PLAN_A_FRACTALS;
-      let lastEvalIdx = -999;
+      const startIdx = 3;
 
       for (let idx = startIdx; idx < valid.length; idx += 1) {
-        // คืน Event Loop ทุกๆ 120 แท่ง เพื่อไม่ให้ Electron UI และ IPC ค้างระหว่างกด Backtest (2 ธ.ค. ผู้ใช้สั่ง)
-        if ((idx - startIdx) > 0 && (idx - startIdx) % 120 === 0) {
+        if ((idx - startIdx) > 0 && (idx - startIdx) % 150 === 0) {
           await new Promise((resolve) => setImmediate(resolve));
         }
-        const windowCandles = valid.slice(Math.max(0, idx - 80), idx + 1);
         const bar = valid[idx];
-        const curPrice = Number(bar.close);
-        const atr14 = Math.max(calcATR(windowCandles, 14), curPrice * 0.0015);
+        const barTime = String(bar.openTime || bar.time || idx);
+        // ใช้ Real Broker Ticks ภายในแท่ง (bid/ask จริง) หากมี; หากไม่มีให้สังเคราะห์ Sub-Bar Ticks 8 จุด/แท่ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        const intraTicks = Array.isArray(bar.ticks) && bar.ticks.length > 0
+          ? bar.ticks
+          : synthesizeDetailedTicks(bar, brokerCap.spread, spec.decimals);
+        totalTicksSimulated += intraTicks.length;
 
-        // 0) จำลอง Pending Order (Limit / Stop) ตรงกับ Live Engine: เกี่ยวเปิด OR หรือเลย TP/SL ก่อนเปิด OR ให้ลบทิ้งคำนวณใหม่ (2 ธ.ค. ผู้ใช้สั่ง)
-        const nextPending = [];
-        let forceRecalc = false;
-        for (const pend of pendingList) {
-          const isBuyPend = pend.side === 'BUY';
-          const triggered = pend.orderType === 'BUY_LIMIT'
-            ? bar.low <= pend.pendingPrice
-            : pend.orderType === 'BUY_STOP'
-              ? bar.high >= pend.pendingPrice
-              : pend.orderType === 'SELL_LIMIT'
-                ? bar.high >= pend.pendingPrice
-                : bar.low <= pend.pendingPrice;
-          if (triggered) {
-            openPosList.push({
-              ...pend,
-              entryPrice: pend.pendingPrice,
-              openedAt: bar.openTime || bar.time || idx
-            });
-            continue;
-          }
-          const passedTP = isBuyPend ? (bar.high >= pend.takeProfit) : (bar.low <= pend.takeProfit);
-          const passedSL = isBuyPend ? (bar.low <= pend.stopLoss) : (bar.high >= pend.stopLoss);
-          if (passedTP || passedSL) {
-            forceRecalc = true;
-            continue;
-          }
-          nextPending.push(pend);
-        }
-        pendingList = nextPending;
+        for (let tIdx = 0; tIdx < intraTicks.length; tIdx += 1) {
+          const tkObj = intraTicks[tIdx];
+          const px = Number(tkObj.bid);
+          const askPx = Number(tkObj.ask);
+          const curSpread = Math.max(brokerCap.point, Number((askPx - px).toFixed(spec.decimals)));
+          const curCap = { ...brokerCap, bid: px, ask: askPx, spread: curSpread };
 
-        // 1) อัปเดตและบริหาร Trailing Stop / Auto Break-Even ทุกไม้ที่เปิดค้างอยู่พร้อมกันได้ (2 ธ.ค. ผู้ใช้สั่ง)
-        const nextOpenList = [];
-        for (const openPos of openPosList) {
-          const hitSL = openPos.side === 'BUY' ? bar.low <= openPos.stopLoss : bar.high >= openPos.stopLoss;
-          const hitTP = openPos.side === 'BUY' ? bar.high >= openPos.takeProfit : bar.low <= openPos.takeProfit;
-          if (hitSL || hitTP) {
-            const exitPrice = hitSL ? openPos.stopLoss : openPos.takeProfit;
-            const diff = openPos.side === 'BUY' ? (exitPrice - openPos.entryPrice) : (openPos.entryPrice - exitPrice);
-            const pnlUsd = Number((diff * openPos.units).toFixed(2));
-            simBalance = Number((simBalance + pnlUsd).toFixed(2));
-            if (simBalance > peakBalance) peakBalance = simBalance;
-            const dd = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 0;
-            if (dd > maxDrawdownPct) maxDrawdownPct = dd;
-            if (pnlUsd >= 0) mWins += 1;
-            else mLosses += 1;
-            mPnl = Number((mPnl + pnlUsd).toFixed(2));
-            closedTrades.push({
+          // 1) บริหารไม้ที่เปิดอยู่: ตรวจชน SL ก่อน แล้วค่อยเลื่อน SL อิงเส้นราคาเมื่อกำไรเพิ่ม
+          if (openPos) {
+            const refClosePx = openPos.side === 'BUY' ? curCap.bid : curCap.ask;
+            const hitSL = openPos.side === 'BUY' ? refClosePx <= openPos.stopLoss : refClosePx >= openPos.stopLoss;
+            if (hitSL) {
+              const exitPrice = Number(openPos.stopLoss);
+              const diff = openPos.side === 'BUY' ? (exitPrice - openPos.entryPrice) : (openPos.entryPrice - exitPrice);
+              const pnlUsd = Number((diff * openPos.units).toFixed(2));
+              simBalance = Number((simBalance + pnlUsd).toFixed(2));
+              if (simBalance > peakBalance) peakBalance = simBalance;
+              const dd = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 0;
+              if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+              if (pnlUsd >= 0) mWins += 1;
+              else mLosses += 1;
+              mPnl = Number((mPnl + pnlUsd).toFixed(2));
+              const closeReason = (openPos.trailingActivated || openPos.breakEvenActivated) ? 'M1_TRAILING_SL_CLOSE' : 'STOP_LOSS';
+              closedTrades.push({
+                marketId: mId,
+                side: openPos.side,
+                planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+                lot: openPos.lot,
+                entryPrice: openPos.entryPrice,
+                initialStopLoss: openPos.initialStopLoss,
+                stopLoss: openPos.stopLoss,
+                exitPrice,
+                pnlUsd,
+                closeReason,
+                slTrailCount: openPos.slTrailCount || 0,
+                openBarIdx: openPos.openBarIdx >= replayOffset ? openPos.openBarIdx - replayOffset : -1,
+                closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
+                openedAt: openPos.openedAt,
+                closedAt: barTime
+              });
+              equityCurve.push({ idx: closedTrades.length, balance: simBalance, at: barTime });
+              openPos = null;
+              continue;
+            }
+            const trail = computeM1OrderManagerTrailingSl({
+              pos: openPos,
               marketId: mId,
-              side: openPos.side,
-              planUsed: openPos.planUsed,
-              lot: openPos.lot,
-              entryPrice: openPos.entryPrice,
-              exitPrice,
-              pnlUsd,
-              closeReason: hitSL ? (openPos.trailingActivated ? 'TRAILING_STOP_CLOSE' : 'STOP_LOSS') : 'TAKE_PROFIT_CAP',
-              openedAt: openPos.openedAt,
-              closedAt: bar.openTime || bar.time || idx
+              livePrice: px,
+              brokerCap: curCap,
+              slSettings,
+              decimals: spec.decimals
             });
+            if (trail.shouldMove) {
+              openPos.stopLoss = trail.newSl;
+              openPos.slTrailCount = (openPos.slTrailCount || 0) + 1;
+              if (trail.isBreakEven) openPos.breakEvenActivated = true;
+              if (trail.isLockProfit) openPos.trailingActivated = true;
+            }
             continue;
           }
-          const trail = computeTrailingSlTarget({
-            pos: openPos,
-            currentPrice: curPrice,
-            decimals: spec.decimals,
-            pipSize: spec.pipSize,
-            atr14,
-            brokerCap,
-            letWinnersRun: true
-          });
-          if (trail.shouldMove) {
-            openPos.stopLoss = trail.newSl;
-            openPos.trailingActivated = true;
-            if (trail.mode === 'BREAK_EVEN') openPos.breakEvenActivated = true;
-          }
-          nextOpenList.push(openPos);
-        }
-        openPosList = nextOpenList;
 
-        // 2) สแกนกราฟตั้งแต่เปิดตลาดของวันนั้นจนถึงแท่งปัจจุบันเพื่อเลือก Logic ที่เหมาะกับวันนั้นก่อนเข้าเทรด
-        const barDayKey = typeof bar.openTime === 'string' && bar.openTime.length >= 10
-          ? bar.openTime.slice(0, 10)
-          : `B${Math.floor(idx / 96)}`;
-        let cachedDaySim = null;
-        if (barDayKey !== cachedDayKey || (idx - lastEvalIdx) >= 60) {
-          const aiDayPlan = aiPreferredPlans?.[mId];
-          if (aiDayPlan && Object.values(TRADING_PLANS).includes(aiDayPlan)) {
-            cachedPlan = aiDayPlan;
-          } else {
-            const dayCandles = valid.slice(Math.max(0, idx - 120), idx + 1);
-            cachedDaySim = simulateTodayMarketReadiness(mId, dayCandles, { fractalPeriod: cleanPeriod, brokerCap });
-            cachedPlan = cachedDaySim.recommendedPlan || TRADING_PLANS.PLAN_A_FRACTALS;
-          }
-          cachedDayKey = barDayKey;
-          lastEvalIdx = idx;
-        }
-
-        const snap = analyzeWithPlanHunt(mId, windowCandles, [], curPrice, {
-          fractalPeriod: cleanPeriod,
-          brokerCap,
-          preferredPlan: cachedPlan,
-          todaySim: cachedDaySim
-        });
-        // ลบ Pending ฝั่งตรงข้ามกับสัญญาณปัจจุบันใน Backtest ให้ตรงกับ Live Engine (2 ธ.ค. ผู้ใช้สั่ง)
-        if (snap.signal === 'BUY' || snap.signal === 'SELL') {
-          pendingList = pendingList.filter((pd) => pd.side === snap.signal);
-        }
-        const usedPlan = snap.activePlan || cachedPlan;
-        const fKey = usedPlan === TRADING_PLANS.PLAN_A_FRACTALS ? (snap.fractal?.signalKey || '') : `${usedPlan}_${snap.signal}_${idx}`;
-        if ((snap.signal === 'BUY' || snap.signal === 'SELL') && (forceRecalc || (fKey && fKey !== lastKey))) {
-          const pendSetup = computePendingOrderSetup({
-            signal: snap.signal,
-            price: snap.price,
-            atr14: snap.atr14 || atr14,
-            stopLoss: snap.stopLoss,
-            takeProfit: snap.takeProfit,
-            decimals: spec.decimals,
-            brokerCap,
-            activePlan: usedPlan
-          });
-          if (!pendSetup) continue;
-          const stopDist = Math.abs(pendSetup.entryPrice - pendSetup.stopLoss);
-          const dyn = computeDynamicLotSize({
-            balance: simBalance,
-            isCent,
-            winProbability: snap.winProbability,
-            stopDist,
-            baseLot: cleanMinLot,
-            minLot: cleanMinLot,
-            maxLot: cleanMaxLot,
-            marketId: mId
-          });
-          const valuePerLotPerPoint = mId === 'USDJPY'
-            ? 650
-            : (mId === 'EURUSD' || mId === 'GBPUSD' ? 100_000 : (mId === 'BTCUSD' ? 1 : 100));
-          const estRisk = Number((stopDist * dyn.lot * valuePerLotPerPoint).toFixed(2));
-          const riskCheck = evaluatePortfolioRisk({
-            openPositions: openPosList,
-            balance: simBalance,
-            marketId: mId,
-            signal: snap.signal,
-            nextRiskAmount: estRisk,
-            winProbability: snap.winProbability,
-            entryPrice: pendSetup.entryPrice,
-            atr14: snap.atr14 || atr14
-          });
-          if (!riskCheck.allowed) continue;
-          // Backtest DD Circuit Breaker: คุม MaxDD ไม่ให้ทะลุพอร์ต (6 ธ.ค. 2026 ผู้ใช้สั่ง)
+          // 2) ประเมินจังหวะเปิดไม้ M1_ENGULF_BOUNCE บนชุดแท่งล่าสุดถึงแท่ง idx
           const curBtDdPct = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 0;
           if (curBtDdPct >= 20) continue;
-          const srBtGuard = evaluateSupportResistanceGuard({
-            signal: snap.signal,
-            price: curPrice,
-            zones: snap.zones,
-            atr14: snap.atr14 || atr14
+          const winSlice = valid.slice(Math.max(0, idx - 5), idx + 1);
+          const m1Eval = evaluateM1EngulfBounceSignal({
+            candles: winSlice,
+            livePrice: px,
+            brokerCap: curCap,
+            pendingSetup,
+            lastTradedSetupKey,
+            decimals: spec.decimals
           });
-          if (srBtGuard.blocked) continue;
-          const ddLotMult = curBtDdPct >= 10 ? 0.5 : 1.0;
-          const effectiveFloorLot = curBtDdPct >= 10 ? 0.01 : cleanMinLot;
-          const lot = Math.max(effectiveFloorLot, Math.min(cleanMaxLot, Number((dyn.lot * riskCheck.lotScale * ddLotMult).toFixed(2))));
-          const units = computePositionUnits(mId, lot, isCent);
-          if (fKey) lastKey = fKey;
-          pendingList.push({
-            marketId: mId,
-            side: snap.signal,
-            orderType: pendSetup.orderType,
-            planUsed: usedPlan,
-            lot,
-            units,
-            riskUsd: estRisk,
-            pendingPrice: pendSetup.entryPrice,
-            entryPrice: pendSetup.entryPrice,
-            initialStopLoss: pendSetup.stopLoss,
-            stopLoss: pendSetup.stopLoss,
-            takeProfit: pendSetup.takeProfit,
-            trailingActivated: false,
-            breakEvenActivated: false
-          });
+          pendingSetup = m1Eval.activeSetup || null;
+          if ((m1Eval.signal === 'BUY' || m1Eval.signal === 'SELL') && m1Eval.activeSetup) {
+            const initSl = resolveM1InitialSl({
+              marketId: mId,
+              side: m1Eval.signal,
+              entryPrice: px,
+              brokerCap: curCap,
+              slSettings,
+              decimals: spec.decimals
+            });
+            if (initSl) {
+              const lot = cleanMinLot;
+              const units = computePositionUnits(mId, lot, isCent);
+              lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
+              pendingSetup = null;
+              openPos = {
+                marketId: mId,
+                side: m1Eval.signal,
+                lot,
+                units,
+                entryPrice: Number(px.toFixed(spec.decimals)),
+                initialStopLoss: initSl.stopLoss,
+                stopLoss: initSl.stopLoss,
+                takeProfit: 0,
+                slTrailCount: 0,
+                trailingActivated: false,
+                breakEvenActivated: false,
+                openBarIdx: idx,
+                openedAt: barTime
+              };
+            }
+          }
         }
       }
-      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl };
+      if (tickSourceInfo.tickCount === 0) {
+        tickSourceInfo.tickCount = valid.length * 8;
+      }
+      tickSourceByMarket[mId] = tickSourceInfo;
+      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
     }
 
     const wins = closedTrades.filter((t) => t.pnlUsd >= 0).length;
@@ -8255,13 +8508,26 @@ class AutoTradingEngine {
       return acc;
     }, {});
 
+    // เก็บประวัติเทรดแยกตามคู่เงินสำหรับ Replay กราฟทุกคู่ (กัน slice(-500) ทิ้งคู่แรกๆ เช่น XAUUSD) (15 ธ.ค. 2026 max-nakorn)
+    const tradesByMarket = {};
+    for (const mId of Object.keys(perMarketStats)) {
+      tradesByMarket[mId] = closedTrades.filter((t) => t.marketId === mId).slice(-400);
+    }
+    const perMarketExportQuota = Math.max(80, Math.floor(600 / Math.max(1, Object.keys(tradesByMarket).length)));
+    const balancedExportTrades = Object.values(tradesByMarket)
+      .flatMap((list) => list.slice(-perMarketExportQuota))
+      .sort((a, b) => String(a.closedAt || '').localeCompare(String(b.closedAt || '')));
+
     const summary = {
       ok: true,
+      strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
       adaptiveDailyLogic: true,
-      multiPosition: true,
+      multiPosition: false,
       timeframe: timeframeUsed,
       days: cleanDays,
       totalBars,
+      totalTicksSimulated,
+      tickSourceByMarket,
       dateRange: earliestBarTime && latestBarTime ? `${earliestBarTime.slice(0, 10)} → ${latestBarTime.slice(0, 10)}` : `${cleanDays}D`,
       fractalPeriod: cleanPeriod,
       minLot: Number(cleanMinLot.toFixed(2)),
@@ -8277,14 +8543,131 @@ class AutoTradingEngine {
       maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
       planUsage,
       perMarketStats,
-      recentTrades: closedTrades.slice(-20).reverse(),
-      exportTrades: closedTrades.slice(-500),
+      equityCurve: equityCurve.slice(-500),
+      recentTrades: balancedExportTrades.slice(-20).reverse(),
+      exportTrades: balancedExportTrades,
       ranAt: new Date().toISOString()
     };
     this.ledger.lastBacktest7d = summary;
     await this.saveLedger();
-    return summary;
+    // แนบแท่งเทียนและรายการเทรดแยกตามคู่เงินสำหรับ Replay บนกราฟในหน่วยความจำเท่านั้น (ไม่เขียนลง ledger.json เพื่อไม่ให้ไฟล์บวม) (15 ธ.ค. 2026 max-nakorn)
+    return {
+      ...summary,
+      candlesByMarket: replayCandlesByMarket,
+      tradesByMarket
+    };
   }
+}
+
+function escapeBtHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+/**
+ * สร้างเอกสารรายงาน Backtest ฉบับสมบูรณ์แบบ MT5 Strategy Tester (HTML 2 ภาษา TH/EN, Dark/Light, SVG Equity Curve, Zero CDN)
+ * เพื่อให้นำไปแสดงผลหรือส่งต่อให้ผู้ตรวจสอบดูจุดเปิด-ปิด Order ได้ทันที (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function formatBacktestToHtml(report = {}) {
+  const trades = Array.isArray(report.exportTrades) ? report.exportTrades : (Array.isArray(report.recentTrades) ? report.recentTrades : []);
+  const curve = Array.isArray(report.equityCurve) && report.equityCurve.length > 1
+    ? report.equityCurve
+    : [{ idx: 0, balance: Number(report.startBalance || 10000) }, { idx: 1, balance: Number(report.endBalance || report.startBalance || 10000) }];
+  const minB = Math.min(...curve.map((p) => Number(p.balance)));
+  const maxB = Math.max(...curve.map((p) => Number(p.balance)));
+  const spanB = Math.max(maxB - minB, 1);
+  const svgW = 860;
+  const svgH = 180;
+  const pts = curve.map((p, i) => {
+    const x = curve.length > 1 ? (i / (curve.length - 1)) * (svgW - 20) + 10 : 10;
+    const y = svgH - 15 - (((Number(p.balance) - minB) / spanB) * (svgH - 30));
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  const marketRows = Object.entries(report.perMarketStats || {}).map(([m, s]) => `
+    <tr>
+      <td><strong>${escapeBtHtml(m)}</strong></td>
+      <td>${Number(s.bars || 0)}</td>
+      <td>${Number(s.trades || 0)}</td>
+      <td>${Number(s.wins || 0)} / ${Number(s.losses || 0)}</td>
+      <td style="color:${Number(s.pnlUsd) >= 0 ? '#34d399' : '#f87171'};font-weight:700;">${Number(s.pnlUsd) >= 0 ? '+' : ''}${Number(s.pnlUsd || 0).toFixed(2)}</td>
+    </tr>`).join('');
+  const tradeRows = trades.map((t, i) => `
+    <tr>
+      <td>${i + 1}</td>
+      <td>${escapeBtHtml(t.marketId)}</td>
+      <td style="color:${t.side === 'BUY' ? '#38bdf8' : '#f87171'};font-weight:700;">${escapeBtHtml(t.side)}</td>
+      <td>${Number(t.lot || 0).toFixed(2)}</td>
+      <td>${escapeBtHtml(t.entryPrice)}</td>
+      <td>${escapeBtHtml(t.stopLoss ?? '-')}</td>
+      <td>${escapeBtHtml(t.exitPrice)}</td>
+      <td style="color:${Number(t.pnlUsd) >= 0 ? '#34d399' : '#f87171'};font-weight:700;">${Number(t.pnlUsd) >= 0 ? '+' : ''}${Number(t.pnlUsd || 0).toFixed(2)}</td>
+      <td>${escapeBtHtml(t.closeReason)}</td>
+      <td>${escapeBtHtml(String(t.openedAt || '').replace('T', ' ').slice(0, 19))}</td>
+      <td>${escapeBtHtml(String(t.closedAt || '').replace('T', ' ').slice(0, 19))}</td>
+    </tr>`).join('');
+
+  return `<!DOCTYPE html>
+<html lang="th" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <title>Telmenty Strategy Tester Report (${escapeBtHtml(report.days || 7)}D)</title>
+  <style>
+    :root { --bg:#0b1020; --card:#121a2f; --alt:#18233f; --text:#e6edf8; --muted:#93a4c3; --border:#243356; --ok:#34d399; --bad:#f87171; --acc:#38bdf8; }
+    [data-theme="light"] { --bg:#f4f7fb; --card:#fff; --alt:#eef3fb; --text:#0f172a; --muted:#475569; --border:#cbd5e1; --ok:#059669; --bad:#dc2626; --acc:#0284c7; }
+    body { margin:0; font-family:"Segoe UI","Noto Sans Thai",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { max-width:1160px; margin:0 auto; padding:24px; }
+    header, section, .kpi { background:var(--card); border:1px solid var(--border); border-radius:14px; }
+    header { display:flex; justify-content:space-between; align-items:center; padding:20px 24px; margin-bottom:20px; }
+    button { cursor:pointer; background:var(--alt); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 12px; font-weight:600; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:20px; }
+    .kpi { padding:14px 16px; }
+    .kpi .l { color:var(--muted); font-size:12px; }
+    .kpi .v { font-size:20px; font-weight:700; margin-top:4px; }
+    section { padding:18px 20px; margin-bottom:18px; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:12.5px; }
+    th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; white-space:nowrap; }
+    th { background:var(--alt); }
+    .lang-en { display:none; }
+    [data-lang="en"] .lang-th { display:none; }
+    [data-lang="en"] .lang-en { display:inline; }
+  </style>
+</head>
+<body data-lang="th">
+  <div class="wrap">
+    <header>
+      <div>
+        <h2 style="margin:0;">Telmenty Strategy Tester Report — ${escapeBtHtml(report.strategyMode || 'M1_ENGULF_BOUNCE')}</h2>
+        <div style="color:var(--muted);font-size:13px;">${escapeBtHtml(report.days || 7)}D • ${escapeBtHtml(report.timeframe || 'M1')} • ${escapeBtHtml(report.dateRange || '')}</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" onclick="document.body.dataset.lang=document.body.dataset.lang==='th'?'en':'th'">TH / EN</button>
+        <button type="button" onclick="document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'">Theme</button>
+      </div>
+    </header>
+    <div class="grid">
+      <div class="kpi"><div class="l"><span class="lang-th">ทุนเริ่มต้น</span><span class="lang-en">Initial Deposit</span></div><div class="v">$${Number(report.startBalance || 0).toFixed(2)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">กำไร/ขาดทุนสุทธิ</span><span class="lang-en">Total Net Profit</span></div><div class="v" style="color:${Number(report.netPnlUsd) >= 0 ? 'var(--ok)' : 'var(--bad)'};">${Number(report.netPnlUsd) >= 0 ? '+' : ''}$${Number(report.netPnlUsd || 0).toFixed(2)}</div></div>
+      <div class="kpi"><div class="l">Winrate</div><div class="v">${Number(report.winRate || 0)}% (${Number(report.wins || 0)}W/${Number(report.losses || 0)}L)</div></div>
+      <div class="kpi"><div class="l">Profit Factor</div><div class="v">${Number(report.profitFactor || 0)}</div></div>
+      <div class="kpi"><div class="l">Max Drawdown</div><div class="v">${Number(report.maxDrawdownPct || 0)}%</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">จำนวนไม้ทั้งหมด</span><span class="lang-en">Total Trades</span></div><div class="v">${Number(report.totalTrades || 0)}</div></div>
+    </div>
+    <section>
+      <h3 style="margin-top:0;">Equity Curve ($${minB.toFixed(2)} – $${maxB.toFixed(2)})</h3>
+      <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;max-height:200px;background:var(--alt);border-radius:10px;">
+        <polyline fill="none" stroke="var(--acc)" stroke-width="2.5" points="${pts}" />
+      </svg>
+    </section>
+    <section>
+      <h3 style="margin-top:0;"><span class="lang-th">สรุปผลรายคู่เงิน</span><span class="lang-en">Performance by Market</span></h3>
+      <table><thead><tr><th>Market</th><th>Bars</th><th>Trades</th><th>W / L</th><th>Net PnL (USD)</th></tr></thead><tbody>${marketRows}</tbody></table>
+    </section>
+    <section>
+      <h3 style="margin-top:0;"><span class="lang-th">ประวัติเปิด-ปิด Order (${trades.length} ไม้)</span><span class="lang-en">Order History (${trades.length} trades)</span></h3>
+      <table><thead><tr><th>#</th><th>Market</th><th>Side</th><th>Lot</th><th>Entry</th><th>Final SL</th><th>Exit</th><th>PnL</th><th>Reason</th><th>Opened</th><th>Closed</th></tr></thead><tbody>${tradeRows}</tbody></table>
+    </section>
+  </div>
+</body>
+</html>`;
 }
 
 /**
@@ -8394,6 +8777,7 @@ module.exports = {
   computeRecoveryTakeProfit,
   analyzeMarketSnapshot,
   scoreNewsHeadlines,
+  getMarketNewsCurrencies,
   evaluateEconomicCalendarLock,
   calcEMA,
   calcSMMA,
@@ -8410,5 +8794,6 @@ module.exports = {
   AutoTradingEngine,
   normalizeEnabledMarkets,
   fetchYahooCandles,
-  formatBacktestToCsv
+  formatBacktestToCsv,
+  formatBacktestToHtml
 };

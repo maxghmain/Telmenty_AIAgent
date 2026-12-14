@@ -23,8 +23,8 @@ function normalizeServerUrl(url) {
 const TOKEN_REFRESH_AHEAD_MS = 2 * 3600_000;
 // Route ฝั่ง Auth ที่ห้ามวนกลับมา Refresh อัตโนมัติเมื่อเจอ 401 (กัน Loop และกัน Login ผิดรหัสไปต่ออายุ Token เก่า)
 const AUTH_ROUTES_NO_AUTO_REFRESH = new Set(['/api/agent/auth/login', '/api/agent/auth/refresh', '/api/agent/auth/exchange']);
-// Code ที่ /refresh ตอบกลับแล้วถือว่า Session ตายจริง ต้อง Login ใหม่
-const HARD_REFRESH_REJECT_CODES = new Set(['INVALID_TOKEN', 'UNAUTHORIZED', 'SESSION_REVOKED', 'SESSION_REVOKED_OTHER_DEVICE', 'TELMENTY_ACCESS_DENIED']);
+// Code ที่ /refresh ตอบกลับแล้วถือว่า Session ตายจริง ต้อง Login ใหม่ (เพิ่ม ACCOUNT_EXPIRED 15 ธ.ค. 2026 ผู้ใช้สั่ง)
+const HARD_REFRESH_REJECT_CODES = new Set(['INVALID_TOKEN', 'UNAUTHORIZED', 'SESSION_REVOKED', 'SESSION_REVOKED_OTHER_DEVICE', 'TELMENTY_ACCESS_DENIED', 'ACCOUNT_EXPIRED']);
 
 function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
   const authFile = path.join(dataRoot, 'cloud-auth.enc.json');
@@ -34,6 +34,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     serverUrl: 'https://telment-platform.pages.dev',
     token: '',
     expiresAt: 0,
+    telmentyExpiresAt: 0,
     user: null,
     hasSubmittedKey: false,
     ownKeys: [],
@@ -86,6 +87,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
       serverUrl: state.serverUrl,
       tokenEnc: encryptToken(state.token),
       expiresAt: state.expiresAt,
+      telmentyExpiresAt: Number(state.telmentyExpiresAt || 0),
       user: state.user,
       hasSubmittedKey: state.hasSubmittedKey,
       ownKeys: state.ownKeys,
@@ -107,6 +109,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
         serverUrl: parsed.serverUrl || 'https://telment-platform.pages.dev',
         token: hasSession ? token : '',
         expiresAt: hasSession ? Number(parsed.expiresAt || 0) : 0,
+        telmentyExpiresAt: hasSession ? Number(parsed.telmentyExpiresAt ?? parsed.user?.telmentyExpiresAt ?? 0) : 0,
         user: hasSession ? parsed.user : null,
         hasSubmittedKey: Boolean(hasSession && parsed.hasSubmittedKey),
         ownKeys: hasSession && Array.isArray(parsed.ownKeys) ? parsed.ownKeys : [],
@@ -123,14 +126,24 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
 
   function getPublicState() {
     const hasToken = Boolean(state.token && state.user?.id);
-    const loggedIn = Boolean(hasToken && state.expiresAt > Date.now());
     const role = String(state.user?.role || 'USER').toUpperCase();
     const privileged = isPrivilegedRole(role);
-    const unlocked = loggedIn && (state.hasSubmittedKey || state.localWorkerEnabled || privileged);
+    const telmentyExpiresAt = privileged ? 0 : Number(state.telmentyExpiresAt ?? state.user?.telmentyExpiresAt ?? 0);
+    const accountExpired = Boolean(!privileged && telmentyExpiresAt > 0 && Date.now() >= telmentyExpiresAt);
+    const loggedIn = Boolean(hasToken && state.expiresAt > Date.now() && !accountExpired);
+    // สมาชิกที่ Login แล้วสามารถใช้งานระบบเทรดอัตโนมัติ (ผ่าน API Pool กลาง) ได้ทันทีโดยไม่ต้องใส่ API Key ส่วนตัว
+    // ส่วน Telmenty Agentic AI Chat ยังคงต้องใส่ API Key ของตนเอง (หรือ Local Worker / สิทธิ์ Admin) (15 ธ.ค. 2026 max-nakorn)
+    const tradingUnlocked = loggedIn;
+    const chatUnlocked = loggedIn && (state.hasSubmittedKey || state.localWorkerEnabled || privileged);
+    const unlocked = chatUnlocked;
     return {
       hasToken,
       loggedIn,
       unlocked,
+      tradingUnlocked,
+      chatUnlocked,
+      telmentyExpiresAt,
+      accountExpired,
       serverUrl: state.serverUrl,
       user: loggedIn ? state.user : null,
       role: loggedIn ? role : 'GUEST',
@@ -146,14 +159,20 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     };
   }
 
+const AUTH_REQUEST_TIMEOUT_MS = 15_000;
+
   async function apiFetch(routePath, { method = 'GET', body = null, skipRevokeOn401 = false } = {}) {
     const url = `${normalizeServerUrl(state.serverUrl)}${routePath}`;
     const headers = { 'Content-Type': 'application/json' };
     if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    // กำหนด Timeout 15 วินาทีป้องกันการค้างของ Request ที่อาจทำให้ Heartbeat และ Refresh Token หยุดทำงานถาวร (14 ธ.ค. 2026 max-nakorn)
     const resp = await fetch(url, {
       method,
       headers,
-      body: body ? JSON.stringify(body) : undefined
+      body: body ? JSON.stringify(body) : undefined,
+      signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS)
+        : undefined
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
 
@@ -165,6 +184,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
         const expChanged = refreshedExp > state.expiresAt || state.expiresAt <= Date.now();
         state.expiresAt = refreshedExp;
         state.revokedReason = '';
+        if (typeof data.telmentyExpiresAt === 'number') state.telmentyExpiresAt = Number(data.telmentyExpiresAt || 0);
+        else if (typeof data.user?.telmentyExpiresAt === 'number') state.telmentyExpiresAt = Number(data.user.telmentyExpiresAt || 0);
         if (typeof data.hasSubmittedKey === 'boolean') state.hasSubmittedKey = data.hasSubmittedKey;
         if (Array.isArray(data.ownKeys)) state.ownKeys = data.ownKeys;
         if (Array.isArray(data.poolKeys)) state.poolKeys = data.poolKeys;
@@ -176,18 +197,18 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     }
 
     if (resp.status === 401 && state.token && !skipRevokeOn401) {
-      // ยืนยันกับ /api/agent/auth/me เฉพาะกรณี 401/403 จริงเท่านั้น ห้าม Revoke จาก Error 429/5xx ชั่วคราว (9 ธ.ค. 2026)
+      // ตรวจสอบรหัสปฏิเสธสิทธิ์จริงจาก Server เท่านั้น ไม่เหมารวมทุก HTTP 401/403 เพื่อกันหลุด Logout จากปัญหาชั่วคราว (14 ธ.ค. 2026 max-nakorn)
       const isHardAuthReject = (resObj) => {
         if (!resObj || resObj.ok) return false;
+        const code = String(resObj.code || '').toUpperCase();
+        if (HARD_REFRESH_REJECT_CODES.has(code)) return true;
         const st = Number(resObj._httpStatus || 0);
-        if (st === 401 || st === 403) return true;
-        return ['SESSION_REVOKED', 'INVALID_TOKEN', 'UNAUTHORIZED', 'TELMENTY_ACCESS_DENIED'].includes(String(resObj.code || '').toUpperCase());
+        return (st === 401 || st === 403) && !code;
       };
 
-      // ลองต่ออายุ Token ก่อนทุกครั้ง: 401 ส่วนใหญ่เกิดจาก Token ครบ 8 ชม. ไม่ใช่ถูกเตะจริง
-      // ต่อสำเร็จ = ยิง Request เดิมซ้ำ 1 ครั้งแล้วจบ ไม่ล้าง Token / ไม่หยุด Trading Loop (11 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // ลองต่ออายุ Token ก่อนทุกครั้งเมื่อเจอ 401 จาก Token ครบ 8 ชม.
       if (!AUTH_ROUTES_NO_AUTO_REFRESH.has(routePath)) {
-        const ref = await refreshToken().catch(() => ({ ok: false, hard: false }));
+        const ref = await refreshToken().catch(() => ({ ok: false, hard: false, transient: true }));
         if (ref.ok) {
           return apiFetch(routePath, { method, body, skipRevokeOn401: true }).then((retry) => {
             if (retry && typeof retry === 'object') delete retry._httpStatus;
@@ -198,7 +219,11 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
           await revokeLocalSession(ref.error || data?.error);
           return data;
         }
-        // Server เวอร์ชันเก่ายังไม่มี /refresh (404) หรือเน็ตสะดุด -> ใช้วิธีตรวจ /me แบบเดิมต่อ
+        // กรณี Server ตอบ 429/5xx หรือเน็ตสะดุดชั่วคราว ห้ามล้าง Session และห้ามไหลไปเช็ค /me ที่จะคืน 401 ซ้ำ (14 ธ.ค. 2026 max-nakorn)
+        if (!ref.notFound) {
+          return { ok: false, transient: true, code: 'REFRESH_TRANSIENT', error: ref.error || 'ต่ออายุ Session ชั่วคราวไม่สำเร็จ รอรอบถัดไป' };
+        }
+        // เฉพาะกรณี Server เก่ายังไม่มี /refresh (404) จึงค่อยตรวจ /me แบบเดิม
       }
 
       let confirmedRevoked = false;
@@ -259,21 +284,37 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     if (refreshInFlight) return refreshInFlight;
     const tokenAtStart = state.token;
     refreshInFlight = (async () => {
-      const res = await apiFetch('/api/agent/auth/refresh', { method: 'POST', body: {}, skipRevokeOn401: true });
-      const st = Number(res?._httpStatus || 0);
-      if (res?.ok && res.token && readTokenExpiry(res.token) > Date.now()) {
-        // กันกรณีผู้ใช้ Logout/Login ใหม่ระหว่างรอ: เขียนทับเฉพาะเมื่อยังเป็น Token ชุดเดิม
-        if (state.token !== tokenAtStart) return { ok: true };
-        state.token = String(res.token);
-        state.expiresAt = Math.max(Number(res.expiresAt || 0), state.expiresAt);
-        state.revokedReason = '';
-        await save().catch(() => {});
-        return { ok: true };
+      // ลองต่ออายุสูงสุด 2 ครั้งกรณีเน็ตสะดุดหรือ Server ตอบ 5xx ชั่วคราว (14 ธ.ค. 2026 max-nakorn)
+      let lastRes = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          lastRes = await apiFetch('/api/agent/auth/refresh', { method: 'POST', body: {}, skipRevokeOn401: true });
+        } catch (err) {
+          lastRes = { ok: false, _httpStatus: 0, error: err?.message || 'Network error' };
+        }
+        const st = Number(lastRes?._httpStatus || 0);
+        if (lastRes?.ok && lastRes.token && readTokenExpiry(lastRes.token) > Date.now()) {
+          // กันกรณีผู้ใช้ Logout/Login ใหม่ระหว่างรอ: เขียนทับเฉพาะเมื่อยังเป็น Token ชุดเดิม
+          if (state.token !== tokenAtStart) return { ok: true };
+          state.token = String(lastRes.token);
+          // ใช้อายุจริงของ Token ใหม่เป็นหลัก ป้องกัน state.expiresAt คลาดเคลื่อนจากค่าเดิม (14 ธ.ค. 2026 max-nakorn)
+          state.expiresAt = Math.max(Number(lastRes.expiresAt || 0), readTokenExpiry(lastRes.token));
+          if (typeof lastRes.telmentyExpiresAt === 'number') state.telmentyExpiresAt = Number(lastRes.telmentyExpiresAt || 0);
+          state.revokedReason = '';
+          await save().catch(() => {});
+          return { ok: true };
+        }
+        const code = String(lastRes?.code || '').toUpperCase();
+        const hard = (st === 401 || st === 403) && HARD_REFRESH_REJECT_CODES.has(code);
+        if (hard || st === 404) {
+          return { ok: false, hard, notFound: st === 404, error: lastRes?.error || '' };
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 800));
+        }
       }
-      const code = String(res?.code || '').toUpperCase();
-      const hard = (st === 401 || st === 403) && HARD_REFRESH_REJECT_CODES.has(code);
-      return { ok: false, hard, error: res?.error || '' };
-    })().catch(() => ({ ok: false, hard: false })).finally(() => {
+      return { ok: false, hard: false, transient: true, error: lastRes?.error || '' };
+    })().catch((err) => ({ ok: false, hard: false, transient: true, error: err?.message || '' })).finally(() => {
       refreshInFlight = null;
     });
     return refreshInFlight;
@@ -289,6 +330,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     if (!data?.ok) return data;
     state.token = String(data.token || '');
     state.expiresAt = Number(data.expiresAt || 0);
+    state.telmentyExpiresAt = Number(data.telmentyExpiresAt ?? data.user?.telmentyExpiresAt ?? 0);
     state.user = data.user || null;
     state.hasSubmittedKey = Boolean(data.hasSubmittedKey);
     state.ownKeys = Array.isArray(data.ownKeys) ? data.ownKeys : [];
@@ -359,17 +401,40 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     return { ok: true, state: getPublicState() };
   }
 
-  async function callAiProxy({ messages, systemPrompt = '', purpose = 'AGENT_CHAT' }) {
+  // แคชฝั่ง Client ระยะสั้น + รองรับ cacheKey/marketId/cacheTtlMs ส่งไปเช็ค Timestamp บน DB กลาง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const localProxyCache = new Map();
+  async function callAiProxy({ messages, systemPrompt = '', purpose = 'AGENT_CHAT', cacheKey = '', marketId = '', cacheTtlMs = 0 }) {
     if (!state.token) return { ok: false, error: 'ยังไม่ได้ Login เข้าสู่ Telment Cloud' };
+    const isTrading = String(purpose || '').toUpperCase().startsWith('TRADING_');
+    const effKey = isTrading ? (cacheKey || `${String(purpose).toUpperCase()}::${String(marketId || 'GLOBAL').toUpperCase()}`) : '';
+    if (effKey) {
+      const hit = localProxyCache.get(effKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return { ok: true, content: hit.content, cached: true, cachedAt: hit.cachedAt, expiresAt: hit.expiresAt, source: 'LOCAL_MEM_CACHE' };
+      }
+    }
     const data = await apiFetch('/api/agent/ai/proxy', {
       method: 'POST',
       body: {
         messages,
         systemPrompt,
         purpose,
-        hasLocalWorker: state.localWorkerEnabled
+        hasLocalWorker: state.localWorkerEnabled,
+        cacheKey: effKey || undefined,
+        marketId: marketId || undefined,
+        cacheTtlMs: cacheTtlMs > 0 ? cacheTtlMs : undefined
       }
     });
+    if (data?.ok && effKey && data.content) {
+      const exp = Number(data.expiresAt || 0) > Date.now()
+        ? Number(data.expiresAt)
+        : Date.now() + Math.max(3000, Number(cacheTtlMs || 15_000));
+      localProxyCache.set(effKey, {
+        content: data.content,
+        cachedAt: Number(data.cachedAt || Date.now()),
+        expiresAt: exp
+      });
+    }
     if (data?.ok && isPrivilegedRole(state.user?.role) && data.telemetry) {
       state.lastProxyTelemetry = { ...data.telemetry, purpose, at: new Date().toISOString() };
     }
@@ -441,6 +506,7 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
           }
           state.token = String(exRes.token || '');
           state.expiresAt = Number(exRes.expiresAt || 0);
+          state.telmentyExpiresAt = Number(exRes.telmentyExpiresAt ?? exRes.user?.telmentyExpiresAt ?? 0);
           state.user = exRes.user || null;
           state.hasSubmittedKey = Boolean(exRes.hasSubmittedKey);
           state.ownKeys = Array.isArray(exRes.ownKeys) ? exRes.ownKeys : [];

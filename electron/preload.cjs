@@ -155,6 +155,12 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   cloudLogin: (payload) => ipcRenderer.invoke('cloud:login', payload),
   cloudLoginWeb: (payload) => ipcRenderer.invoke('cloud:loginWeb', payload),
   cloudLogout: () => ipcRenderer.invoke('cloud:logout'),
+  triggerAccountExpiredLogout: (payload) => ipcRenderer.invoke('cloud:triggerAccountExpiredLogout', payload),
+  onCloudAccountExpired: (cb) => {
+    const handler = (_e, data) => cb?.(data);
+    ipcRenderer.on('cloud:accountExpired', handler);
+    return () => ipcRenderer.removeListener('cloud:accountExpired', handler);
+  },
   cloudListKeys: () => ipcRenderer.invoke('cloud:listKeys'),
   cloudSubmitKey: (payload) => ipcRenderer.invoke('cloud:submitKey', payload),
   cloudDeleteKey: (keyId) => ipcRenderer.invoke('cloud:deleteKey', { keyId }),

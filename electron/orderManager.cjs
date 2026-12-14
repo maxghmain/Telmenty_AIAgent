@@ -50,15 +50,18 @@ const PREVIEW_TTL_MS = 60_000;
 const DEFAULT_SL_SETTINGS = Object.freeze({
   XAUUSD: { trailDistance: 2, minLockProfit: 1, breakEvenPips: 10, pipSize: 0.1 },
   BTCUSD: { trailDistance: 200, minLockProfit: 100, breakEvenPips: 10, pipSize: 1 },
-  USDJPY: { trailDistance: 0.2, minLockProfit: 0.1, breakEvenPips: 10, pipSize: 0.01 },
+  // ปรับจูน USDJPY และ AUDUSD ให้เหมาะกับระยะวิ่ง M1 จริง (2-5 pip) จากสถิติ D1 14 ธ.ค. 2026 (เดิม 20/10/10 pip กว้างเกินไปจนไม่เคยติด BE/Trail)
+  USDJPY: { trailDistance: 0.08, minLockProfit: 0.03, breakEvenPips: 3, pipSize: 0.01 },
   EURUSD: { trailDistance: 0.002, minLockProfit: 0.001, breakEvenPips: 10, pipSize: 0.0001 },
   GBPUSD: { trailDistance: 0.002, minLockProfit: 0.001, breakEvenPips: 10, pipSize: 0.0001 },
-  AUDUSD: { trailDistance: 0.002, minLockProfit: 0.001, breakEvenPips: 10, pipSize: 0.0001 }
+  AUDUSD: { trailDistance: 0.0008, minLockProfit: 0.0003, breakEvenPips: 3, pipSize: 0.0001 }
 });
 
-/** แปลงชื่อ Symbol ของ Exness (XAUUSDm, XAUUSDc, EURUSD.r) กลับเป็นชื่อคู่เงินกลาง (XAUUSD) */
+/** แปลงชื่อ Symbol ของทุก Broker (XAUUSDm, XAUUSDc, EURUSD.r, #XAUUSD.a, GOLD, BTCUSDT, BITCOIN) กลับเป็นชื่อคู่เงินกลาง */
 function baseSymbolOf(symbol) {
-  const up = String(symbol || '').toUpperCase().trim();
+  const up = String(symbol || '').toUpperCase().trim().replace(/^[#._]+/, '').replace(/\//g, '');
+  if (/^GOLD/.test(up)) return 'XAUUSD';
+  if (/^(BITCOIN|BTCUSDT)/.test(up)) return 'BTCUSD';
   const m = up.match(/^([A-Z]{6})/);
   return m ? m[1] : up;
 }

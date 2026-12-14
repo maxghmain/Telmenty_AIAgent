@@ -257,21 +257,98 @@ def _extract_broker_cap(sym_info: Any, tick: Any) -> Dict[str, Any]:
     }
 
 
-def _resolve_exness_symbol(mt5: Any, base_symbol: str, is_cent: bool = False) -> Optional[str]:
-    """ค้นหาชื่อ Symbol ที่โบรกเกอร์ Exness เปิดให้เทรดจริง (บัญชี Cent มักลงท้ายด้วย c เช่น XAUUSDc)"""
+_SYMBOL_CACHE: Dict[str, str] = {}
+_SYMBOL_ALIASES: Dict[str, List[str]] = {
+    "XAUUSD": ["XAUUSD", "GOLD", "XAU/USD"],
+    "BTCUSD": ["BTCUSD", "BTCUSDT", "BITCOIN", "BTC/USD"],
+    "USDJPY": ["USDJPY", "USD/JPY"],
+    "EURUSD": ["EURUSD", "EUR/USD"],
+    "GBPUSD": ["GBPUSD", "GBP/USD"],
+    "AUDUSD": ["AUDUSD", "AUD/USD"],
+}
+_BROKER_SUFFIXES: List[str] = [
+    "", "m", "c", ".r", ".a", ".i", ".p", ".s", ".z", ".e", ".f", ".b", ".h",
+    ".pro", ".raw", ".ecn", ".std", ".micro", "-ECN", "-STD", "pro", "micro", "#", "+", "!", "_"
+]
+
+
+def _resolve_broker_symbol(mt5: Any, base_symbol: str, is_cent: bool = False) -> Optional[str]:
+    """ค้นหาชื่อ Symbol จริงบน MT5 ของทุก Broker (Exness, XM, IC Markets, Pepperstone, FBS, Vantage, HFM, OctaFX, RoboForex ฯลฯ)"""
     clean = str(base_symbol or "").upper().strip()
-    candidates: List[str] = (
-        [f"{clean}c", clean, f"{clean}m", f"{clean}.r"]
-        if is_cent
-        else [clean, f"{clean}m", f"{clean}c", f"{clean}.r"]
-    )
+    if not clean:
+        return None
+    acc = mt5.account_info()
+    acc_key = f"{getattr(acc, 'server', '')}:{getattr(acc, 'login', '')}:{clean}"
+    cached = _SYMBOL_CACHE.get(acc_key)
+    if cached:
+        c_info = mt5.symbol_info(cached)
+        if c_info is not None:
+            if not c_info.visible:
+                mt5.symbol_select(cached, True)
+            return cached
+
+    aliases = _SYMBOL_ALIASES.get(clean, [clean])
+    suffixes = (["c", "", "m", "micro", ".c"] + _BROKER_SUFFIXES) if is_cent else _BROKER_SUFFIXES
+    seen: set[str] = set()
+    candidates: List[str] = []
+    for root in aliases:
+        for suf in suffixes:
+            cand = f"{root}{suf}"
+            if cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+        for prefix in ("#", ".", "_"):
+            cand_p = f"{prefix}{root}"
+            if cand_p not in seen:
+                seen.add(cand_p)
+                candidates.append(cand_p)
+
     for sym in candidates:
         info = mt5.symbol_info(sym)
-        if info is not None:
+        if info is not None and int(getattr(info, "trade_mode", 0) or 0) != 0:
             if not info.visible:
                 mt5.symbol_select(sym, True)
+            _SYMBOL_CACHE[acc_key] = sym
             return sym
+
+    # Auto-Discovery Fallback: สแกน Symbol ทั้งหมดบน Server ของ Broker หากใช้ชื่อ/Suffix เฉพาะทางที่ไม่อยู่ใน List (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+    try:
+        import re
+        all_syms = mt5.symbols_get() or []
+        patterns = [re.compile(rf"^[#._]?{re.escape(a)}([^A-Z0-9].*|[a-z].*|micro|pro|raw|ecn)?$", re.IGNORECASE) for a in aliases]
+        for s_obj in all_syms:
+            s_name = str(getattr(s_obj, "name", "") or "")
+            if not s_name or int(getattr(s_obj, "trade_mode", 0) or 0) == 0:
+                continue
+            if any(p.match(s_name) for p in patterns):
+                if not s_obj.visible:
+                    mt5.symbol_select(s_name, True)
+                _SYMBOL_CACHE[acc_key] = s_name
+                return s_name
+    except Exception:
+        pass
     return None
+
+
+def _resolve_exness_symbol(mt5: Any, base_symbol: str, is_cent: bool = False) -> Optional[str]:
+    """Alias คงไว้เพื่อความเข้ากันได้กับโค้ดเดิม — เรียกใช้ _resolve_broker_symbol() รองรับทุก Broker"""
+    return _resolve_broker_symbol(mt5, base_symbol, is_cent=is_cent)
+
+
+def _get_supported_filling_modes(mt5: Any, sym_info: Any) -> List[int]:
+    """อ่าน Filling Mode ที่ Symbol ของโบรกเกอร์นั้นรองรับจริง (ป้องกัน Error 10030 Unsupported filling mode) (14 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    f_mask = int(getattr(sym_info, "filling_mode", 0) or 0)
+    modes: List[int] = []
+    if f_mask & 2:
+        modes.append(mt5.ORDER_FILLING_IOC)
+    if f_mask & 1:
+        modes.append(mt5.ORDER_FILLING_FOK)
+    modes.append(mt5.ORDER_FILLING_RETURN)
+    # ใส่ค่าสำรองให้ครบไม่ซ้ำ เผื่อบาง Broker คืน filling_mode = 0
+    for fallback_m in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+        if fallback_m not in modes:
+            modes.append(fallback_m)
+    return modes
 
 
 def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[str, Any]:
@@ -368,7 +445,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             return {
                 "ok": False,
                 "code": "MT5_NOT_RUNNING",
-                "error": f"ไม่สามารถเชื่อมต่อ/เปิด Exness MT5 ได้ (ตรวจสอบ Path, Login, Password, Server): {err}",
+                "error": f"ไม่สามารถเชื่อมต่อ/เปิด MT5 ได้ (ตรวจสอบ Path, Login, Password, Server): {err}",
             }
 
     try:
@@ -431,6 +508,48 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                     })
             live_price = float(tick.bid) if tick and tick.bid > 0 else (candles[-1]["close"] if candles else 0.0)
             return {"ok": True, "symbol": sym, "timeframe": tf_str, "livePrice": live_price, "candles": candles}
+
+        if action == "ticks":
+            # ดึงข้อมูล Tick ย้อนหลังจริงจาก Broker ที่เชื่อมต่ออยู่เพื่อใช้ Backtest แบบ Tick-by-Tick (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-6, RULE-17]
+            acc = mt5.account_info()
+            currency = str(acc.currency) if acc and acc.currency else "USD"
+            broker_name = str(acc.company or acc.server or "MT5 Broker") if acc else "MT5 Broker"
+            is_cent = currency.upper() == "USC"
+            base_sym = str(payload.get("symbol", "XAUUSD")).upper()
+            days = max(1, min(30, int(payload.get("days", 7))))
+            max_ticks = max(500, min(80000, int(payload.get("maxTicks", 35000))))
+            sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
+            if not sym:
+                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym}"}
+            from datetime import datetime, timedelta, timezone
+            utc_to = datetime.now(timezone.utc)
+            utc_from = utc_to - timedelta(days=days)
+            raw_ticks = mt5.copy_ticks_range(sym, utc_from, utc_to, mt5.COPY_TICKS_ALL)
+            if raw_ticks is None or len(raw_ticks) == 0:
+                return {"ok": False, "code": "NO_TICKS", "broker": broker_name, "error": f"ไม่มีข้อมูล Tick ย้อนหลังของ {sym}"}
+            total_raw = len(raw_ticks)
+            step = max(1, total_raw // max_ticks)
+            ticks_out: List[Dict[str, Any]] = []
+            for idx in range(0, total_raw, step):
+                tk = raw_ticks[idx]
+                bid_v = float(tk["bid"])
+                ask_v = float(tk["ask"])
+                last_v = float(tk["last"]) if "last" in tk.dtype.names else 0.0
+                if bid_v <= 0 and last_v > 0:
+                    bid_v = last_v
+                if ask_v <= 0:
+                    ask_v = bid_v
+                if bid_v > 0:
+                    t_msc = int(tk["time_msc"]) if "time_msc" in tk.dtype.names and int(tk["time_msc"]) > 0 else int(tk["time"]) * 1000
+                    ticks_out.append({"t": t_msc, "bid": bid_v, "ask": ask_v})
+            return {
+                "ok": True,
+                "symbol": sym,
+                "broker": broker_name,
+                "rawCount": total_raw,
+                "tickCount": len(ticks_out),
+                "ticks": ticks_out,
+            }
 
         if action == "market_snapshot":
             # ดึง Balance + Positions + แท่งเทียนทุกคู่เงินในคำสั่งเดียวเพื่อลดความหน่วง (1 ธ.ค. ผู้ใช้สั่ง)
@@ -611,7 +730,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
 
             sym = _resolve_exness_symbol(mt5, base_sym, is_cent=is_cent)
             if not sym:
-                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym} บน Exness MT5"}
+                return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym} บน MT5 (กรุณาเปิดแสดงคู่เงินใน Market Watch)"}
 
             sym_info = mt5.symbol_info(sym)
             vol_min = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
@@ -638,6 +757,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 req_tp_dist = abs(tp - price)
                 eff_tp_dist = max(req_tp_dist, min_stop_dist)
                 tp = round(price + eff_tp_dist if side == "BUY" else price - eff_tp_dist, digits)
+            filling_modes = _get_supported_filling_modes(mt5, sym_info)
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": sym,
@@ -650,9 +770,17 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "magic": 20261130,
                 "comment": "TelmentyAI",
                 "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
+                "type_filling": filling_modes[0],
             }
-            res = mt5.order_send(request)
+            res = None
+            for fm in filling_modes:
+                request["type_filling"] = fm
+                res = mt5.order_send(request)
+                if res is not None and res.retcode == mt5.TRADE_RETCODE_DONE:
+                    break
+                # ลอง Filling Mode ถัดไปอัตโนมัติเฉพาะเมื่อโบรกเกอร์ตอบ 10030 (Unsupported filling mode)
+                if getattr(res, "retcode", None) != 10030:
+                    break
             if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
                 retcode = getattr(res, "retcode", None)
                 comment = getattr(res, "comment", "Order rejected by MT5")

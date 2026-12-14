@@ -19,8 +19,8 @@ const fsSync = require('node:fs');
 const crypto = require('node:crypto');
 const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
-const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv } = require('./tradingEngine.cjs');
-const { findMt5TerminalPath, installMt5Package, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
+const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
+const { findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const {
@@ -2717,7 +2717,7 @@ ipcMain.handle('agent:runTurn', async (_event, { messages = [], systemPrompt = '
       throw new Error(cloudProxyError);
     }
     if (cloudState.loggedIn && !cloudState.unlocked) {
-      throw new Error('กรุณาเพิ่ม API Key AI อย่างน้อย 1 Key (หรือเปิด Local AI Worker) ก่อนใช้งาน Agent AI');
+      throw new Error('กรุณาเพิ่ม API Key AI ของคุณอย่างน้อย 1 Key เพื่อใช้งาน Telmenty Agentic AI Chat (ระบบเทรดอัตโนมัติสามารถใช้งานได้ทันทีโดยใช้ API Pool กลาง)');
     }
     throw new Error('ไม่มี API Key ที่พร้อมใช้งานใน Pool กรุณาเพิ่มคีย์ฟรีในแท็บ Free API Key Hub หรือกด Reset สถานะคีย์');
   }
@@ -3492,7 +3492,10 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
       const proxyRes = await cloudClient.callAiProxy({
         messages: [{ role: 'user', content: prompt }],
         systemPrompt: analystSystemPrompt,
-        purpose: 'TRADING_ANALYST'
+        purpose: 'TRADING_ANALYST',
+        marketId,
+        cacheKey: `TRADING_ANALYST::${marketId}`,
+        cacheTtlMs: 15_000
       }).catch(() => null);
       if (proxyRes?.ok) {
         rawText = String(proxyRes.content || '');
@@ -3750,7 +3753,10 @@ async function askAiChartVision({ marketId, analysis, candles = [] }) {
       const proxyRes = await cloudClient.callAiProxy({
         messages,
         systemPrompt: 'คุณคือ AI Chart Vision Trader ที่อ่านกราฟแท่งเทียนเหมือนสายตามนุษย์ ตอบเป็น JSON เท่านั้น',
-        purpose: 'TRADING_VISION'
+        purpose: 'TRADING_VISION',
+        marketId,
+        cacheKey: `TRADING_VISION::${marketId}`,
+        cacheTtlMs: 20_000
       });
       if (proxyRes?.ok) rawText = String(proxyRes.content || '');
     }
@@ -3812,7 +3818,7 @@ function ensureTradingEngine() {
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,
-      isAuthorizedFn: () => cloudClient.getPublicState().unlocked,
+      isAuthorizedFn: () => cloudClient.getPublicState().tradingUnlocked,
       onAuthPaused: async () => {
         if (!cloudClient.getPublicState().hasToken) return;
         const res = await cloudClient.refreshSessionHeartbeat().catch(() => null);
@@ -4014,7 +4020,8 @@ ipcMain.handle('trading:browseMt5Path', async () => {
 });
 
 ipcMain.handle('trading:installMt5Pkg', async () => {
-  const res = await installMt5Package();
+  const tradingDir = path.join(os.homedir(), '.telmenty', 'trading');
+  const res = await installMt5Package(tradingDir);
   const health = res.ok ? await ensureTradingEngine().refreshMt5Health() : null;
   return { ...res, health };
 });
@@ -4097,20 +4104,37 @@ ipcMain.handle('trading:exportBacktestReport', async (_event, payload = {}) => {
   if (!report || !report.ok) {
     return { ok: false, error: 'ยังไม่มีผล Backtest สำหรับ Export (กรุณากดทดสอบย้อนหลังก่อน)' };
   }
-  const format = String(payload?.format || 'csv').toLowerCase() === 'json' ? 'json' : 'csv';
+  const reqFmt = String(payload?.format || 'csv').toLowerCase();
+  const format = reqFmt === 'json' ? 'json' : (reqFmt === 'html' ? 'html' : 'csv');
   const defaultName = `Telmenty_Backtest_${report.days || 7}D_${new Date().toISOString().slice(0, 10)}.${format}`;
+  const content = format === 'json'
+    ? JSON.stringify(report, null, 2)
+    : (format === 'html' ? formatBacktestToHtml(report) : formatBacktestToCsv(report));
+
+  // โหมดเปิดดู Report ทันที (เขียนลง ~/.telmenty/reports และเปิดใน Browser อัตโนมัติ) (15 ธ.ค. 2026 max-nakorn)
+  if (format === 'html' && payload?.openNow) {
+    const repDir = path.join(os.homedir(), '.telmenty', 'reports');
+    await fs.mkdir(repDir, { recursive: true });
+    const filePath = path.join(repDir, defaultName);
+    await fs.writeFile(filePath, content, 'utf8');
+    await shell.openPath(filePath);
+    return { ok: true, filePath, format, opened: true };
+  }
+
   const saveRes = await dialog.showSaveDialog({
     title: 'Export Backtest Result',
     defaultPath: path.join(app.getPath('documents'), defaultName),
     filters: format === 'json'
       ? [{ name: 'JSON File', extensions: ['json'] }]
-      : [{ name: 'CSV (Excel)', extensions: ['csv'] }]
+      : (format === 'html'
+        ? [{ name: 'HTML Strategy Tester Report', extensions: ['html'] }]
+        : [{ name: 'CSV (Excel)', extensions: ['csv'] }])
   });
   if (saveRes.canceled || !saveRes.filePath) return { ok: false, canceled: true };
-  const content = format === 'json'
-    ? JSON.stringify(report, null, 2)
-    : formatBacktestToCsv(report);
   await fs.writeFile(saveRes.filePath, content, 'utf8');
+  if (format === 'html' && payload?.openAfterSave) {
+    await shell.openPath(saveRes.filePath);
+  }
   return { ok: true, filePath: saveRes.filePath, format };
 });
 
@@ -4164,13 +4188,25 @@ ipcMain.handle('trading:setExecutionMode', async (_event, { mode } = {}) => {
   await eng.ensureInitialized();
   return eng.setExecutionMode(mode);
 });
-ipcMain.handle('trading:checkMt5', async () => ensureTradingEngine().refreshMt5Health());
+ipcMain.handle('trading:checkMt5', async () => {
+  const eng = ensureTradingEngine();
+  let health = await eng.refreshMt5Health();
+  if (!health?.ok && (health?.code === 'PYTHON_MISSING' || health?.code === 'MT5_PKG_MISSING')) {
+    const tradingDir = path.join(os.homedir(), '.telmenty', 'trading');
+    const prep = await ensureMt5PythonReady(tradingDir).catch(() => ({ ok: false }));
+    if (prep?.ok) {
+      health = await eng.refreshMt5Health();
+    }
+  }
+  return health;
+});
 
-// Telment Cloud Auth, 1-Key Gate & Local AI Worker IPC Handlers (2 ธ.ค. 2026 ผู้ใช้สั่ง)
+// Telment Cloud Auth, Trading Pool & Agentic Chat Key Gate IPC Handlers (15 ธ.ค. 2026 max-nakorn)
 function syncEngineWithCloudAuth() {
   const pub = cloudClient.getPublicState();
   if (!tradingEngine) return;
-  if (pub.unlocked) {
+  // อนุญาตให้ระบบเทรดอัตโนมัติทำงานทันทีที่ Login (ใช้ API Pool กลางได้แม้ยังไม่ใส่ API Key ส่วนตัว)
+  if (pub.tradingUnlocked) {
     if (tradingEngine.ledger?.autoEnabled && !tradingEngine.loopActive) {
       tradingEngine.startLoop();
     }
@@ -4255,6 +4291,35 @@ ipcMain.handle('cloud:logout', async () => {
   syncEngineWithCloudAuth();
   return res;
 });
+// ปิดออเดอร์ที่เปิดอยู่ทั้งหมด + หยุดเทรด + เตะผู้ใช้ออกทันทีเมื่อครบกำหนดเวลาใช้งาน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+let expiryLogoutInFlight = false;
+async function enforceAccountExpiryLogout(reasonMsg = 'เวลาใช้งานของคุณหมดอายุแล้ว ระบบได้ปิดออเดอร์ที่เปิดอยู่ทั้งหมดและออกจากระบบแล้ว กรุณาเติมยอดการใช้งาน') {
+  if (expiryLogoutInFlight) return { ok: true, alreadyHandled: true };
+  expiryLogoutInFlight = true;
+  try {
+    if (tradingEngine) {
+      tradingEngine.stopLoop({ preserveAutoEnabled: false });
+      await tradingEngine.closeAllPositionsAndPending({ reason: 'ACCOUNT_EXPIRED_CLOSE_ALL' }).catch((err) => {
+        logAppError('trading:expiryCloseAll', err);
+      });
+    }
+    await cloudClient.logout().catch(() => {});
+    syncEngineWithCloudAuth();
+    const nextPub = { ...cloudClient.getPublicState(), revokedReason: reasonMsg, accountExpired: true };
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.isDestroyed()) {
+        w.webContents.send('cloud:stateChanged', nextPub);
+        w.webContents.send('cloud:accountExpired', { message: reasonMsg });
+      }
+    }
+    return { ok: true, message: reasonMsg };
+  } finally {
+    expiryLogoutInFlight = false;
+  }
+}
+ipcMain.handle('cloud:triggerAccountExpiredLogout', async (_event, { message } = {}) => {
+  return enforceAccountExpiryLogout(message || undefined);
+});
 ipcMain.handle('cloud:listKeys', async () => cloudClient.listKeys());
 ipcMain.handle('cloud:submitKey', async (_event, payload = {}) => {
   const res = await cloudClient.submitKey(payload);
@@ -4301,6 +4366,13 @@ app.whenReady().then(async () => {
   // โหลด Ledger/Settings จากดิสก์ทันทีก่อนต่อ Network เพื่อกัน UI อ่านได้ค่า Default (PAPER) ตอนอัปเดตเวอร์ชัน (9 ธ.ค. 2026)
   ensureTradingEngine().init().catch((err) => logAppError('trading:init', err));
   await cloudClient.load().catch(() => {});
+  // เตรียม Python 3.12.8 + แพ็กเกจ MetaTrader5 อัตโนมัติเบื้องหลังสำหรับผู้ใช้ที่ไม่มี Python (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+  ensureMt5PythonReady(path.join(os.homedir(), '.telmenty', 'trading')).then((r) => {
+    if (r?.ok && !r.alreadyReady && tradingEngine) {
+      tradingEngine.refreshMt5Health().catch(() => {});
+    }
+  }).catch(() => {});
+
   // ต่ออายุ Session ทันทีตอนเปิดโปรแกรมหากมี Token ค้างอยู่ (กันหลุดหลัง Sleep/ข้ามวัน) (9 ธ.ค. 2026)
   if (cloudClient.getPublicState().hasToken) {
     await cloudClient.refreshSessionHeartbeat().catch(() => {});
@@ -4316,7 +4388,7 @@ app.whenReady().then(async () => {
     const hb = await cloudClient.refreshSessionHeartbeat().catch(() => null);
     if (hb?.ok) {
       const nextPub = cloudClient.getPublicState();
-      if (nextPub.unlocked && (!prevPub.unlocked || (tradingEngine?.ledger?.autoEnabled && !tradingEngine?.loopActive))) {
+      if (nextPub.tradingUnlocked && (!prevPub.tradingUnlocked || (tradingEngine?.ledger?.autoEnabled && !tradingEngine?.loopActive))) {
         syncEngineWithCloudAuth();
         for (const w of BrowserWindow.getAllWindows()) {
           if (!w.isDestroyed()) w.webContents.send('cloud:stateChanged', nextPub);
@@ -4326,6 +4398,17 @@ app.whenReady().then(async () => {
   }, 60_000);
   hbTimer.unref?.();
   appTimers.push(hbTimer);
+
+  // เฝ้าตรวจเวลาหมดอายุการใช้งานทุก 1 วินาที (ทำงานแม้พับหน้าต่าง) — ครบเวลาปิดออเดอร์ทั้งหมดและเตะออกทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const expiryWatchdog = setInterval(() => {
+    const pub = cloudClient.getPublicState();
+    if (!pub.hasToken || pub.isPrivileged) return;
+    if (pub.telmentyExpiresAt > 0 && Date.now() >= pub.telmentyExpiresAt) {
+      enforceAccountExpiryLogout().catch(() => {});
+    }
+  }, 1_000);
+  expiryWatchdog.unref?.();
+  appTimers.push(expiryWatchdog);
 
   const workerTimer = setInterval(() => {
     const st = cloudClient.getPublicState();

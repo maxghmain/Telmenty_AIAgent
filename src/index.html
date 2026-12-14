@@ -37,9 +37,11 @@
         <img src="../public/img/logo-nobg.png" alt="Telmenty" width="34" height="34" />
         <div>
           <h2 style="margin:0; font-size:18px;">Telmenty Agent AI — Authentication Gate</h2>
-          <div class="muted" style="font-size:12px;">กรุณาเข้าสู่ระบบและยืนยัน API Key AI อย่างน้อย 1 Key ก่อนเข้าใช้งานโปรแกรม</div>
+          <div class="muted" style="font-size:12px;">กรุณาเข้าสู่ระบบเพื่อเริ่มใช้งานเทรดอัตโนมัติ (ใช้ Pool กลางได้ทันทีโดยไม่ต้องใส่ API Key)</div>
         </div>
       </div>
+
+      <div id="gate-expiry-alert" class="hidden" style="margin-bottom:10px; padding:10px 12px; border-radius:8px; border:1px solid rgba(248,113,113,0.55); background:rgba(127,29,29,0.28); color:#fecaca; font-size:12.5px; font-weight:600;"></div>
 
       <div id="gate-step-login">
         <div class="inline-row" style="gap:8px; margin-bottom:10px;">
@@ -134,6 +136,7 @@
               <button class="icon-btn" id="btn-cloud-auth" data-tip="Telment Cloud Login & 1-Key Pool Gate">
                 <span class="badge" id="badge-cloud-auth">Cloud: Guest</span>
               </button>
+              <span class="badge hidden" id="badge-usage-expiry" data-tip="เวลาใช้งานคงเหลือของบัญชี">⏳ ถาวร</span>
               <span class="badge" id="stat-tokens">0 tokens</span>
             </div>
             <div class="toolbar-group">
@@ -215,6 +218,13 @@
                 </button>
               </div>
               <span class="badge" data-tip="โหมดวิเคราะห์เท่านั้น (ไม่ส่งคำสั่งซื้อขายจริง)">Read-Only</span>
+            </div>
+            <div id="chat-key-gate-banner" class="hidden" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 10px; margin-bottom:8px; border-radius:8px; border:1px solid rgba(251,191,36,0.45); background:rgba(251,191,36,0.1); font-size:12px;">
+              <span>🔒 <strong>โหมดเทรดอัตโนมัติพร้อมใช้งานแล้ว (ใช้ API Pool กลาง)</strong> — หากต้องการใช้ <strong>Telmenty Agentic AI Chat</strong> กรุณาเพิ่ม API Key ของคุณ</span>
+              <div class="inline-row" style="gap:6px;">
+                <button type="button" class="icon-btn btn-xs btn-primary" id="btn-chat-open-trading">📈 เปิด Auto-Trading</button>
+                <button type="button" class="icon-btn btn-xs" id="btn-chat-open-cloud-key">🔑 เพิ่ม API Key</button>
+              </div>
             </div>
             <div id="composer-image-preview" class="composer-image-preview hidden"></div>
             <textarea id="chat-input" rows="3" placeholder="วางภาพด้วย Ctrl+V หรือพิมพ์คำสั่งได้เลย... Enter เพื่อส่ง / Shift+Enter ขึ้นบรรทัดใหม่"></textarea>
@@ -616,6 +626,7 @@
             </div>
             <canvas id="trading-chart-canvas" width="760" height="320" class="trading-chart-canvas"></canvas>
           </div>
+          <div id="trading-news-banner" class="trading-market-card" style="margin:8px 0 6px 0; padding:8px 12px;"></div>
           <div id="trading-market-toggles" class="inline-row" style="gap:6px; flex-wrap:wrap; margin:8px 0;"></div>
           <div class="trading-markets-grid" id="trading-markets-grid"></div>
           <div id="trading-backtest-result" class="trading-market-card hidden" style="margin-top:10px;"></div>
@@ -769,6 +780,21 @@
           </div>
           <ul id="cloud-pool-keys-list" class="file-tree" style="max-height:180px;"></ul>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM HTML MODAL: แจ้งเตือนเวลาใช้งานใกล้หมด & นับถอยหลัง 1 นาทีสุดท้าย (15 ธ.ค. 2026 ผู้ใช้สั่ง) -->
+  <div id="modal-expiry-warning" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal" style="max-width:480px;">
+      <h3 id="expiry-warn-title" style="margin:0 0 8px 0; color:#fbbf24;">⚠️ แจ้งเตือนเวลาใช้งานใกล้หมด</h3>
+      <p id="expiry-warn-body" style="font-size:13px; line-height:1.6; margin:0 0 12px 0;"></p>
+      <div id="expiry-countdown-wrap" class="hidden" style="text-align:center; padding:12px; margin-bottom:12px; border-radius:10px; background:rgba(127,29,29,0.3); border:1px solid rgba(248,113,113,0.5);">
+        <div class="muted" style="font-size:11px;">กำลังนับถอยหลังก่อนปิดออเดอร์ทั้งหมดและออกจากระบบ</div>
+        <div id="expiry-countdown-clock" style="font-size:32px; font-weight:800; color:#f87171; font-variant-numeric:tabular-nums;">60s</div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="icon-btn btn-primary" id="btn-expiry-warn-ok">รับทราบ</button>
       </div>
     </div>
   </div>

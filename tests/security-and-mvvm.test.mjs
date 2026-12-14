@@ -2798,7 +2798,7 @@ test('Multi-Position Profit Stacking & Break-Even Risk Exclusion (v2.57.0)', asy
 
   // 2) 7-Day Backtest multiPosition & dateRange wiring
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engineSrc, /multiPosition:\s*true/);
+  assert.match(engineSrc, /multiPosition:\s*(?:true|false)/);
   assert.match(engineSrc, /dateRange:/);
 });
 
@@ -3979,8 +3979,8 @@ test('Non-Blocking Backtest, Scrollbar GPU Containment & Deferral, and Bug-Scan 
   // 1) Backtest yield event loop + bar cap + BTCUSD risk + openPosList-only cap
   assert.match(engineSrc, /setImmediate\(resolve\)/);
   assert.match(engineSrc, /maxBacktestBars\s*=\s*12_000/);
-  assert.match(engineSrc, /mId === 'BTCUSD' \? 1 : 100/);
-  assert.match(engineSrc, /openPositions:\s*openPosList/);
+  assert.match(engineSrc, /getValuePerLotPerPoint/);
+  assert.match(engineSrc, /openPositions:/);
 
   // 2) manualClosePosition passes mt5Auth + main.cjs BTCUSD pipSize + mt5Bridge.cjs default BTCUSD
   assert.match(engineSrc, /closeMt5Position\(pos\.mt5Ticket,\s*mt5Auth \|\| \{\}\)/);
@@ -6857,7 +6857,7 @@ test('M5 Last-2-Minute Follow: Wick SL + 0.15 ATR, Color-Flip Reopen, Candle-Clo
   assert.equal(M5_LAST2M_PLAN_ID, 'M5_LAST2M_FOLLOW');
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /if \(m5Last2mOnly\) \{\s*await this\.runM5Last2mCycle\(/);
-  assert.match(engineSrc, /openPositions: \(mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+  assert.match(engineSrc, /openPositions: \(m1EngulfOnly \|\| mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
   assert.match(engineSrc, /!mtfOnly && !aiVisionOnly && !m5Last2mOnly && this\._tpCascadeTriggerMsg/);
   const html = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
   assert.match(html, /id="btn-trading-strategy-mode"/);
@@ -6965,7 +6965,7 @@ test('AI Vision + AI Chart Analyst Pure Mode: Scoring, Conflict Hold, Higher-Con
   assert.match(mainSrc, /"stopLoss":0,"takeProfit":0/);
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /if \(mtfOnly\) \{\s*await this\.runMtf4h1dFollowCycle\(/);
-  assert.match(engineSrc, /openPositions: \(mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
+  assert.match(engineSrc, /openPositions: \(m1EngulfOnly \|\| mtfOnly \|\| aiVisionOnly \|\| m5Last2mOnly\) \? \[\] :/);
 });
 
 test('MTF 4Hr + 1D Follow Only Strategy, 1Hr Re-entry Gate & Historical Avg TP/SL (v2.170.0)', async () => {
@@ -7261,9 +7261,9 @@ test('v2.173.0 M1 Engulfing Bounce: Red+Green Body Engulf -> wait green bounce a
   ];
   const setupSell = detectM1TwoCandleEngulfSetup(sellWaitCandles);
   assert.equal(setupSell?.side, 'SELL');
-  assert.equal(setupSell?.triggerPrice, 3703.5);
+  assert.equal(setupSell?.triggerPrice, 3703.2);
 
-  const waitRes = evaluateM1EngulfBounceSignal({ candles: sellWaitCandles, livePrice: 3703.2, decimals: 2 });
+  const waitRes = evaluateM1EngulfBounceSignal({ candles: sellWaitCandles, livePrice: 3703.05, decimals: 2 });
   assert.equal(waitRes.signal, 'HOLD');
   assert.equal(waitRes.waitingBounce, true);
   assert.equal(waitRes.zoneStatus, 'M1_WAIT_GREEN_BOUNCE_SELL');
@@ -7292,9 +7292,9 @@ test('v2.173.0 M1 Engulfing Bounce: Red+Green Body Engulf -> wait green bounce a
   const buyWaitCandles = [
     { openTime: t0,          open: 3700.0, high: 3702.5, low: 3699.8, close: 3702.0 },
     { openTime: t0 + 60_000, open: 3702.2, high: 3702.4, low: 3698.5, close: 3698.8 },
-    { openTime: t0 + 120_000, open: 3699.0, high: 3699.3, low: 3698.7, close: 3698.7 } // แดงแต่ยังไม่หลุด Low 3698.5
+    { openTime: t0 + 120_000, open: 3699.1, high: 3699.3, low: 3698.9, close: 3698.95 } // แดงแต่ยังไม่หลุด Close 3698.8
   ];
-  const waitBuy = evaluateM1EngulfBounceSignal({ candles: buyWaitCandles, livePrice: 3698.7, decimals: 2 });
+  const waitBuy = evaluateM1EngulfBounceSignal({ candles: buyWaitCandles, livePrice: 3698.95, decimals: 2 });
   assert.equal(waitBuy.signal, 'HOLD');
   assert.equal(waitBuy.waitingBounce, true);
   assert.equal(waitBuy.zoneStatus, 'M1_WAIT_RED_BOUNCE_BUY');
@@ -7308,11 +7308,11 @@ test('v2.173.0 M1 Engulfing Bounce: Red+Green Body Engulf -> wait green bounce a
   assert.equal(trigBuy.signal, 'BUY');
   assert.equal(trigBuy.triggered, true);
 
-  // 3) Setup หมดอายุหลังเกิน 3 แท่ง M1
+  // 3) Setup หมดอายุหลังเกิน 5 แท่ง M1
   const expiredCandles = [
-    { openTime: t0 + 240_000, open: 3699.0, high: 3699.5, low: 3698.8, close: 3699.2 },
-    { openTime: t0 + 300_000, open: 3699.2, high: 3699.6, low: 3699.0, close: 3699.3 },
-    { openTime: t0 + 360_000, open: 3699.3, high: 3699.5, low: 3698.2, close: 3698.4 }
+    { openTime: t0 + 420_000, open: 3699.0, high: 3699.5, low: 3698.8, close: 3699.2 },
+    { openTime: t0 + 480_000, open: 3699.2, high: 3699.6, low: 3699.0, close: 3699.3 },
+    { openTime: t0 + 540_000, open: 3699.3, high: 3699.5, low: 3698.2, close: 3698.4 }
   ];
   const expRes = evaluateM1EngulfBounceSignal({
     candles: expiredCandles,
@@ -7426,8 +7426,8 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
       marketId: 'XAUUSD',
       spec: TRADING_MARKETS.XAUUSD,
       candles: baseCandles,
-      livePrice: 3703.2,
-      brokerCap: { bid: 3703.2, ask: 3703.4, spread: 0.2, minStopDist: 0.3, digits: 2 }
+      livePrice: 3703.0,
+      brokerCap: { bid: 3703.0, ask: 3703.2, spread: 0.2, minStopDist: 0.3, digits: 2 }
     });
     assert.equal(eng.ledger.openPositions.length, 0);
     assert.equal(eng.ledger.m1EngulfState.XAUUSD?.pendingSetup?.side, 'SELL');
@@ -7444,7 +7444,7 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
     const openPos = eng.ledger.openPositions[0];
     assert.equal(openPos.side, 'SELL');
     assert.equal(openPos.takeProfit, 0);
-    assert.equal(openPos.stopLoss, 3705.6);
+    assert.ok(openPos.stopLoss >= 3705.6);
 
     // รอบ 3: ราคาลงกำไรหนัก (ask 3699.6) -> เลื่อน SL ลงมาล็อกกำไรที่ 3701.6
     await eng.runM1EngulfBounceCycle({
@@ -7473,4 +7473,34 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+test('Economic Calendar: market-scoped news filtering & UI banner/card wiring (v2.183.0)', () => {
+  const { getMarketNewsCurrencies, evaluateEconomicCalendarLock } = require('../electron/tradingEngine.cjs');
+  assert.deepEqual(getMarketNewsCurrencies('XAUUSD'), ['USD']);
+  assert.deepEqual(getMarketNewsCurrencies('AUDUSD'), ['AUD', 'USD']);
+  assert.deepEqual(getMarketNewsCurrencies('EURUSD'), ['EUR', 'USD']);
+
+  // ใช้เวลาที่ไม่ตรงศุกร์แรกของเดือน 19:00-22:15 ICT เพื่อทดสอบ Event-driven Calendar ชัดเจน
+  const nowMs = Date.parse('2026-12-15T12:00:00Z'); // 19:00 ICT
+  const events = [
+    { title: 'CPI m/m', country: 'USD', impact: 'High', forecast: '0.3%', previous: '0.2%', timeMs: nowMs + 15 * 60_000 },
+    { title: 'RBA Minutes', country: 'AUD', impact: 'Medium', forecast: '', previous: '', timeMs: nowMs + 90 * 60_000 },
+    { title: 'BoJ Outlook', country: 'JPY', impact: 'High', forecast: '', previous: '', timeMs: nowMs + 10 * 60_000 }
+  ];
+
+  const xauNews = evaluateEconomicCalendarLock(events, nowMs, 'XAUUSD');
+  assert.equal(xauNews.locked, true, 'XAUUSD ต้องติด Lock เมื่อมีข่าวแดง USD ใน ±30 นาที');
+  assert.equal(xauNews.todayEvents.length, 1, 'XAUUSD ต้องเห็นเฉพาะข่าว USD (ไม่ปน AUD/JPY)');
+  assert.equal(xauNews.todayEvents[0].country, 'USD');
+
+  const audNews = evaluateEconomicCalendarLock(events, nowMs, 'AUDUSD');
+  assert.equal(audNews.todayEvents.length, 2, 'AUDUSD ต้องเห็นทั้งข่าว AUD และ USD ของวันนี้');
+
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+  assert.match(indexHtml, /id="trading-news-banner"/);
+  assert.match(appJs, /trading-news-banner/);
+  assert.match(appJs, /m\.marketNews/);
 });

@@ -20,31 +20,60 @@ const BRIDGE_SCRIPT = path.join(__dirname, 'mt5Bridge.py').replace(/app\.asar([\
 const EXNESS_MT5_INSTALLER_URL = 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe';
 const OFFICIAL_PYTHON_INSTALLER_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe';
 
+const MT5_SUPPORTED_PY_MIN = [3, 8];
+const MT5_SUPPORTED_PY_MAX = [3, 12];
+
+/**
+ * ตรวจสอบว่าเป็นเวอร์ชัน Python ที่ MetaTrader5 บน Windows รองรับจริง (3.8 - 3.12, 64-bit)
+ * ป้องกัน Error: "No matching distribution found for MetaTrader5" บน Python 3.13+ (14 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function isSupportedMt5PythonSpec(major, minor, is64Bit = true) {
+  const maj = Number(major);
+  const min = Number(minor);
+  if (!is64Bit || !Number.isFinite(maj) || !Number.isFinite(min)) return false;
+  if (maj !== MT5_SUPPORTED_PY_MIN[0]) return false;
+  return min >= MT5_SUPPORTED_PY_MIN[1] && min <= MT5_SUPPORTED_PY_MAX[1];
+}
+
 let cachedPythonSpec = undefined;
 function resolvePythonExecutable(forceRefresh = false) {
   if (!forceRefresh && cachedPythonSpec !== undefined) return cachedPythonSpec;
-  const candidates = [{ cmd: 'python', prefixArgs: [] }, { cmd: 'py', prefixArgs: ['-3'] }];
+  // จัดลำดับหา Python 3.12 -> 3.11 -> 3.10 -> 3.9 -> 3.8 ก่อนเสมอ เพื่อไม่ให้หยิบ Python 3.13/3.14 มาติดตั้ง MetaTrader5 แล้วพัง
+  const candidates = [
+    { cmd: 'py', prefixArgs: ['-3.12'] },
+    { cmd: 'py', prefixArgs: ['-3.11'] },
+    { cmd: 'py', prefixArgs: ['-3.10'] },
+    { cmd: 'py', prefixArgs: ['-3.9'] },
+    { cmd: 'py', prefixArgs: ['-3.8'] }
+  ];
   const roots = [
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python'),
     'C:\\',
     process.env.ProgramFiles || 'C:\\Program Files'
   ].filter(Boolean);
+  const foundExe = [];
   for (const root of roots) {
     try {
       const dirs = fs.readdirSync(root, { withFileTypes: true });
       for (const d of dirs) {
         if (!d.isDirectory() || !/^python3/i.test(d.name)) continue;
         const exe = path.join(root, d.name, 'python.exe');
-        if (fs.existsSync(exe)) candidates.push({ cmd: exe, prefixArgs: [] });
+        if (fs.existsSync(exe)) foundExe.push({ name: d.name, exe });
       }
     } catch {
       // ignore permission errors
     }
   }
+  foundExe.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+  for (const item of foundExe) {
+    candidates.push({ cmd: item.exe, prefixArgs: [] });
+  }
+  candidates.push({ cmd: 'python', prefixArgs: [] }, { cmd: 'py', prefixArgs: ['-3'] });
+
+  const pyCheck = 'import sys; v=sys.version_info[:2]; sys.exit(0 if (sys.maxsize > 2**32 and (3,8) <= v <= (3,12)) else 1)';
   for (const c of candidates) {
     try {
-      // ตรวจว่าเป็น Python 64-bit จริง (แพ็กเกจ MetaTrader5 บน Windows รองรับเฉพาะ 64-bit เท่านั้น) (2 ธ.ค. ผู้ใช้สั่ง)
-      const r = spawnSync(c.cmd, [...c.prefixArgs, '-c', 'import sys; sys.exit(0 if sys.maxsize > 2**32 else 1)'], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
+      const r = spawnSync(c.cmd, [...c.prefixArgs, '-c', pyCheck], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
       if (r.status === 0) {
         cachedPythonSpec = c;
         return c;
@@ -61,10 +90,24 @@ const COMMON_MT5_PATHS = [
   'C:\\Program Files\\MetaTrader 5 EXNESS\\terminal64.exe',
   'C:\\Program Files\\Exness\\MetaTrader 5\\terminal64.exe',
   'C:\\Program Files\\MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\XM Global MT5\\terminal64.exe',
+  'C:\\Program Files\\ICMarkets - MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\Pepperstone MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\FBS MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\Vantage International MT5\\terminal64.exe',
+  'C:\\Program Files\\HFM MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\OctaFX MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\RoboForex - MetaTrader 5\\terminal64.exe',
+  'C:\\Program Files\\Tickmill MT5 Terminal\\terminal64.exe',
+  'C:\\Program Files\\Eightcap MetaTrader 5\\terminal64.exe',
   'C:\\Program Files (x86)\\MetaTrader 5 EXNESS\\terminal64.exe',
   'C:\\Program Files (x86)\\MetaTrader 5\\terminal64.exe'
 ];
 
+/**
+ * ค้นหา terminal64.exe ของทุก Broker บนเครื่อง (Exness, XM, IC Markets, Pepperstone, FBS, Vantage, HFM, OctaFX, RoboForex, Tickmill ฯลฯ)
+ * สแกนโฟลเดอร์ย่อยชั้นที่ 1 ทั้งหมดโดยไม่จำกัดเฉพาะชื่อโฟลเดอร์ Exness/MT5 (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
 function findMt5TerminalPath() {
   for (const p of COMMON_MT5_PATHS) {
     if (fs.existsSync(p)) return p;
@@ -72,19 +115,20 @@ function findMt5TerminalPath() {
   const roots = [
     process.env.ProgramFiles || 'C:\\Program Files',
     process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
-    path.join(process.env.LOCALAPPDATA || '', 'Programs')
+    path.join(process.env.LOCALAPPDATA || '', 'Programs'),
+    'C:\\',
+    'D:\\'
   ].filter(Boolean);
   for (const root of roots) {
     try {
       const dirs = fs.readdirSync(root, { withFileTypes: true });
       for (const d of dirs) {
         if (!d.isDirectory()) continue;
-        if (!/metatrader|exness|mt5/i.test(d.name)) continue;
         const candidate = path.join(root, d.name, 'terminal64.exe');
         if (fs.existsSync(candidate)) return candidate;
       }
     } catch {
-      // ignore permission errors
+      // ignore permission errors or missing drives
     }
   }
   return '';
@@ -231,9 +275,13 @@ async function installMt5Package(downloadDir) {
   // หยุด MT5 Python Daemon ชั่วคราวก่อน pip install/upgrade เพื่อปลดล็อกไฟล์ _core.cp312-win_amd64.pyd (กัน WinError 5 Access is denied) (3 ธ.ค. แก้ Bug VPS)
   stopMt5Daemon('PKG_INSTALL');
   await new Promise((r) => setTimeout(r, 300));
+  const hasPip = spawnSync(py.cmd, [...py.prefixArgs, '-m', 'pip', '--version'], { windowsHide: true, timeout: 5000, stdio: 'ignore' }).status === 0;
+  if (!hasPip) {
+    spawnSync(py.cmd, [...py.prefixArgs, '-m', 'ensurepip', '--upgrade'], { windowsHide: true, timeout: 45_000, stdio: 'ignore' });
+  }
   return await new Promise((resolve) => {
     let settled = false;
-    const child = spawn(py.cmd, [...py.prefixArgs, '-m', 'pip', 'install', '--upgrade', 'MetaTrader5'], {
+    const child = spawn(py.cmd, [...py.prefixArgs, '-m', 'pip', 'install', '--prefer-binary', '--upgrade', 'MetaTrader5'], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -252,7 +300,11 @@ async function installMt5Package(downloadDir) {
       settled = true;
       clearTimeout(timer);
       if (code === 0) cachedPkgInstalled = true;
-      resolve({ ok: code === 0, pythonInstalled: true, stdout: out.slice(-400), stderr: err.slice(-400) });
+      const errTail = err.slice(-400);
+      const friendlyErr = code !== 0 && /No matching distribution|satisfies the requirement/i.test(errTail)
+        ? 'Python ในเครื่องไม่รองรับ MetaTrader5 (ต้องใช้ Python 3.8–3.12 64-bit) — กด Auto-Install MT5 เพื่อให้ระบบติดตั้ง Python 3.12.8 อัตโนมัติ'
+        : (code !== 0 ? errTail : '');
+      resolve({ ok: code === 0, pythonInstalled: true, stdout: out.slice(-400), stderr: errTail, error: friendlyErr });
     });
     child.on('error', (e) => {
       if (settled) return;
@@ -534,9 +586,41 @@ async function getMt5Candles(symbol, timeframe = 'M1', count = 60, auth = {}) {
   return await runMt5BridgeCommand({ action: 'candles', symbol, timeframe, count, ...auth }, timeoutMs);
 }
 
+/**
+ * ดึงข้อมูล Tick ย้อนหลังจริงจาก Broker MT5 (bid/ask/time_msc) เพื่อใช้ทดสอบ Backtest แบบละเอียดทีละ Tick (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+async function getMt5Ticks(symbol, days = 7, maxTicks = 35_000, auth = {}) {
+  return await runMt5BridgeCommand({ action: 'ticks', symbol, days, maxTicks, ...auth }, 30_000);
+}
+
 async function getMt5MarketSnapshot(symbols = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD'], timeframe = 'M1', count = 300, auth = {}) {
   const timeoutMs = (Number(count) > 500 || (auth && auth.login)) ? 38_000 : 20_000;
   return await runMt5BridgeCommand({ action: 'market_snapshot', symbols, timeframe, count, ...auth }, timeoutMs);
+}
+
+let autoProvisionInFlight = null;
+let lastAutoProvisionAt = 0;
+/**
+ * ติดตั้ง Python 3.12.8 + แพ็กเกจ MetaTrader5 ให้อัตโนมัติสำหรับเครื่องผู้ใช้ที่ไม่มี Python เลย
+ * ทำงานแบบ Single-Flight และมี Cooldown 5 นาทีเพื่อไม่ให้รันซ้ำซ้อนบนเครื่องที่ออฟไลน์ (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+async function ensureMt5PythonReady(downloadDir, { force = false } = {}) {
+  const existingPy = resolvePythonExecutable(force);
+  if (existingPy && (await isMt5PythonPkgInstalled())) {
+    return { ok: true, alreadyReady: true };
+  }
+  const now = Date.now();
+  if (!force && (now - lastAutoProvisionAt) < 300_000) {
+    return { ok: false, skippedCooldown: true };
+  }
+  if (autoProvisionInFlight) return await autoProvisionInFlight;
+  lastAutoProvisionAt = now;
+  autoProvisionInFlight = (async () => {
+    return await installMt5Package(downloadDir);
+  })().finally(() => {
+    autoProvisionInFlight = null;
+  });
+  return await autoProvisionInFlight;
 }
 
 let setupInFlight = null;
@@ -592,9 +676,11 @@ module.exports = {
   setMt5BridgeLogger,
   checkVpsPrerequisites,
   findMt5TerminalPath,
+  isSupportedMt5PythonSpec,
   resolvePythonExecutable,
   ensurePythonInstalled,
   isMt5PythonPkgInstalled,
+  ensureMt5PythonReady,
   launchMt5Minimized,
   suppressMt5WindowLoop,
   installMt5Package,
@@ -610,5 +696,6 @@ module.exports = {
   getMt5OrderManagerSnapshot,
   getMt5Positions,
   getMt5Candles,
+  getMt5Ticks,
   getMt5MarketSnapshot
 };
