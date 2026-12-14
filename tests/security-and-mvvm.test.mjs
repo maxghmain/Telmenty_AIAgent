@@ -3148,13 +3148,13 @@ test('1-Second Chained Scan Loop & Smart Ledger Throttle (v2.65.0)', async () =>
     engine.refreshMt5Health = async () => ({});
     await engine.init();
 
-    // PAPER mode enforces >= 3000ms safety floor (FastScan3s v2.105.0)
-    assert.equal(engine.ledger.scanIntervalMs, 5000);
-    assert.equal(engine.resolveEffectiveScanIntervalMs(), 5000);
+    // PAPER mode enforces >= 3000ms safety floor (FastScan3s v2.105.0; default scanIntervalMs=1000 for M1 v2.173.0)
+    assert.equal(engine.ledger.scanIntervalMs, 1000);
+    assert.equal(engine.resolveEffectiveScanIntervalMs(), 3000);
 
     // MT5_LOCAL mode supports 1000ms when configured
     engine.ledger.executionMode = 'MT5_LOCAL';
-    assert.equal(engine.resolveEffectiveScanIntervalMs(), 5000);
+    assert.equal(engine.resolveEffectiveScanIntervalMs(), 1000);
 
     // Configurable via setStrategyConfig
     await engine.setStrategyConfig({ scanIntervalMs: 3000 });
@@ -4698,7 +4698,7 @@ test('3-Second Fast Scan, Non-Blocking News, No Verbose AI Essay & TP Extension 
   assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
 
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engineSrc, /scanIntervalMs:\s*5000/);
+  assert.match(engineSrc, /scanIntervalMs:\s*1000/);
   assert.match(engineSrc, /this\.newsInFlight/);
   assert.match(engineSrc, /hasFullHistory \? 60 : 300/);
   assert.match(engineSrc, /analysis\.activePlan !== TRADING_PLANS\.M5_CANDLE_PULLBACK/);
@@ -7235,4 +7235,242 @@ test('v2.172.0 Order Manager: preload exposes order manager API via contextBridg
   assert.doesNotMatch(view, /window\.prompt\(|window\.confirm\(/, 'ห้ามใช้ window.prompt/confirm ใช้ Custom Modal');
   const { escapeHtml } = await import('../src/views/orderManagerView.js');
   assert.equal(escapeHtml('<img onerror=x>'), '&lt;img onerror=x&gt;');
+});
+
+// ============================================================================
+// v2.173.0 ยกเครื่องกลยุทธ์หลักเป็น M1 2-Candle Body Engulfing + รอเด้งทะลุ High/Low
+// + ปิด Order ด้วยการเลื่อน SL สูตร Order Manager อิงเส้นราคาอัตโนมัติทุก Scan (14 ธ.ค. 2026)
+// ============================================================================
+test('v2.173.0 M1 Engulfing Bounce: Red+Green Body Engulf -> wait green bounce above High -> SELL (and mirror BUY)', async () => {
+  const {
+    STRATEGY_MODE_M1_ENGULF_BOUNCE,
+    M1_ENGULF_BOUNCE_PLAN_ID,
+    detectM1TwoCandleEngulfSetup,
+    evaluateM1EngulfBounceSignal
+  } = require('../electron/tradingEngine.cjs');
+
+  assert.equal(STRATEGY_MODE_M1_ENGULF_BOUNCE, 'M1_ENGULF_BOUNCE');
+  assert.equal(M1_ENGULF_BOUNCE_PLAN_ID, 'M1_ENGULF_BOUNCE');
+
+  const t0 = 1_797_300_000_000;
+  // 1) SELL Setup: prev1 แดง (3702 -> 3700), prev2 เขียวกินเนื้อเทียนขึ้นไป (3699.8 -> 3703.2, high 3703.5)
+  const sellWaitCandles = [
+    { openTime: t0,          open: 3702.0, high: 3702.5, low: 3699.5, close: 3700.0 },
+    { openTime: t0 + 60_000, open: 3699.8, high: 3703.5, low: 3699.6, close: 3703.2 },
+    { openTime: t0 + 120_000, open: 3703.0, high: 3703.3, low: 3702.5, close: 3703.2 } // เขียวแต่ยังไม่ทะลุ High 3703.5
+  ];
+  const setupSell = detectM1TwoCandleEngulfSetup(sellWaitCandles);
+  assert.equal(setupSell?.side, 'SELL');
+  assert.equal(setupSell?.triggerPrice, 3703.5);
+
+  const waitRes = evaluateM1EngulfBounceSignal({ candles: sellWaitCandles, livePrice: 3703.2, decimals: 2 });
+  assert.equal(waitRes.signal, 'HOLD');
+  assert.equal(waitRes.waitingBounce, true);
+  assert.equal(waitRes.zoneStatus, 'M1_WAIT_GREEN_BOUNCE_SELL');
+
+  // แท่งปัจจุบันเด้งเขียวสูงกว่า High (3703.6 >= 3703.5 และ > open 3703.0) -> ยิง SELL ทันที
+  const trigSell = evaluateM1EngulfBounceSignal({
+    candles: sellWaitCandles,
+    livePrice: 3703.6,
+    pendingSetup: waitRes.activeSetup,
+    decimals: 2
+  });
+  assert.equal(trigSell.signal, 'SELL');
+  assert.equal(trigSell.triggered, true);
+
+  // Setup เดิมที่เทรดไปแล้วต้องไม่ยิงซ้ำ
+  const dupSell = evaluateM1EngulfBounceSignal({
+    candles: sellWaitCandles,
+    livePrice: 3703.8,
+    pendingSetup: waitRes.activeSetup,
+    lastTradedSetupKey: setupSell.setupKey,
+    decimals: 2
+  });
+  assert.equal(dupSell.signal, 'HOLD');
+
+  // 2) BUY Setup (กลับด้าน 100%): prev1 เขียว (3700 -> 3702), prev2 แดงกินเนื้อเทียนลงมา (3702.2 -> 3698.8, low 3698.5)
+  const buyWaitCandles = [
+    { openTime: t0,          open: 3700.0, high: 3702.5, low: 3699.8, close: 3702.0 },
+    { openTime: t0 + 60_000, open: 3702.2, high: 3702.4, low: 3698.5, close: 3698.8 },
+    { openTime: t0 + 120_000, open: 3699.0, high: 3699.3, low: 3698.7, close: 3698.7 } // แดงแต่ยังไม่หลุด Low 3698.5
+  ];
+  const waitBuy = evaluateM1EngulfBounceSignal({ candles: buyWaitCandles, livePrice: 3698.7, decimals: 2 });
+  assert.equal(waitBuy.signal, 'HOLD');
+  assert.equal(waitBuy.waitingBounce, true);
+  assert.equal(waitBuy.zoneStatus, 'M1_WAIT_RED_BOUNCE_BUY');
+
+  const trigBuy = evaluateM1EngulfBounceSignal({
+    candles: buyWaitCandles,
+    livePrice: 3698.4,
+    pendingSetup: waitBuy.activeSetup,
+    decimals: 2
+  });
+  assert.equal(trigBuy.signal, 'BUY');
+  assert.equal(trigBuy.triggered, true);
+
+  // 3) Setup หมดอายุหลังเกิน 3 แท่ง M1
+  const expiredCandles = [
+    { openTime: t0 + 240_000, open: 3699.0, high: 3699.5, low: 3698.8, close: 3699.2 },
+    { openTime: t0 + 300_000, open: 3699.2, high: 3699.6, low: 3699.0, close: 3699.3 },
+    { openTime: t0 + 360_000, open: 3699.3, high: 3699.5, low: 3698.2, close: 3698.4 }
+  ];
+  const expRes = evaluateM1EngulfBounceSignal({
+    candles: expiredCandles,
+    livePrice: 3698.4,
+    pendingSetup: waitBuy.activeSetup,
+    decimals: 2
+  });
+  assert.equal(expRes.signal, 'HOLD');
+  assert.equal(expRes.expired, true);
+});
+
+test('v2.173.0 M1 Order Manager Trailing SL: initial SL (tp=0), Break-Even +10 pip, Lock Profit continuous, never moves SL backward', async () => {
+  const {
+    resolveM1InitialSl,
+    computeM1OrderManagerTrailingSl
+  } = require('../electron/tradingEngine.cjs');
+
+  // ทอง XAUUSD Default Order Manager: trailDistance=2, minLockProfit=1, breakEvenPips=10, pipSize=0.1
+  const initSell = resolveM1InitialSl({
+    marketId: 'XAUUSD',
+    side: 'SELL',
+    entryPrice: 3700.0,
+    brokerCap: { bid: 3700.0, ask: 3700.2, spread: 0.2, minStopDist: 0.3, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(initSell.stopLoss, 3702.0);
+  assert.equal(initSell.takeProfit, 0, 'ไม่ตั้ง Hard TP สั้น เพื่อให้ปิดไม้ด้วย Trailing SL เท่านั้น');
+
+  const posSell = { side: 'SELL', entryPrice: 3700.0, stopLoss: 3702.0 };
+  // ก) ไม้ยังขาดทุน (ask 3700.8) -> ห้ามถอย SL ออก (candidate = 3702.8 แย่กว่า 3702.0)
+  const losing = computeM1OrderManagerTrailingSl({
+    pos: posSell,
+    marketId: 'XAUUSD',
+    brokerCap: { bid: 3700.6, ask: 3700.8, spread: 0.2, minStopDist: 0.3, digits: 2 }
+  });
+  assert.equal(losing.shouldMove, false);
+  assert.equal(losing.reason, 'KEEP_BETTER_SL');
+
+  // ข) กำไรเล็กน้อย (ask 3698.4 -> กำไร 1.6, candidate 3700.4 ยังล็อก < $1) -> เลื่อน SL มากันทุน 3699.0 (-10 pip = 1.00)
+  const beRes = computeM1OrderManagerTrailingSl({
+    pos: posSell,
+    marketId: 'XAUUSD',
+    brokerCap: { bid: 3698.2, ask: 3698.4, spread: 0.2, minStopDist: 0.3, digits: 2 }
+  });
+  assert.equal(beRes.shouldMove, true);
+  assert.equal(beRes.ruleReason, 'BREAK_EVEN');
+  assert.equal(beRes.newSl, 3699.0);
+  posSell.stopLoss = beRes.newSl;
+
+  // ค) กำไรเพิ่ม (ask 3696.0 -> candidate 3698.0 ล็อกกำไรได้ $2 >= $1) -> ไต่ SL ลงมาล็อกกำไรที่ 3698.0
+  const lock1 = computeM1OrderManagerTrailingSl({
+    pos: posSell,
+    marketId: 'XAUUSD',
+    brokerCap: { bid: 3695.8, ask: 3696.0, spread: 0.2, minStopDist: 0.3, digits: 2 }
+  });
+  assert.equal(lock1.shouldMove, true);
+  assert.equal(lock1.ruleReason, 'LOCK_PROFIT');
+  assert.equal(lock1.newSl, 3698.0);
+  posSell.stopLoss = lock1.newSl;
+
+  // ง) ราคาย่อกลับขึ้น (ask 3697.0) -> ห้ามถอย SL ขึ้น (keepBetterSl = true)
+  const noRetreat = computeM1OrderManagerTrailingSl({
+    pos: posSell,
+    marketId: 'XAUUSD',
+    brokerCap: { bid: 3696.8, ask: 3697.0, spread: 0.2, minStopDist: 0.3, digits: 2 }
+  });
+  assert.equal(noRetreat.shouldMove, false);
+  assert.equal(noRetreat.reason, 'KEEP_BETTER_SL');
+
+  // จ) กำไรเพิ่มอีก (ask 3694.5) -> เลื่อน SL ลงต่อที่ 3696.5
+  const lock2 = computeM1OrderManagerTrailingSl({
+    pos: posSell,
+    marketId: 'XAUUSD',
+    brokerCap: { bid: 3694.3, ask: 3694.5, spread: 0.2, minStopDist: 0.3, digits: 2 }
+  });
+  assert.equal(lock2.shouldMove, true);
+  assert.equal(lock2.newSl, 3696.5);
+});
+
+test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open -> trail SL -> close profit, preserves ORDER_MANAGER', async () => {
+  const os = await import('node:os');
+  const { AutoTradingEngine, TRADING_MARKETS, STRATEGY_MODE_M1_ENGULF_BOUNCE } = require('../electron/tradingEngine.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-m1eb-'));
+  try {
+    // 1) จำลอง ledger เก่า (MTF_4H_1D_FOLLOW, 5000ms, ORDER_MANAGER) -> init() ต้องย้ายมา M1_ENGULF_BOUNCE + 1000ms และคง ORDER_MANAGER
+    fs.mkdirSync(path.join(tmpDir, 'trading'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'trading', 'ledger.json'), JSON.stringify({
+      strategyMode: 'MTF_4H_1D_FOLLOW',
+      scanIntervalMs: 5000,
+      tradingCategory: 'ORDER_MANAGER',
+      executionMode: 'PAPER'
+    }), 'utf8');
+    const eng = new AutoTradingEngine({ dataDir: tmpDir, isAuthorizedFn: () => true });
+    await eng.init();
+    assert.equal(eng.ledger.strategyMode, STRATEGY_MODE_M1_ENGULF_BOUNCE);
+    assert.equal(eng.ledger.scanIntervalMs, 1000);
+    assert.equal(eng.ledger.tradingCategory, 'ORDER_MANAGER', 'ห้ามทับหมวด ORDER_MANAGER ตอนย้ายเวอร์ชัน');
+
+    // สลับกลับ AUTO เพื่อทดสอบวงจรเทรด Paper Mode ครบ 4 ขั้น
+    await eng.setTradingCategory('AUTO');
+    eng.stopLoop({ preserveAutoEnabled: false });
+
+    const t0 = 1_797_300_000_000;
+    const baseCandles = [
+      { openTime: t0,          open: 3702.0, high: 3702.5, low: 3699.5, close: 3700.0 },
+      { openTime: t0 + 60_000, open: 3699.8, high: 3703.5, low: 3699.6, close: 3703.2 },
+      { openTime: t0 + 120_000, open: 3703.0, high: 3703.3, low: 3702.8, close: 3703.2 }
+    ];
+    // รอบ 1: รอเขียวเด้ง -> เก็บ pendingSetup, ยังไม่เปิดไม้
+    await eng.runM1EngulfBounceCycle({
+      marketId: 'XAUUSD',
+      spec: TRADING_MARKETS.XAUUSD,
+      candles: baseCandles,
+      livePrice: 3703.2,
+      brokerCap: { bid: 3703.2, ask: 3703.4, spread: 0.2, minStopDist: 0.3, digits: 2 }
+    });
+    assert.equal(eng.ledger.openPositions.length, 0);
+    assert.equal(eng.ledger.m1EngulfState.XAUUSD?.pendingSetup?.side, 'SELL');
+
+    // รอบ 2: เขียวเด้งทะลุ High (3703.6 >= 3703.5) -> เปิด SELL 1 ไม้ (SL = 3705.6, TP = 0)
+    await eng.runM1EngulfBounceCycle({
+      marketId: 'XAUUSD',
+      spec: TRADING_MARKETS.XAUUSD,
+      candles: baseCandles,
+      livePrice: 3703.6,
+      brokerCap: { bid: 3703.6, ask: 3703.8, spread: 0.2, minStopDist: 0.3, digits: 2 }
+    });
+    assert.equal(eng.ledger.openPositions.length, 1);
+    const openPos = eng.ledger.openPositions[0];
+    assert.equal(openPos.side, 'SELL');
+    assert.equal(openPos.takeProfit, 0);
+    assert.equal(openPos.stopLoss, 3705.6);
+
+    // รอบ 3: ราคาลงกำไรหนัก (ask 3699.6) -> เลื่อน SL ลงมาล็อกกำไรที่ 3701.6
+    await eng.runM1EngulfBounceCycle({
+      marketId: 'XAUUSD',
+      spec: TRADING_MARKETS.XAUUSD,
+      candles: baseCandles,
+      livePrice: 3699.4,
+      brokerCap: { bid: 3699.4, ask: 3699.6, spread: 0.2, minStopDist: 0.3, digits: 2 }
+    });
+    assert.equal(eng.ledger.openPositions.length, 1);
+    assert.equal(eng.ledger.openPositions[0].stopLoss, 3701.6);
+    assert.equal(eng.ledger.openPositions[0].trailingActivated, true);
+
+    // รอบ 4: ราคาดีดกลับชน Trailing SL (ask 3701.8 >= 3701.6) -> ปิด Order กำไร
+    await eng.runM1EngulfBounceCycle({
+      marketId: 'XAUUSD',
+      spec: TRADING_MARKETS.XAUUSD,
+      candles: baseCandles,
+      livePrice: 3701.6,
+      brokerCap: { bid: 3701.6, ask: 3701.8, spread: 0.2, minStopDist: 0.3, digits: 2 }
+    });
+    assert.equal(eng.ledger.openPositions.length, 0);
+    assert.equal(eng.ledger.closedTrades.length, 1);
+    assert.equal(eng.ledger.closedTrades[0].closeReason, 'M1_TRAILING_SL_CLOSE');
+    assert.ok(eng.ledger.closedTrades[0].pnlUsd > 0, 'ต้องปิดไม้ด้วยกำไรสุทธิเป็นบวก');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

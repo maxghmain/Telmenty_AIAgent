@@ -247,6 +247,8 @@ def _extract_broker_cap(sym_info: Any, tick: Any) -> Dict[str, Any]:
         "point": point,
         "stopsLevelPts": stops_pts,
         "freezeLevelPts": freeze_pts,
+        "bid": round(float(tick.bid), digits) if tick and float(tick.bid) > 0 else 0.0,
+        "ask": round(float(tick.ask), digits) if tick and float(tick.ask) > 0 else 0.0,
         "spread": round(spread, digits),
         "minStopDist": min_stop_dist,
         "volumeMin": float(getattr(sym_info, "volume_min", 0.01) or 0.01),

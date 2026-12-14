@@ -17,6 +17,13 @@
 const fs = require('fs/promises');
 const path = require('path');
 const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
+const {
+  DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
+  normalizeSlSettings: normalizeOrderManagerSlSettings,
+  computeRuleSl: computeOrderManagerRuleSl,
+  validateSlSide: validateOrderManagerSlSide,
+  isSlImprovement: isOrderManagerSlImprovement
+} = require('./orderManager.cjs');
 
 const TRADING_MARKETS = {
   XAUUSD: {
@@ -1479,6 +1486,321 @@ function combineAiVisionAndAnalyst({ vision = null, analyst = null, price = 0, d
     stopDist: tpSl.stopDist,
     tpSlSource: tpSl.source,
     reason: `AI (${vDir === aDir ? 'Vision+กราฟตรงกัน' : (vDir !== 'HOLD' ? 'Vision' : 'กราฟ')}) ${dir} ${score}% | SL ${tpSl.stopLoss} / TP ${tpSl.takeProfit} [${tpSl.source}]`
+  };
+}
+
+/**
+ * ============================================================================
+ * กลยุทธ์หลักเพียงหนึ่งเดียว v2.173.0 (14 ธ.ค. 2026 ผู้ใช้สั่งยกเครื่องการเทรดใหม่ทั้งหมด) [RULE-17]
+ *   M1_ENGULF_BOUNCE — แท่งเทียน 1 นาที (2 แท่งก่อนหน้า Body Engulfing + รอเด้งทะลุ High/Low + เลื่อน SL สูตร Order Manager)
+ * ----------------------------------------------------------------------------
+ * บริบททางธุรกิจ:
+ *   1) ดูแท่ง M1 ที่ปิดแล้ว 2 แท่งก่อนหน้า (prev1 = C[n-3], prev2 = C[n-2]) และแท่งปัจจุบัน (live = C[n-1]):
+ *      - ฝั่ง SELL: แท่งแรก (prev1) แดง + แท่งสอง (prev2) เขียวกินเนื้อเทียนแท่งแดงขึ้นไป
+ *        (prev2.close > prev1.open และเนื้อเทียนแท่ง 2 > เนื้อเทียนแท่ง 1)
+ *        → ตั้งสถานะรอฝั่ง SELL แล้วรอแท่งปัจจุบันเป็นเขียวเด้งสูงกว่า High ของแท่งก่อนหน้า จึงยิง SELL
+ *      - ฝั่ง BUY: แท่งแรก (prev1) เขียว + แท่งสอง (prev2) แดงกินเนื้อเทียนแท่งเขียวลงมา
+ *        (prev2.close < prev1.open และเนื้อเทียนแท่ง 2 > เนื้อเทียนแท่ง 1)
+ *        → ตั้งสถานะรอฝั่ง BUY แล้วรอแท่งปัจจุบันเป็นแดงเด้งลงต่ำกว่า Low ของแท่งก่อนหน้า จึงยิง BUY
+ *   2) การปิด Order: ไม่ตั้ง Hard TP สั้น (tp = 0) แต่ใช้สูตร Order Manager อิงเส้นราคา (computeRuleSl)
+ *      เลื่อน SL อัตโนมัติทุก Scan (ทอง: ห่างเส้นราคา $2 / ล็อกกำไร ≥ $1 / กันทุน +10 pip, 1 pip = 0.10 และสัดส่วนคู่อื่น)
+ *      พร้อมกฎ keepBetterSl = true ห้ามถอย SL ออกให้เสี่ยงขึ้นเด็ดขาด
+ *   3) ความต่อเนื่อง: เก็บ m1EngulfState ลง ~/.telmenty/trading/ledger.json [RULE-19]
+ *      และคง Category Lock หมวด ORDER_MANAGER (v2.172.0) + Token Refresh (v2.171.0) ไว้ครบ 100%
+ * ============================================================================
+ */
+const STRATEGY_MODE_M1_ENGULF_BOUNCE = 'M1_ENGULF_BOUNCE';
+const M1_ENGULF_BOUNCE_PLAN_ID = 'M1_ENGULF_BOUNCE';
+const M1_ENGULF_BOUNCE_CONFIG = Object.freeze({
+  candleMs: 60_000,
+  setupMaxAgeBars: 3, // อายุ Setup รอเด้งสูงสุด 3 แท่ง M1 (3 นาที)
+  noMoneyCooldownMs: 60_000, // พัก 60 วิหาก MT5 แจ้ง No money เพื่อไม่ให้ spam log
+  errorCooldownMs: 15_000,
+  slModifyCooldownMs: 3_000,
+  settingsCacheTtlMs: 5_000
+});
+
+/** จัดเรียงและกรองแท่ง M1 ที่สมบูรณ์ (open/high/low/close > 0, high >= low) จากเก่าไปใหม่ */
+function normalizeM1Candles(m1Candles = []) {
+  if (!Array.isArray(m1Candles) || m1Candles.length === 0) return [];
+  const byTime = new Map();
+  for (let i = 0; i < m1Candles.length; i += 1) {
+    const c = m1Candles[i];
+    if (!c || typeof c !== 'object') continue;
+    const open = Number(c.open);
+    const high = Number(c.high);
+    const low = Number(c.low);
+    const close = Number(c.close);
+    if (!(open > 0 && high > 0 && low > 0 && close > 0 && high >= low)) continue;
+    const openMs = parseCandleTimeMs(c.openMs ?? c.openTime ?? c.time ?? 0) || ((i + 1) * 60_000);
+    byTime.set(openMs, { openMs, open, high, low, close, volume: Number(c.volume || 0) });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.openMs - b.openMs);
+}
+
+/**
+ * ตรวจจับแพทเทิร์น Body Engulfing จากแท่ง M1 ที่ปิดแล้ว 2 แท่งก่อนหน้า (prev1, prev2)
+ * - prev1 แดง + prev2 เขียวกินเนื้อเทียนแท่งแดงขึ้นไป → Setup ฝั่ง SELL (รอเด้งทะลุ High)
+ * - prev1 เขียว + prev2 แดงกินเนื้อเทียนแท่งเขียวลงมา → Setup ฝั่ง BUY (รอเด้งหลุด Low)
+ */
+function detectM1TwoCandleEngulfSetup(m1Candles = [], options = {}) {
+  const sorted = normalizeM1Candles(m1Candles);
+  if (sorted.length < 3) return null;
+  const prev1 = sorted[sorted.length - 3];
+  const prev2 = sorted[sorted.length - 2];
+  const liveCandle = sorted[sorted.length - 1];
+  const body1 = Math.abs(prev1.close - prev1.open);
+  const body2 = Math.abs(prev2.close - prev2.open);
+  const minBody = Math.max(Number(options.minBody || 0), 1e-9);
+  if (!(body1 >= minBody && body2 > body1)) return null;
+
+  const prev1Red = prev1.close < prev1.open;
+  const prev1Green = prev1.close > prev1.open;
+  const prev2Green = prev2.close > prev2.open;
+  const prev2Red = prev2.close < prev2.open;
+
+  // แท่งแรกแดง + แท่งสองเขียวกินเนื้อเทียนขึ้นไป (Bullish Body Engulfing) → เล่นฝั่ง SELL
+  if (prev1Red && prev2Green && prev2.close > prev1.open) {
+    return {
+      side: 'SELL',
+      setupKey: prev2.openMs,
+      triggerPrice: Math.max(prev1.high, prev2.high),
+      invalidatePrice: Math.min(prev1.low, prev2.low),
+      prev1: { openMs: prev1.openMs, open: prev1.open, high: prev1.high, low: prev1.low, close: prev1.close },
+      prev2: { openMs: prev2.openMs, open: prev2.open, high: prev2.high, low: prev2.low, close: prev2.close },
+      createdBarMs: liveCandle.openMs,
+      expiresAtBarMs: liveCandle.openMs + (Math.max(1, Number(options.setupMaxAgeBars || M1_ENGULF_BOUNCE_CONFIG.setupMaxAgeBars)) * M1_ENGULF_BOUNCE_CONFIG.candleMs)
+    };
+  }
+  // แท่งแรกเขียว + แท่งสองแดงกินเนื้อเทียนลงมา (Bearish Body Engulfing) → เล่นฝั่ง BUY
+  if (prev1Green && prev2Red && prev2.close < prev1.open) {
+    return {
+      side: 'BUY',
+      setupKey: prev2.openMs,
+      triggerPrice: Math.min(prev1.low, prev2.low),
+      invalidatePrice: Math.max(prev1.high, prev2.high),
+      prev1: { openMs: prev1.openMs, open: prev1.open, high: prev1.high, low: prev1.low, close: prev1.close },
+      prev2: { openMs: prev2.openMs, open: prev2.open, high: prev2.high, low: prev2.low, close: prev2.close },
+      createdBarMs: liveCandle.openMs,
+      expiresAtBarMs: liveCandle.openMs + (Math.max(1, Number(options.setupMaxAgeBars || M1_ENGULF_BOUNCE_CONFIG.setupMaxAgeBars)) * M1_ENGULF_BOUNCE_CONFIG.candleMs)
+    };
+  }
+  return null;
+}
+
+/**
+ * ประเมินจังหวะเข้าออเดอร์ M1 Engulfing + รอเด้งทะลุ High/Low (Pure Function)
+ * - ฝั่ง SELL: แท่งปัจจุบันต้องเป็นแท่งเขียว (px > liveCandle.open) และราคาเด้งขึ้น >= triggerPrice (High ของแท่งก่อนหน้า)
+ * - ฝั่ง BUY : แท่งปัจจุบันต้องเป็นแท่งแดง  (px < liveCandle.open) และราคาเด้งลง <= triggerPrice (Low ของแท่งก่อนหน้า)
+ */
+function evaluateM1EngulfBounceSignal({ candles = [], livePrice = 0, brokerCap = null, pendingSetup = null, lastTradedSetupKey = 0, decimals = 2, setupMaxAgeBars = M1_ENGULF_BOUNCE_CONFIG.setupMaxAgeBars } = {}) {
+  const sorted = normalizeM1Candles(candles);
+  if (sorted.length < 3) {
+    return {
+      signal: 'HOLD',
+      score: 50,
+      waitingBounce: false,
+      activeSetup: null,
+      zoneStatus: 'M1_DATA_WAIT',
+      reason: 'รอแท่งเทียน M1 อย่างน้อย 3 แท่งเพื่อวิเคราะห์ 2 แท่งก่อนหน้า'
+    };
+  }
+  const liveCandle = sorted[sorted.length - 1];
+  const px = Number(livePrice) > 0 ? Number(livePrice) : liveCandle.close;
+  const minBody = Math.max(Math.pow(10, -Math.max(0, Number(decimals || 2))), Number(brokerCap?.point || 0));
+  const detected = detectM1TwoCandleEngulfSetup(sorted, { minBody, setupMaxAgeBars });
+  const tradedKey = Number(lastTradedSetupKey || 0);
+
+  // เลือก Setup ที่ใช้งานอยู่: ถ้ามี Setup ใหม่ที่ยังไม่เคยเทรด ให้แทนที่ของเดิมทันที
+  let activeSetup = (pendingSetup && Number(pendingSetup.setupKey || 0) > 0 && Number(pendingSetup.setupKey) !== tradedKey)
+    ? { ...pendingSetup }
+    : null;
+  if (detected && detected.setupKey !== tradedKey) {
+    if (!activeSetup || detected.setupKey > Number(activeSetup.setupKey || 0)) {
+      activeSetup = detected;
+    }
+  }
+
+  if (!activeSetup) {
+    return {
+      signal: 'HOLD',
+      score: 50,
+      waitingBounce: false,
+      activeSetup: null,
+      zoneStatus: 'M1_SCAN_WAIT',
+      reason: 'รอแพทเทิร์น M1 2 แท่งก่อนหน้า (แดง+เขียวกินแดง → Sell / เขียว+แดงกินเขียว → Buy)'
+    };
+  }
+
+  // ตรวจอายุ Setup (หมดอายุเมื่อเกินจำนวนแท่งที่กำหนด) และตรวจการตกรถ/พังโครงสร้าง
+  if (Number(activeSetup.expiresAtBarMs || 0) > 0 && liveCandle.openMs > Number(activeSetup.expiresAtBarMs)) {
+    return {
+      signal: 'HOLD',
+      score: 48,
+      waitingBounce: false,
+      activeSetup: null,
+      expired: true,
+      zoneStatus: 'M1_SETUP_EXPIRED',
+      reason: `Setup ${activeSetup.side} หมดอายุ (ไม่เด้งถึง ${Number(activeSetup.triggerPrice).toFixed(decimals)} ภายใน ${setupMaxAgeBars} แท่ง M1)`
+    };
+  }
+  if (activeSetup.side === 'SELL' && Number(activeSetup.invalidatePrice) > 0 && px < Number(activeSetup.invalidatePrice)) {
+    return {
+      signal: 'HOLD',
+      score: 48,
+      waitingBounce: false,
+      activeSetup: null,
+      invalidated: true,
+      zoneStatus: 'M1_SETUP_INVALIDATED',
+      reason: `ราคาไหลลงหลุด Low (${Number(activeSetup.invalidatePrice).toFixed(decimals)}) ก่อนเด้ง → ยกเลิก Setup SELL`
+    };
+  }
+  if (activeSetup.side === 'BUY' && Number(activeSetup.invalidatePrice) > 0 && px > Number(activeSetup.invalidatePrice)) {
+    return {
+      signal: 'HOLD',
+      score: 48,
+      waitingBounce: false,
+      activeSetup: null,
+      invalidated: true,
+      zoneStatus: 'M1_SETUP_INVALIDATED',
+      reason: `ราคาพุ่งทะลุ High (${Number(activeSetup.invalidatePrice).toFixed(decimals)}) ก่อนย่อ → ยกเลิก Setup BUY`
+    };
+  }
+
+  const isLiveGreen = px > liveCandle.open;
+  const isLiveRed = px < liveCandle.open;
+  const trig = Number(activeSetup.triggerPrice);
+
+  if (activeSetup.side === 'SELL') {
+    if (isLiveGreen && px >= trig) {
+      return {
+        signal: 'SELL',
+        score: 86,
+        waitingBounce: false,
+        triggered: true,
+        activeSetup,
+        zoneStatus: 'M1_SELL_BOUNCE_TRIGGER',
+        reason: `M1 แดง+เขียวกินแดง → เขียวเด้งทะลุ High (${px.toFixed(decimals)} ≥ ${trig.toFixed(decimals)}) → ยิง SELL`
+      };
+    }
+    return {
+      signal: 'HOLD',
+      score: 65,
+      waitingBounce: true,
+      activeSetup,
+      zoneStatus: 'M1_WAIT_GREEN_BOUNCE_SELL',
+      reason: `พบแดง+เขียวกินแดง → รอเขียวเด้งสูงกว่า High ${trig.toFixed(decimals)} เพื่อ SELL (ปัจจุบัน ${px.toFixed(decimals)})`
+    };
+  }
+
+  if (activeSetup.side === 'BUY') {
+    if (isLiveRed && px <= trig) {
+      return {
+        signal: 'BUY',
+        score: 86,
+        waitingBounce: false,
+        triggered: true,
+        activeSetup,
+        zoneStatus: 'M1_BUY_BOUNCE_TRIGGER',
+        reason: `M1 เขียว+แดงกินเขียว → แดงเด้งหลุด Low (${px.toFixed(decimals)} ≤ ${trig.toFixed(decimals)}) → ยิง BUY`
+      };
+    }
+    return {
+      signal: 'HOLD',
+      score: 65,
+      waitingBounce: true,
+      activeSetup,
+      zoneStatus: 'M1_WAIT_RED_BOUNCE_BUY',
+      reason: `พบเขียว+แดงกินเขียว → รอแดงเด้งต่ำกว่า Low ${trig.toFixed(decimals)} เพื่อ BUY (ปัจจุบัน ${px.toFixed(decimals)})`
+    };
+  }
+
+  return {
+    signal: 'HOLD',
+    score: 50,
+    waitingBounce: false,
+    activeSetup: null,
+    zoneStatus: 'M1_SCAN_WAIT',
+    reason: 'รอสัญญาณ M1'
+  };
+}
+
+/**
+ * คำนวณ Initial SL ตอนเปิดไม้ตามสูตร Order Manager อิงเส้นราคา (ไม่ตั้ง Hard TP — ใช้ Trailing SL ปิด Order)
+ */
+function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSettings = null, decimals = 2 } = {}) {
+  const px = Number(entryPrice || 0);
+  if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return null;
+  const cfg = normalizeOrderManagerSlSettings(slSettings, marketId);
+  const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const spread = Math.max(0, Number(brokerCap?.spread || 0));
+  const minStop = Math.max(0, Number(brokerCap?.minStopDist || 0));
+  const slDist = Math.max(cfg.trailDistance, minStop + spread, Math.pow(10, -digits) * 10);
+  const stopLoss = side === 'BUY'
+    ? Number((px - slDist).toFixed(digits))
+    : Number((px + slDist).toFixed(digits));
+  return {
+    stopLoss,
+    takeProfit: 0, // ปิด Order ด้วยการเลื่อน SL กันทุน/ตามกำไรเรื่อยๆ เท่านั้น (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+    stopDist: Number(slDist.toFixed(digits + 2)),
+    settings: cfg
+  };
+}
+
+/**
+ * คำนวณการเลื่อน SL อัตโนมัติทุก Scan ด้วยสูตร Order Manager อิงเส้นราคา (computeRuleSl)
+ * - กันทุนอัตโนมัติ (+breakEvenPips) และขยับล็อกกำไรตามเส้นราคาต่อเนื่องเมื่อกำไรเพิ่ม
+ * - บังคับ keepBetterSl = true เสมอ (ห้ามถอย SL ให้เสี่ยงขึ้น) และเช็คระยะขั้นต่ำ Broker ก่อนส่ง
+ */
+function computeM1OrderManagerTrailingSl({ pos, marketId, livePrice = 0, brokerCap = null, slSettings = null, decimals = 2 } = {}) {
+  if (!pos || (pos.side !== 'BUY' && pos.side !== 'SELL')) return { shouldMove: false, reason: 'INVALID_POS' };
+  const cfg = normalizeOrderManagerSlSettings({ ...(slSettings || {}), keepBetterSl: true }, marketId);
+  const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const spread = Math.max(0, Number(brokerCap?.spread || 0));
+  const minStopDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
+  const bid = Number(brokerCap?.bid) > 0 ? Number(brokerCap.bid) : Number(livePrice || 0);
+  const ask = Number(brokerCap?.ask) > 0 ? Number(brokerCap.ask) : (bid > 0 ? bid + spread : 0);
+  if (!(bid > 0 && ask > 0)) return { shouldMove: false, reason: 'NO_PRICE' };
+
+  const meta = { bid, ask, digits, minStopDist };
+  const omPos = {
+    side: pos.side,
+    priceOpen: Number(pos.entryPrice),
+    sl: Number(pos.stopLoss || 0)
+  };
+  const ruleRes = computeOrderManagerRuleSl(omPos, meta, cfg);
+  if (ruleRes.error || !(Number(ruleRes.newSl) > 0)) {
+    return { shouldMove: false, reason: ruleRes.error || 'NO_RULE_SL' };
+  }
+  const roundedNewSl = Number(Number(ruleRes.newSl).toFixed(digits));
+  const oldSl = Number(pos.stopLoss || 0);
+
+  // กฎเหล็ก keepBetterSl: เลื่อนเฉพาะเมื่อ SL ใหม่ดีกว่า SL เดิมเท่านั้น (ห้ามถอย SL ออก)
+  if (!isOrderManagerSlImprovement(pos.side, oldSl, roundedNewSl)) {
+    return { shouldMove: false, reason: 'KEEP_BETTER_SL', candidateSl: roundedNewSl, ruleReason: ruleRes.reason };
+  }
+
+  // ตรวจระยะขั้นต่ำ Broker (BUY: SL <= Bid - minStop, SELL: SL >= Ask + minStop)
+  const sideErr = validateOrderManagerSlSide(omPos, meta, roundedNewSl);
+  if (sideErr) {
+    return { shouldMove: false, reason: 'BROKER_MIN_STOP_WAIT', detail: sideErr, candidateSl: roundedNewSl };
+  }
+
+  // กรองการขยับจิ๋วเกินไป (เช่น < 0.5 pip) เพื่อไม่ยิง modify_position ถี่เกินจำเป็น
+  const minStep = Math.max(Math.pow(10, -digits), Number(cfg.pipSize || 0) * 0.5);
+  if (oldSl > 0 && Math.abs(roundedNewSl - oldSl) < minStep) {
+    return { shouldMove: false, reason: 'BELOW_MIN_STEP', candidateSl: roundedNewSl, ruleReason: ruleRes.reason };
+  }
+
+  return {
+    shouldMove: true,
+    newSl: roundedNewSl,
+    oldSl,
+    ruleReason: ruleRes.reason, // 'BREAK_EVEN' | 'LOCK_PROFIT' | 'LOSS_TRAIL' | 'BREAK_EVEN_TOO_CLOSE_FALLBACK'
+    isBreakEven: ruleRes.reason === 'BREAK_EVEN' || ruleRes.reason === 'LOCK_PROFIT',
+    isLockProfit: ruleRes.reason === 'LOCK_PROFIT',
+    refPrice: pos.side === 'BUY' ? bid : ask,
+    settings: cfg
   };
 }
 
@@ -4014,13 +4336,14 @@ function createDefaultLedger() {
     accountCurrency: 'USC', // 'USD' | 'USC' (Exness Cent)
     timeframe: M5_ONLY_TIMEFRAME,
     fractalPeriod: 2,
-    scanIntervalMs: 5000,
+    scanIntervalMs: 1000,
     lotSize: 0.1,
     minLot: 0.01,
     maxLot: 1.0,
     minProfitTarget: 100,
-    // ค่าเริ่มต้น (10 ธ.ค. 2026 ผู้ใช้สั่ง: Logic อื่นเอาออกให้หมด เหลือเฉพาะ 4Hr + 1D Follow + ยืนยัน 1Hr หลังแพ้)
-    strategyMode: STRATEGY_MODE_MTF_4H_1D_FOLLOW,
+    // ค่าเริ่มต้น v2.173.0 (14 ธ.ค. 2026 ผู้ใช้สั่งยกเครื่องการเทรดใหม่): M1 2-Candle Body Engulfing + รอเด้งทะลุ High/Low + Trailing SL สูตร Order Manager [RULE-17]
+    strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
+    m1EngulfState: {},
     mtfLossState: {},
     // หมวดหน้าเทรด: 'AUTO' = บอทเทรดอัตโนมัติ / 'ORDER_MANAGER' = หน้าจัดการ Order อย่างเดียว บอทหยุดทุกการเปิด-แก้-ปิดไม้
     // (11 ธ.ค. 2026 ผู้ใช้สั่ง: เลือกหมวดนี้แล้วโหมด Auto ต้องไม่ทำงาน, เว็บสลับได้) [RULE-17, RULE-19]
@@ -4108,9 +4431,17 @@ class AutoTradingEngine {
         const raw = await fs.readFile(this.ledgerPath, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
+          // ย้าย ledger เวอร์ชันเก่าเข้าสู่โหมดหลักเดียว M1_ENGULF_BOUNCE และปรับรอบสแกน 1 วิเพื่อจับจังหวะเด้ง M1 (14 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-19]
+          const migratedFromOldMode = parsed.strategyMode && parsed.strategyMode !== STRATEGY_MODE_M1_ENGULF_BOUNCE;
+          const nextScanMs = migratedFromOldMode && Number(parsed.scanIntervalMs || 0) >= 5000
+            ? 1000
+            : Number(parsed.scanIntervalMs || 1000);
           this.ledger = {
             ...createDefaultLedger(),
             ...parsed,
+            strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
+            scanIntervalMs: Math.max(1000, Math.min(60_000, Math.round(nextScanMs))),
+            m1EngulfState: (parsed.m1EngulfState && typeof parsed.m1EngulfState === 'object') ? parsed.m1EngulfState : {},
             enabledMarkets: normalizeEnabledMarkets(parsed.enabledMarkets)
           };
         }
@@ -4425,7 +4756,7 @@ class AutoTradingEngine {
    * คำนวณรอบเวลาสแกนที่เหมาะสม (1 วินาทีสำหรับ MT5_LOCAL และ >= 5 วินาทีสำหรับ PAPER เพื่อกัน Yahoo 429) (2 ธ.ค. ผู้ใช้สั่ง)
    */
   resolveEffectiveScanIntervalMs() {
-    const requested = Math.max(1000, Math.min(60_000, Math.round(Number(this.loopIntervalOverrideMs ?? this.ledger?.scanIntervalMs ?? 5000))));
+    const requested = Math.max(1000, Math.min(60_000, Math.round(Number(this.loopIntervalOverrideMs ?? this.ledger?.scanIntervalMs ?? 1000))));
     if (this.ledger?.executionMode === 'MT5_LOCAL') return requested;
     return Math.max(3000, requested);
   }
@@ -5027,8 +5358,8 @@ class AutoTradingEngine {
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
   async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs } = {}) {
-    // บังคับใช้ Logic เดียวคือ MTF_4H_1D_FOLLOW (10 ธ.ค. 2026 ผู้ใช้สั่งตัด Logic อื่นออกทั้งหมด)
-    this.ledger.strategyMode = STRATEGY_MODE_MTF_4H_1D_FOLLOW;
+    // บังคับใช้โหมดหลักเดียว M1_ENGULF_BOUNCE (14 ธ.ค. 2026 ผู้ใช้สั่งแทนที่ MTF_4H_1D_FOLLOW ทั้งหมด) [RULE-17]
+    this.ledger.strategyMode = STRATEGY_MODE_M1_ENGULF_BOUNCE;
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
     const cleanMaxLot = Math.max(cleanMinLot, Math.min(100, Number(maxLot ?? this.ledger.maxLot ?? 1.0)));
     const rawLot = Number(lotSize ?? this.ledger.lotSize ?? cleanMinLot);
@@ -5101,6 +5432,286 @@ class AutoTradingEngine {
     await this.saveLedger().catch(() => {});
     this.onStateUpdate(this.getState());
     return { ok: true, closedCount };
+  }
+
+  /**
+   * โหลดค่าตั้งสูตร SL อิงเส้นราคาของ Order Manager จาก ~/.telmenty/order-manager/settings.json [RULE-19]
+   * Cache 5 วินาทีเพื่อให้ใช้ค่าตั้งเดียวกับหน้าจัดการ Order โดยไม่เปิดไฟล์ถี่เกินไป (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async loadOrderManagerSlSettings(marketId) {
+    const now = Date.now();
+    if (!this.omSettingsCache || (now - Number(this.omSettingsCache.at || 0)) >= M1_ENGULF_BOUNCE_CONFIG.settingsCacheTtlMs) {
+      let parsed = {};
+      try {
+        const settingsPath = path.join(path.dirname(this.dataDir), 'order-manager', 'settings.json');
+        const raw = await fs.readFile(settingsPath, 'utf8');
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object') parsed = obj;
+      } catch {
+        // ยังไม่มีไฟล์ตั้งค่า Order Manager → ใช้ค่าตั้งต้น DEFAULT_SL_SETTINGS
+      }
+      this.omSettingsCache = { at: now, data: parsed };
+    }
+    const perMarket = this.omSettingsCache?.data?.[marketId] || {};
+    return normalizeOrderManagerSlSettings(perMarket, marketId);
+  }
+
+  /**
+   * กลยุทธ์หลักเพียงหนึ่งเดียว v2.173.0 (14 ธ.ค. 2026 ผู้ใช้สั่งยกเครื่องการเทรดใหม่):
+   * - ดูแท่งเทียน M1 ที่ปิดแล้ว 2 แท่งก่อนหน้า (Body Engulfing):
+   *     แดง + เขียวกินแดงขึ้นไป → รอเขียวเด้งสูงกว่า High ของแท่งก่อนหน้า → เปิด SELL
+   *     เขียว + แดงกินเขียวลงมา → รอแดงเด้งต่ำกว่า Low ของแท่งก่อนหน้า → เปิด BUY
+   * - เปิด 1 ไม้ต่อคู่เงิน, ไม่ตั้ง Hard TP (tp = 0)
+   * - ปิด Order ด้วยการเลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
+   *   (ทอง: Trail $2 / ล็อก ≥ $1 / กันทุน +10 pip และสัดส่วนคู่อื่น, keepBetterSl = true)
+   */
+  async runM1EngulfBounceCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
+    const nowMs = Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+    if (!this.m1ErrAt) this.m1ErrAt = {};
+    if (!this.m1NoMoneyUntil) this.m1NoMoneyUntil = {};
+    if (!this.m1SlModifyErrAt) this.m1SlModifyErrAt = {};
+    if (!this.ledger.m1EngulfState || typeof this.ledger.m1EngulfState !== 'object') {
+      this.ledger.m1EngulfState = {};
+    }
+
+    const slSettings = await this.loadOrderManagerSlSettings(marketId);
+
+    // 0) ไม่ใช้ Pending Orders → ล้าง Pending ค้างของคู่นี้
+    const pendHere = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId);
+    if (pendHere.length > 0) {
+      for (const cp of pendHere) {
+        if (cp.executionMode === 'MT5_LOCAL' && cp.mt5Ticket) {
+          await cancelMt5PendingOrder(cp.mt5Ticket, mt5Auth || {}).catch(() => {});
+        }
+      }
+      this.ledger.pendingOrders = (this.ledger.pendingOrders || []).filter((p) => p.marketId !== marketId);
+    }
+
+    // 1) ดูแลไม้ที่เปิดอยู่: Sync ปิดไม้จาก MT5 + เลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
+    const kept = [];
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId) { kept.push(pos); continue; }
+      const liveMt5 = pos.mt5Ticket ? liveMt5Positions.find((mp) => Number(mp.ticket) === Number(pos.mt5Ticket)) : null;
+
+      // กรณีไม้ถูกปิดบน MT5 แล้ว (ชน SL กันทุน / SL Trailing / ปิดมือ)
+      if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !liveMt5) {
+        const dealInfo = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const exitPx = (dealInfo?.ok && Number(dealInfo.closePrice) > 0) ? Number(dealInfo.closePrice) : price;
+        const exactPnl = (dealInfo?.ok && Number.isFinite(Number(dealInfo.netProfit))) ? Number(dealInfo.netProfit) : null;
+        let reason = 'MT5_CLOSED_SYNC';
+        if (dealInfo?.dealReason === 'TP') reason = 'MT5_TP_HIT';
+        else if (dealInfo?.dealReason === 'SL') reason = (pos.trailingActivated || pos.breakEvenActivated) ? 'MT5_TRAILING_SL_HIT' : 'MT5_SL_HIT';
+        else if (dealInfo?.dealReason === 'STOP_OUT') reason = 'MT5_STOP_OUT';
+        this.closePositionRecord(pos, exitPx, reason, { exactPnlUsd: exactPnl });
+        continue;
+      }
+
+      if (liveMt5) {
+        if (Number.isFinite(Number(liveMt5.profit))) pos.mt5Profit = Number(liveMt5.profit);
+        if (Number(liveMt5.sl) > 0) pos.stopLoss = Number(liveMt5.sl);
+      }
+
+      // คำนวณและเลื่อน SL อัตโนมัติทุก Scan (สูตร Order Manager อิงเส้นราคา: กันทุน → ล็อกกำไรขยับตามเรื่อยๆ)
+      const trail = computeM1OrderManagerTrailingSl({
+        pos,
+        marketId,
+        livePrice: price,
+        brokerCap,
+        slSettings,
+        decimals: spec.decimals
+      });
+      if (trail.shouldMove) {
+        const lastModErr = Number(this.m1SlModifyErrAt[pos.id] || 0);
+        if (isMt5 && pos.mt5Ticket) {
+          if ((nowMs - lastModErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
+            const modRes = await modifyMt5Position(pos.mt5Ticket, { sl: trail.newSl, tp: 0 }, mt5Auth || {})
+              .catch((e) => ({ ok: false, error: e?.message || 'Modify SL failed' }));
+            if (modRes?.ok) {
+              pos.stopLoss = Number(modRes.sl || trail.newSl);
+              if (trail.isBreakEven) pos.breakEvenActivated = true;
+              if (trail.isLockProfit) pos.trailingActivated = true;
+              this.pushActivity(
+                'M1_SL_TRAIL',
+                marketId,
+                `เลื่อน SL ${pos.side} #${pos.mt5Ticket}: ${trail.oldSl} → ${pos.stopLoss} (${trail.ruleReason} @ ${trail.refPrice})`
+              );
+            } else {
+              this.m1SlModifyErrAt[pos.id] = nowMs;
+            }
+          }
+        } else {
+          pos.stopLoss = trail.newSl;
+          if (trail.isBreakEven) pos.breakEvenActivated = true;
+          if (trail.isLockProfit) pos.trailingActivated = true;
+          this.pushActivity(
+            'M1_SL_TRAIL',
+            marketId,
+            `เลื่อน SL ${pos.side}: ${trail.oldSl} → ${pos.stopLoss} (${trail.ruleReason} @ ${trail.refPrice})`
+          );
+        }
+      }
+
+      // โหมด Paper: ปิดไม้เมื่อราคาชน SL (หรือ TP หากมีค่า > 0)
+      if (!isMt5 || !pos.mt5Ticket) {
+        const refClosePx = pos.side === 'BUY'
+          ? (Number(brokerCap?.bid) > 0 ? Number(brokerCap.bid) : price)
+          : (Number(brokerCap?.ask) > 0 ? Number(brokerCap.ask) : (price + Math.max(0, Number(brokerCap?.spread || 0))));
+        const hitSL = Number(pos.stopLoss) > 0 && (pos.side === 'BUY' ? refClosePx <= Number(pos.stopLoss) : refClosePx >= Number(pos.stopLoss));
+        const hitTP = Number(pos.takeProfit) > 0 && (pos.side === 'BUY' ? refClosePx >= Number(pos.takeProfit) : refClosePx <= Number(pos.takeProfit));
+        if (hitSL || hitTP) {
+          const reason = hitSL
+            ? ((pos.trailingActivated || pos.breakEvenActivated) ? 'M1_TRAILING_SL_CLOSE' : 'STOP_LOSS')
+            : 'TAKE_PROFIT_CAP';
+          this.closePositionRecord(pos, hitSL ? Number(pos.stopLoss) : Number(pos.takeProfit), reason);
+          continue;
+        }
+      }
+      kept.push(pos);
+    }
+    this.ledger.openPositions = kept;
+
+    // 2) ประเมินสัญญาณ M1 2-Candle Body Engulfing + รอเด้งทะลุ High/Low พร้อมคง State ลง ledger.json [RULE-19]
+    const prevState = this.ledger.m1EngulfState[marketId] || {};
+    const m1Eval = evaluateM1EngulfBounceSignal({
+      candles,
+      livePrice: price,
+      brokerCap,
+      pendingSetup: prevState.pendingSetup || null,
+      lastTradedSetupKey: Number(prevState.lastTradedSetupKey || 0),
+      decimals: spec.decimals
+    });
+    this.ledger.m1EngulfState[marketId] = {
+      pendingSetup: m1Eval.activeSetup || null,
+      lastTradedSetupKey: Number(prevState.lastTradedSetupKey || 0),
+      updatedAt: new Date(nowMs).toISOString()
+    };
+
+    const previewSl = m1Eval.signal !== 'HOLD'
+      ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals })
+      : null;
+
+    const atr14 = calcATR(candles.slice(-30), 14);
+    const closes = candles.slice(-30).map((c) => Number(c.close));
+    const rsi14 = calcRSI(closes, 14);
+    const highs = candles.slice(-20).map((c) => Number(c.high));
+    const lows = candles.slice(-20).map((c) => Number(c.low));
+    const supportLevel = lows.length ? Number(Math.min(...lows).toFixed(spec.decimals)) : price;
+    const resistanceLevel = highs.length ? Number(Math.max(...highs).toFixed(spec.decimals)) : price;
+
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    if (!this.runtimeCandles) this.runtimeCandles = {};
+    this.runtimeCandles[marketId] = candles.slice(-120);
+
+    const reasons = [
+      m1Eval.reason,
+      `SL อิงเส้นราคา: Trail ${slSettings.trailDistance} | Lock ≥ ${slSettings.minLockProfit} | BE +${slSettings.breakEvenPips} pip`
+    ];
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      atr14: Number(atr14.toFixed(spec.decimals + 2)),
+      rsi14: Number(rsi14.toFixed(1)),
+      supportLevel,
+      resistanceLevel,
+      compositeScore: m1Eval.score,
+      winProbability: m1Eval.score,
+      stopLoss: previewSl ? previewSl.stopLoss : 0,
+      takeProfit: 0,
+      signal: m1Eval.signal,
+      confirmedSignal: m1Eval.signal,
+      activePlan: M1_ENGULF_BOUNCE_PLAN_ID,
+      zoneStatus: m1Eval.zoneStatus || 'M1_SCAN_WAIT',
+      reasons,
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date().toISOString()
+    };
+    if (!this.ledger.activePlans || typeof this.ledger.activePlans !== 'object') this.ledger.activePlans = {};
+    this.ledger.activePlans[marketId] = M1_ENGULF_BOUNCE_PLAN_ID;
+
+    // 3) เข้า 1 ไม้ต่อคู่เงินเมื่อราคาเด้งผ่าน High (SELL) หรือ Low (BUY) ของแท่งก่อนหน้า
+    const hasOwnPos = kept.some((p) => p.marketId === marketId);
+    if (!isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
+    if (nowMs < Number(this.m1NoMoneyUntil[marketId] || 0)) return;
+    if ((nowMs - Number(this.m1ErrAt[marketId] || 0)) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+
+    const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
+    const reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
+    const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
+    const budget = capLotByRiskBudget({ marketId, balance, stopDist: previewSl.stopDist, lot: reqLot, minLot, isCent });
+    const lot = budget.allowed ? budget.lot : minLot;
+
+    const side = m1Eval.signal;
+    let entryPrice = Number(price.toFixed(spec.decimals));
+    let sl = previewSl.stopLoss;
+    let tp = 0; // ปิดด้วย Trailing SL สูตร Order Manager เท่านั้น
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp: 0, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        const errMsg = String(res?.error || res?.code || 'MT5 error');
+        const isNoMoney = /no\s*money|not\s*enough\s*money|10019/i.test(errMsg);
+        if (isNoMoney) {
+          this.m1NoMoneyUntil[marketId] = nowMs + M1_ENGULF_BOUNCE_CONFIG.noMoneyCooldownMs;
+        } else {
+          this.m1ErrAt[marketId] = nowMs;
+        }
+        this.pushActivity('MT5_ERROR', marketId, `เปิด ${side} (M1 Engulf Bounce) ไม่สำเร็จ: ${errMsg}${isNoMoney ? ' (พัก 60 วิ)' : ''}`);
+        this.logError('trading:m1EngulfOrder', new Error(errMsg), { marketId, side, lot, isNoMoney });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || 0);
+      brokerSymbol = res.symbol || marketId;
+    }
+
+    const valuePerLotPerPoint = getValuePerLotPerPoint(marketId);
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_m1eb_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: M5_ONLY_TIMEFRAME,
+      planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+      side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      units: computePositionUnits(marketId, lot, isCent),
+      riskUsd: Number((Math.abs(entryPrice - sl) * lot * valuePerLotPerPoint).toFixed(2)),
+      score: m1Eval.score,
+      probability: m1Eval.score,
+      atr14,
+      zoneStatus: m1Eval.zoneStatus,
+      strategyPrinciple: `${M1_ENGULF_BOUNCE_PLAN_ID} • ${m1Eval.reason}`,
+      reasons,
+      trailingActivated: false,
+      breakEvenActivated: false,
+      openedAt: new Date(nowMs).toISOString()
+    });
+    // มาร์ก Setup นี้ว่าเทรดไปแล้ว เพื่อไม่ยิงซ้ำบนชุด 2 แท่งเดิม
+    this.ledger.m1EngulfState[marketId] = {
+      pendingSetup: null,
+      lastTradedSetupKey: Number(m1Eval.activeSetup?.setupKey || 0),
+      updatedAt: new Date(nowMs).toISOString()
+    };
+    this.pushActivity(
+      'M1_ENGULF_OPEN',
+      marketId,
+      `เปิด ${side} ${lot} lot @ ${entryPrice} | SL ${sl} (เลื่อน SL สูตร Order Manager อัตโนมัติ, ไม่ตั้ง TP)${mt5Ticket ? ` #${mt5Ticket}` : ''}`
+    );
   }
 
   /**
@@ -5845,8 +6456,9 @@ class AutoTradingEngine {
         }
       }
 
-      // ใช้กลยุทธ์เดียว MTF_4H_1D_FOLLOW (ตัด Logic อื่นออกทั้งหมด 10 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
-      const mtfOnly = true;
+      // ใช้กลยุทธ์หลักเดียว M1_ENGULF_BOUNCE (14 ธ.ค. 2026 ผู้ใช้สั่งแทนที่ MTF_4H_1D_FOLLOW ทั้งหมด) [RULE-17]
+      const m1EngulfOnly = true;
+      const mtfOnly = false;
       const aiVisionOnly = false;
       const m5Last2mOnly = false;
       for (const marketId of Object.keys(TRADING_MARKETS)) {
@@ -5916,6 +6528,21 @@ class AutoTradingEngine {
             candles = Array.from(byKey.values()).slice(-1800);
           }
           this.historyCandles[marketId] = candles.slice(-1800);
+        }
+        // รันเฉพาะกลยุทธ์ M1_ENGULF_BOUNCE (2 แท่งก่อนหน้า Body Engulfing + รอเด้งทะลุ High/Low + เลื่อน SL สูตร Order Manager) (14 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+        if (m1EngulfOnly) {
+          await this.runM1EngulfBounceCycle({
+            marketId,
+            spec,
+            candles,
+            livePrice,
+            brokerCap,
+            mt5Auth,
+            liveMt5Positions,
+            mt5PositionsSynced,
+            isMarketEnabled
+          });
+          continue;
         }
         // รันเฉพาะ Logic 4Hr + 1D Follow (+ 1Hr ยืนยันหลังแพ้) เท่านั้น (10 ธ.ค. 2026 ผู้ใช้สั่งตัด Logic อื่นออกหมด) [RULE-17]
         if (mtfOnly) {
@@ -7717,6 +8344,14 @@ module.exports = {
   isAiVisionOnlyMode,
   resolveAiTpSl,
   combineAiVisionAndAnalyst,
+  STRATEGY_MODE_M1_ENGULF_BOUNCE,
+  M1_ENGULF_BOUNCE_PLAN_ID,
+  M1_ENGULF_BOUNCE_CONFIG,
+  normalizeM1Candles,
+  detectM1TwoCandleEngulfSetup,
+  evaluateM1EngulfBounceSignal,
+  resolveM1InitialSl,
+  computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
   MTF_4H_1D_PLAN_ID,
   MTF_AVG_STATS_TPSL,

@@ -1,6 +1,6 @@
 {
-  "version": "2.172.0",
-  "updatedAt": "2026-12-11T12:00:00.000Z",
+  "version": "2.173.0",
+  "updatedAt": "2026-12-14T09:00:00.000Z",
   "buckets": {
     "XAUUSD__PLAN_A_FRACTALS__11:00-15:00 ICT": {
       "marketId": "XAUUSD",
@@ -2563,7 +2563,7 @@
       "updatedAt": "2026-12-08T05:37:01.495Z"
     }
   },
-  "bundledVersion": "2.172.0",
+  "bundledVersion": "2.173.0",
   "lessonsLog": [
     {
       "version": "2.167.0",
@@ -2613,6 +2613,13 @@
       "source": "User directive: Order Manager category (bulk SL change per pair, close-all, web control with realtime P&L, multi-user)",
       "lesson": "Manual order management must never run alongside the auto bot: the category is persisted in ledger.json and enforced at startLoop() and the top of scanAndTradeOnce(); live SL edits use strict broker-distance checks instead of silent clamping, previews expire in 60s and web commands expire in 30s, and every query is scoped to user_id + device_id.",
       "action": "Added electron/orderManager.cjs (price-line SL rule: losing -> trail $2 from price, profit lock >= $1 -> trail, else break-even +10 pip), mt5Bridge order_manager_snapshot + strict modify_position, desktop Order Manager panel with confirm modals, D1 queue tables agent_order_commands / agent_order_snapshots and web page /app/telmenty-order-manager."
+    },
+    {
+      "version": "2.173.0",
+      "date": "2026-12-14",
+      "source": "D1 agent_trade_orders (2,520+ trades: MTF_4H_1D_FOLLOW 2W/5L -5.92 USD, avg_win_move 30-50% of avg_sl_dist) + User directive M1 2-Candle Engulfing Counter-Bounce",
+      "lesson": "Wide static TP/SL allowed profitable moves (~30-50% of SL distance) to reverse back into full SL losses. Switching to M1 2-candle Body Engulfing counter-bounce (Red+Green engulf -> wait green bounce above prev High -> SELL; Green+Red engulf -> wait red bounce below prev Low -> BUY) and closing exclusively via continuous Order Manager price-line SL trailing (Break-Even + Lock Profit, keepBetterSl=true, tp=0) locks gains progressively while preserving Order Manager category lock and 60s No-Money cooldown.",
+      "action": "Replaced MTF_4H_1D_FOLLOW with M1_ENGULF_BOUNCE as sole auto strategy in electron/tradingEngine.cjs, reused orderManager.cjs computeRuleSl directly on every 1s scan, added bid/ask to mt5Bridge.py _extract_broker_cap, persisted m1EngulfState in ~/.telmenty/trading/ledger.json, updated UI tooltips and unit tests."
     }
   ]
 }

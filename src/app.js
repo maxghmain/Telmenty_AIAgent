@@ -2378,12 +2378,12 @@ function renderTradingMonitor(state) {
   if (scanSel && document.activeElement !== scanSel && state.scanIntervalMs != null) {
     scanSel.value = String(state.scanIntervalMs);
   }
-  // แสดงสถานะโหมดเดียว MTF_4H_1D_FOLLOW (10 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // แสดงสถานะโหมดเดียว M1_ENGULF_BOUNCE (14 ธ.ค. 2026 ผู้ใช้สั่งยกเครื่องการเทรดใหม่) [RULE-17, RULE-20]
   const modeBtn = $('btn-trading-strategy-mode');
   if (modeBtn) {
     modeBtn.setAttribute('aria-pressed', 'true');
     modeBtn.style.color = '#34d399';
-    modeBtn.dataset.tip = 'โหมด 4Hr + 1D Follow (แพ้รอแท่ง 1Hr ยืนยัน • TP/SL สถิติเฉลี่ย)';
+    modeBtn.dataset.tip = 'โหมด M1 Engulfing Bounce (2 แท่งกินกัน → รอเด้งทะลุ High/Low • เลื่อน SL สูตร Order Manager อัตโนมัติ)';
   }
   const mt5Badge = $('badge-mt5-health');
   const m = state.mt5Status || {};
@@ -2766,9 +2766,9 @@ async function init() {
   }
   if ($('btn-trading-strategy-mode')) {
     $('btn-trading-strategy-mode').onclick = async () => {
-      const st = await api.setTradingStrategyConfig?.({ strategyMode: 'MTF_4H_1D_FOLLOW' });
+      const st = await api.setTradingStrategyConfig?.({ strategyMode: 'M1_ENGULF_BOUNCE' });
       if (st) renderTradingMonitor(st);
-      showToast('ใช้งานโหมดเดียว: 4Hr + 1D Follow (แพ้รอแท่ง 1Hr ยืนยัน • TP/SL สถิติเฉลี่ย)');
+      showToast('ใช้งานโหมดหลักเดียว: M1 Engulfing Bounce (รอเด้งทะลุ High/Low • ปิดไม้ด้วยการเลื่อน SL สูตร Order Manager อัตโนมัติ)');
     };
   }
   const setMt5InstallUiBusy = (busy, label = 'MT5: Installing Python/Pkg...') => {
