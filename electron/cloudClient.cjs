@@ -19,8 +19,8 @@ function normalizeServerUrl(url) {
   return clean;
 }
 
-// ต่ออายุ Token ล่วงหน้าเมื่อเหลืออายุจริงน้อยกว่า 2 ชม. (Token Server อายุ 8 ชม. → ต่อทุก ~6 ชม. ผ่าน Heartbeat 60s) (11 ธ.ค. 2026)
-const TOKEN_REFRESH_AHEAD_MS = 2 * 3600_000;
+// ต่ออายุ Token ล่วงหน้าเมื่อเหลืออายุจริงน้อยกว่า 4 ชม. (Token Server อายุ 8 ชม. → ต่อทุก ~4 ชม. มีโอกาส Retry เหลือเฟือ) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+const TOKEN_REFRESH_AHEAD_MS = 4 * 3600_000;
 // Route ฝั่ง Auth ที่ห้ามวนกลับมา Refresh อัตโนมัติเมื่อเจอ 401 (กัน Loop และกัน Login ผิดรหัสไปต่ออายุ Token เก่า)
 const AUTH_ROUTES_NO_AUTO_REFRESH = new Set(['/api/agent/auth/login', '/api/agent/auth/refresh', '/api/agent/auth/exchange']);
 // Code ที่ /refresh ตอบกลับแล้วถือว่า Session ตายจริง ต้อง Login ใหม่ (เพิ่ม ACCOUNT_EXPIRED 15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -197,13 +197,11 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     }
 
     if (resp.status === 401 && state.token && !skipRevokeOn401) {
-      // ตรวจสอบรหัสปฏิเสธสิทธิ์จริงจาก Server เท่านั้น ไม่เหมารวมทุก HTTP 401/403 เพื่อกันหลุด Logout จากปัญหาชั่วคราว (14 ธ.ค. 2026 max-nakorn)
+      // ตรวจสอบรหัสปฏิเสธสิทธิ์จริงจาก Server เท่านั้น ห้ามเตะ Logout จาก 401/403 ที่ไม่มี JSON code (เช่น Cloudflare/Proxy error) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       const isHardAuthReject = (resObj) => {
         if (!resObj || resObj.ok) return false;
         const code = String(resObj.code || '').toUpperCase();
-        if (HARD_REFRESH_REJECT_CODES.has(code)) return true;
-        const st = Number(resObj._httpStatus || 0);
-        return (st === 401 || st === 403) && !code;
+        return Boolean(code) && HARD_REFRESH_REJECT_CODES.has(code);
       };
 
       // ลองต่ออายุ Token ก่อนทุกครั้งเมื่อเจอ 401 จาก Token ครบ 8 ชม.
@@ -553,13 +551,18 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     if (!state.token) return null;
     if (heartbeatInFlight) return heartbeatInFlight;
     heartbeatInFlight = (async () => {
-      // ต่ออายุ Token จริงก่อนหมด (หรือหลังเครื่อง Sleep จนหมดไปแล้วแต่ยังไม่เกิน 7 วัน) แล้วค่อยเช็ค /me (11 ธ.ค. 2026)
+      // ต่ออายุ Token จริงก่อนหมด (หรือหลังเครื่อง Sleep จนหมดไปแล้วแต่ยังไม่เกิน 7 วัน) แล้วค่อยเช็ค /me (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       const realExp = readTokenExpiry(state.token);
       if (realExp && realExp - Date.now() < TOKEN_REFRESH_AHEAD_MS) {
-        const ref = await refreshToken();
+        const ref = await refreshToken().catch(() => ({ ok: false, hard: false, transient: true }));
         if (ref.hard) {
           await revokeLocalSession(ref.error);
           return { ok: false, error: ref.error || 'Session ถูกยกเลิก' };
+        }
+        // ปัญหาเดิม: หาก refreshToken พลาดชั่วคราว (เน็ตหลุด/429/5xx) แล้วไหลลงไปยิง /me ด้วย Token เก่า จะโดน 401 แล้วเตะ Logout ทันที
+        // กฎใหม่: ห้ามไหลลงไป /me เด็ดขาด คง Session + Trading Loop ไว้แล้วรอรอบ Heartbeat ถัดไป (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if (!ref.ok) {
+          return { ok: false, transient: true, code: 'REFRESH_TRANSIENT', error: ref.error || 'ต่ออายุ Session ชั่วคราวไม่สำเร็จ รอรอบถัดไป' };
         }
       }
       return apiFetch('/api/agent/auth/me');

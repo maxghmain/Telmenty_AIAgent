@@ -7504,3 +7504,43 @@ test('Economic Calendar: market-scoped news filtering & UI banner/card wiring (v
   assert.match(appJs, /trading-news-banner/);
   assert.match(appJs, /m\.marketNews/);
 });
+
+
+test('Anti-Auto-Logout Hardening & M1 HTF 4H/1H/1D Trend Alignment (v2.184.0)', () => {
+  const { evaluateM1HtfTrendBias } = require('../electron/tradingEngine.cjs');
+
+  // 1) 4H + 1H + 1D เขียวเหมือนกัน -> เน้น BUY (STRONG)
+  const bull = evaluateM1HtfTrendBias({
+    h4Candles: [{ open: 3600, close: 3610 }],
+    h1Candles: [{ open: 3605, close: 3612 }],
+    d1Candles: [{ open: 3590, close: 3612 }]
+  });
+  assert.equal(bull.allowedSide, 'BUY');
+  assert.equal(bull.strength, 'STRONG');
+
+  // 2) 4H + 1H + 1D แดงเหมือนกัน -> เน้น SELL (STRONG)
+  const bear = evaluateM1HtfTrendBias({
+    h4Candles: [{ open: 3610, close: 3600 }],
+    h1Candles: [{ open: 3605, close: 3598 }],
+    d1Candles: [{ open: 3620, close: 3598 }]
+  });
+  assert.equal(bear.allowedSide, 'SELL');
+  assert.equal(bear.strength, 'STRONG');
+
+  // 3) 4H เขียว แต่ 1H แดง -> CONFLICT / HOLD เพื่อกันโดนลากกิน SL
+  const conflict = evaluateM1HtfTrendBias({
+    h4Candles: [{ open: 3600, close: 3610 }],
+    h1Candles: [{ open: 3610, close: 3604 }],
+    d1Candles: [{ open: 3595, close: 3604 }]
+  });
+  assert.equal(conflict.allowedSide, 'HOLD');
+  assert.equal(conflict.strength, 'CONFLICT');
+
+  // 4) Anti-Logout Hardening in cloudClient.cjs & main.cjs
+  const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron', 'cloudClient.cjs'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  assert.match(cloudSrc, /TOKEN_REFRESH_AHEAD_MS\s*=\s*4\s*\*\s*3600_000/);
+  assert.match(cloudSrc, /if \(!ref\.ok\)\s*\{\s*return \{ ok: false, transient: true, code: 'REFRESH_TRANSIENT'/);
+  assert.doesNotMatch(cloudSrc, /\(st === 401 \|\| st === 403\) && !code/);
+  assert.match(mainSrc, /powerMonitor\.on\('resume'/);
+});

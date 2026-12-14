@@ -11,7 +11,7 @@
  *   - 2026-11-26 | Thanaphon Phetsuwan | พัฒนาโครงสร้าง Electron Clean MVVM + Multi-Provider Key Rotation Gateway
  */
 
-const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, safeStorage, shell, session } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, safeStorage, shell, session, powerMonitor } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs/promises');
@@ -4379,6 +4379,17 @@ app.whenReady().then(async () => {
   }
   if (cloudClient.getPublicState().unlocked) {
     syncLocalVaultToCloud().catch(() => {});
+  }
+
+  // ต่ออายุ Session ทันทีเมื่อเครื่องตื่นจาก Sleep/Hibernate กันหลุด Logout ระหว่างเทรดยาวๆ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (powerMonitor && typeof powerMonitor.on === 'function') {
+    powerMonitor.on('resume', () => {
+      if (cloudClient?.getPublicState?.().hasToken) {
+        cloudClient.refreshSessionHeartbeat().then((hb) => {
+          if (hb?.ok) syncEngineWithCloudAuth();
+        }).catch(() => {});
+      }
+    });
   }
 
   // แยก Heartbeat (ทุก 60s ป้องกันชน Rate Limit) ออกจาก Local-AI Worker Poller (ทุก 8s) และ Auto-Resume เมื่อสิทธิ์กลับมา (9 ธ.ค. 2026)

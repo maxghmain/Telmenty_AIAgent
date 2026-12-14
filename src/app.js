@@ -2526,6 +2526,7 @@ function renderTradingMonitor(state) {
           <div class="muted" style="font-size:11px; color:#c4b5fd;">📐 ${escapeHtml(m.patternSummary?.labelTh || 'ไซด์เวย์ปกติ')}</div>
           ${vis ? `<div class="muted" style="font-size:11px; color:#f9a8d4;">👁️ Vision (${escapeHtml(vis.visionBias)} ${vis.confidence}% • ${escapeHtml(vis.pattern || '')}): ${escapeHtml(vis.reasonTh || '-')}</div>` : ''}
           <div class="muted" style="font-size:11px; margin-top:4px; color:#93c5fd;">🌐 ${escapeHtml(sc.sessionName || '-')} (${escapeHtml(sc.ictHour || '')})</div>
+          ${m.htfTrend?.hasHtfData ? `<div class="muted" style="font-size:11px; color:${m.htfTrend.allowedSide === 'BUY' ? '#86efac' : (m.htfTrend.allowedSide === 'SELL' ? '#fca5a5' : '#fde68a')};" title="${escapeHtml(m.htfTrend.reason || '')}">📊 ${escapeHtml(m.htfTrend.labelTh)} → ${m.htfTrend.allowedSide === 'HOLD' ? 'รอสอดคล้อง' : `เน้น ${m.htfTrend.allowedSide}`}</div>` : ''}
           <div class="muted" style="font-size:11px; color:${mnColor};" title="${escapeHtml(mnTip)}">🗓️ ${escapeHtml(mnBadgeText)}</div>
           <div class="muted" style="font-size:11px;">📅 ${escapeHtml(ai?.sessionSummary || sc.yesterdaySummary || '-')}</div>
           <div class="muted" style="font-size:11px; color:#fcd34d;">🧠 ${escapeHtml(ai?.psychologyNote || sc.psychologyNote || '-')}</div>

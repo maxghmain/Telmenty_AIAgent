@@ -1890,6 +1890,53 @@ function resolveMtfAvgTpSl({ marketId, signal, price, decimals = 2, brokerMinDis
 }
 
 /**
+ * ประเมินทิศทางแนวโน้มใหญ่จากแท่งเทียน 4H + 1H + 1D สำหรับคุมทิศทางโหมด M1_ENGULF_BOUNCE (ป้องกันโดนลากกิน SL)
+ * กฎ: แท่ง 4H และ 1H ต้องสีเดียวกัน (เขียวเหมือนกัน -> เน้น BUY, แดงเหมือนกัน -> เน้น SELL) โดยมี 1D ยืนยันความแข็งแกร่ง (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function evaluateM1HtfTrendBias({ h4Candles = [], h1Candles = [], d1Candles = [] } = {}) {
+  const h4 = Array.isArray(h4Candles) && h4Candles.length > 0 ? h4Candles[h4Candles.length - 1] : null;
+  const h1 = Array.isArray(h1Candles) && h1Candles.length > 0 ? h1Candles[h1Candles.length - 1] : null;
+  const d1 = Array.isArray(d1Candles) && d1Candles.length > 0 ? d1Candles[d1Candles.length - 1] : null;
+  const h4Dir = getCandleDirection(h4);
+  const h1Dir = getCandleDirection(h1);
+  const d1Dir = getCandleDirection(d1);
+  const hasHtfData = Boolean(h4 && h1 && (h4Dir !== 'HOLD' || h1Dir !== 'HOLD'));
+  const icon = (d) => (d === 'BUY' ? '🟢เขียว' : (d === 'SELL' ? '🔴แดง' : '⚪โดจิ'));
+  const labelTh = `4H:${icon(h4Dir)} • 1H:${icon(h1Dir)} • 1D:${icon(d1Dir)}`;
+
+  if (h4Dir === 'BUY' && h1Dir === 'BUY') {
+    const strong = d1Dir === 'BUY';
+    return {
+      allowedSide: 'BUY',
+      h4Dir, h1Dir, d1Dir,
+      hasHtfData: true,
+      strength: strong ? 'STRONG' : 'MODERATE',
+      labelTh,
+      reason: `แนวโน้มใหญ่ขาขึ้น (${labelTh}) → เน้นฝั่ง BUY`
+    };
+  }
+  if (h4Dir === 'SELL' && h1Dir === 'SELL') {
+    const strong = d1Dir === 'SELL';
+    return {
+      allowedSide: 'SELL',
+      h4Dir, h1Dir, d1Dir,
+      hasHtfData: true,
+      strength: strong ? 'STRONG' : 'MODERATE',
+      labelTh,
+      reason: `แนวโน้มใหญ่ขาลง (${labelTh}) → เน้นฝั่ง SELL`
+    };
+  }
+  return {
+    allowedSide: 'HOLD',
+    h4Dir, h1Dir, d1Dir,
+    hasHtfData,
+    strength: 'CONFLICT',
+    labelTh,
+    reason: `4H และ 1H ยังไม่ไปทางเดียวกัน (${labelTh}) → รอสอดคล้องกันเพื่อกันโดนลากกิน SL`
+  };
+}
+
+/**
  * ประเมินสัญญาณ Follow 4Hr + 1D พร้อมเกตยืนยัน 1Hr หลังแพ้:
  *  1) 4Hr และ 1D ต้องสีเดียวกัน (BUY=ฟ้า/เขียว, SELL=แดง)
  *  2) ถ้าเคยแพ้ล่าสุด (lossState.at > 0) ต้องรอแท่ง 1Hr ใหม่ที่สีเดียวกับ 4Hr จึง Follow ต่อได้
@@ -4858,6 +4905,46 @@ class AutoTradingEngine {
   }
 
   /**
+   * ดึง/แคชแท่งเทียนกรอบใหญ่ H4 / H1 / D1 แบบ Non-Blocking ทุก 60 วินาที (รองรับ MT5 + Fallback Aggregate) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  getOrRefreshHtfCandles(marketId, m1Candles = [], isMt5 = false, mt5Auth = null) {
+    if (!this.htfCandlesCache) this.htfCandlesCache = {};
+    if (!this.htfCandlesInFlight) this.htfCandlesInFlight = {};
+    const now = Date.now();
+    const cached = this.htfCandlesCache[marketId];
+    if (isMt5 && (!cached || (now - Number(cached.at || 0)) >= 60_000) && !this.htfCandlesInFlight[marketId]) {
+      this.htfCandlesInFlight[marketId] = true;
+      Promise.all([
+        getMt5Candles({ symbol: marketId, timeframe: 'H4', count: 6, ...(mt5Auth || {}) }).catch(() => null),
+        getMt5Candles({ symbol: marketId, timeframe: 'H1', count: 8, ...(mt5Auth || {}) }).catch(() => null),
+        getMt5Candles({ symbol: marketId, timeframe: 'D1', count: 4, ...(mt5Auth || {}) }).catch(() => null)
+      ]).then(([r4, r1, rd]) => {
+        const h4 = Array.isArray(r4?.candles) && r4.candles.length ? r4.candles : (cached?.h4Candles || []);
+        const h1 = Array.isArray(r1?.candles) && r1.candles.length ? r1.candles : (cached?.h1Candles || []);
+        const d1 = Array.isArray(rd?.candles) && rd.candles.length ? rd.candles : (cached?.d1Candles || []);
+        if (h4.length || h1.length || d1.length) {
+          this.htfCandlesCache[marketId] = { at: Date.now(), h4Candles: h4, h1Candles: h1, d1Candles: d1, source: 'MT5_HTF' };
+        }
+      }).catch(() => {}).finally(() => {
+        this.htfCandlesInFlight[marketId] = false;
+      });
+    }
+    if (cached && (cached.h4Candles?.length || cached.h1Candles?.length)) {
+      return cached;
+    }
+    // Fallback เมื่อยังไม่มี MT5 HTF Cache: รวมจากแท่ง M1 ที่มี (ต้องมีอย่างน้อย 60 แท่งจึงจะเชื่อถือได้)
+    if (Array.isArray(m1Candles) && m1Candles.length >= 60) {
+      return {
+        h4Candles: aggregateM1ToTimeframe(m1Candles, 240),
+        h1Candles: aggregateM1ToTimeframe(m1Candles, 60),
+        d1Candles: aggregateM1ToTimeframe(m1Candles, 1440),
+        source: 'M1_AGG'
+      };
+    }
+    return { h4Candles: [], h1Candles: [], d1Candles: [], source: 'NONE' };
+  }
+
+  /**
    * ดึงปฏิทินข่าวเศรษฐกิจรายสัปดาห์แบบ Non-Blocking ทุก 30 นาที (ใช้ร่วมกันทุกโหมด) (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
    */
   refreshEconomicCalendarIfNeeded() {
@@ -5760,9 +5847,11 @@ class AutoTradingEngine {
       m1Eval.reason,
       `SL อิงเส้นราคา: Trail ${slSettings.trailDistance} | Lock ≥ ${slSettings.minLockProfit} | BE +${slSettings.breakEvenPips} pip`
     ];
-    // คำนวณ Session Context (🌐 โซนเวลา / 📅 สรุปเมื่อวาน / 🧠 จิตวิทยาตลาด) + ปฏิทินข่าวรายคู่ + AI Analyst Cache (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    // คำนวณ Session Context (🌐 โซนเวลา / 📅 สรุปเมื่อวาน / 🧠 จิตวิทยาตลาด) + ปฏิทินข่าวรายคู่ + แนวโน้มใหญ่ 4H/1H/1D (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     this.refreshEconomicCalendarIfNeeded();
     const marketNews = evaluateEconomicCalendarLock(this.calendarCache?.events || [], nowMs, marketId);
+    const htfSet = this.getOrRefreshHtfCandles(marketId, candles, isMt5, mt5Auth);
+    const htfTrend = evaluateM1HtfTrendBias(htfSet);
     const sessionContext = detectMarketSessionContext(candles, rsi14, m1Eval.zoneStatus || 'MID_RANGE', 'NEUTRAL', new Date(nowMs));
     const aiRefreshMs = 90_000;
     const aiCached = this.aiCache?.[marketId];
@@ -5793,6 +5882,7 @@ class AutoTradingEngine {
       zoneStatus: m1Eval.zoneStatus || 'M1_SCAN_WAIT',
       sessionContext,
       marketNews,
+      htfTrend,
       aiAnalysis: aiData,
       aiTtlSec,
       reasons,
@@ -5864,6 +5954,12 @@ class AutoTradingEngine {
     if ((htfTrendM5 === 'UP' && rsi14 >= 68 && m1Eval.signal === 'SELL') || (htfTrendM5 === 'DOWN' && rsi14 <= 32 && m1Eval.signal === 'BUY')) {
       this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_IMPULSE_FILTER';
       this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้ามการสวนเทรนด์แรง (${htfTrendM5} • RSI ${rsi14.toFixed(1)})`);
+      return;
+    }
+    // 3.4) กรองทิศทางตามแนวโน้มใหญ่ 4H + 1H + 1D: 4H และ 1H ต้องสีเดียวกันและตรงฝั่งกับสัญญาณ (กันโดนลากกิน SL) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (htfTrend?.hasHtfData && htfTrend.allowedSide !== m1Eval.signal) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_HTF_TREND_FILTER';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้าม ${m1Eval.signal} เพื่อกันโดนลาก SL: ${htfTrend.reason}`);
       return;
     }
 
@@ -8742,6 +8838,7 @@ module.exports = {
   aggregateM1ToTimeframeCandles,
   resolveMtfAvgTpSl,
   evaluateMtf4h1dSignal,
+  evaluateM1HtfTrendBias,
   isM5Last2mOnlyMode,
   getM5CandlePhase,
   getM5CandleColor,
