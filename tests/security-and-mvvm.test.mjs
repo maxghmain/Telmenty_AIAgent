@@ -8101,3 +8101,42 @@ test('Single-Active Stop Order Enforcement: Prune Stale Stop Orders on New Order
   assert.match(engSrc, /await this\.cancelStaleStopOrdersForMarket\(marketId, 0, mt5Auth\);/);
   assert.match(engSrc, /await this\.cancelStaleStopOrdersForMarket\(marketId, keepStopTicket, mt5Auth, liveMt5PendingOrders\);/);
 });
+
+test('Realistic Backtest AI Direction Veto & Dynamic Strategy Version (v2.202.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(20[2-9]|2[1-9]\d|[3-9]\d\d)\./);
+
+  const { simulateBacktestAiAnalysis, evaluateAiDirectionVeto } = require(path.join(ROOT, 'electron/tradingEngine.cjs'));
+  assert.equal(typeof simulateBacktestAiAnalysis, 'function');
+
+  // สร้างแท่งเทียนขาขึ้นแรงจน RSI-14 = 100 (>= 74) → สัญญาณ BUY ต้องโดน AI Veto บล็อกจริง
+  const overboughtSlice = Array.from({ length: 25 }, (_, i) => ({
+    open: 3700 + i * 1.0,
+    close: 3700 + i * 1.0 + 0.8
+  }));
+  const aiRes = simulateBacktestAiAnalysis({
+    slice: overboughtSlice,
+    signal: 'BUY',
+    htfAllowedSide: 'BUY',
+    marketId: 'XAUUSD'
+  });
+  assert.equal(aiRes.aiSignal, 'SELL');
+  assert.ok(aiRes.aiConfidence >= 70);
+  const veto = evaluateAiDirectionVeto({ signal: 'BUY', aiData: aiRes, minConfidence: 70 });
+  assert.equal(veto.blocked, true);
+
+  // strategyVersion ต้องดึงเวอร์ชันอัตโนมัติจาก package.json ไม่ hardcode v2.199.0
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /strategyVersion:\s*`v\$\{appPkgVersion\}/);
+  assert.doesNotMatch(engSrc, /strategyVersion:\s*'v2\.199\.0/);
+});
+
+test('AI Brain Analysis Box Always Visible on Trading Cards (v2.203.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(20[3-9]|2[1-9]\d|[3-9]\d\d)\./);
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
+  assert.match(appSrc, /AI วิเคราะห์:/);
+  assert.match(appSrc, /ai\.reasonTh \|\| ai\.newsImpact \|\| ai\.psychologyNote/);
+  assert.match(appSrc, /กำลังประมวลผลรอบแรก\.\.\./);
+});

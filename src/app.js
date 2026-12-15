@@ -2536,8 +2536,14 @@ function renderTradingMonitor(state) {
           ${Number(m.recovery?.accumulatedLossUsd || 0) > 0 ? `<div class="muted" style="font-size:11px; color:${m.recovery?.capped ? '#f87171' : '#fbbf24'};" title="${escapeHtml(`SL-Zone Stop-Reverse Recovery: ยอดรอคืนทุน $${Number(m.recovery.accumulatedLossUsd).toFixed(2)} | รอบ ${Number(m.recovery.attempts || 0)}/3${m.recovery.capped ? ' (ครบ Safety Cap แล้ว)' : ' (พร้อมปิดทันทีเมื่อได้ทุนคืนครบ)'}`)}">🛡️ -$${Number(m.recovery.accumulatedLossUsd).toFixed(2)} (${Number(m.recovery.attempts || 0)}/3${m.recovery?.capped ? ' CAP' : ''})</div>` : ''}
           <div class="muted" style="font-size:11px; color:${mnColor};" title="${escapeHtml(mnTip)}">🗓️ ${escapeHtml(mnBadgeText)}</div>
           <div class="muted" style="font-size:11px;">📅 ${escapeHtml(ai?.sessionSummary || sc.yesterdaySummary || '-')}</div>
-          <div class="muted" style="font-size:11px; color:#fcd34d;">🧠 ${escapeHtml(ai?.psychologyNote || sc.psychologyNote || '-')}</div>
-          ${ai?.newsImpact ? `<div class="muted" style="font-size:11px; color:#a7f3d0;">📰 AI (${escapeHtml(ai.modelUsed || 'LLM')} • รอบถัดไป ~${Number(m.aiTtlSec || 0)}วิ): ${escapeHtml(ai.newsImpact)}</div>` : ''}
+          <div class="muted" style="font-size:11px; color:#fcd34d;">⚖️ ${escapeHtml(ai?.psychologyNote || sc.psychologyNote || '-')}</div>
+          ${ai ? (() => {
+            const aiSig = String(ai.aiSignal || 'HOLD').toUpperCase();
+            const aiConf = Number(ai.aiConfidence || 0);
+            const aiBadgeColor = aiSig === 'BUY' ? '#86efac' : (aiSig === 'SELL' ? '#fca5a5' : '#fde68a');
+            const aiSummaryText = ai.reasonTh || ai.newsImpact || ai.psychologyNote || 'กำลังประเมินแนวโน้มตลาด';
+            return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>AI วิเคราะห์:</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${Number(m.aiTtlSec || 0)}วิ</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
+          })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;">🧠 AI วิเคราะห์: กำลังประมวลผลรอบแรก... (~${Number(m.aiTtlSec || 90)}วิ)</div>`}
           <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
         </div>
       `;
