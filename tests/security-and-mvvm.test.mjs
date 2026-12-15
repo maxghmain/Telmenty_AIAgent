@@ -7886,8 +7886,8 @@ test('Multi-Pair Break-Even, Trailing SL & Stop Order Sync (v2.191.0): works con
   const pairs = [
     { id: 'XAUUSD', entry: 3000.00, digits: 2, spread: 0.20, beGain: 1.50, lockGain: 3.50 },
     { id: 'BTCUSD', entry: 95000.00, digits: 2, spread: 15.0, beGain: 50.0, lockGain: 350.0 },
-    { id: 'USDJPY', entry: 155.000, digits: 3, spread: 0.015, beGain: 0.050, lockGain: 0.140 },
-    { id: 'EURUSD', entry: 1.08000, digits: 5, spread: 0.00012, beGain: 0.00050, lockGain: 0.00140 },
+    { id: 'USDJPY', entry: 155.000, digits: 3, spread: 0.015, beGain: 0.060, lockGain: 0.220 },
+    { id: 'EURUSD', entry: 1.08000, digits: 5, spread: 0.00012, beGain: 0.00060, lockGain: 0.00190 },
     { id: 'GBPUSD', entry: 1.27000, digits: 5, spread: 0.00015, beGain: 0.00050, lockGain: 0.00170 },
     { id: 'AUDUSD', entry: 0.65000, digits: 5, spread: 0.00012, beGain: 0.00050, lockGain: 0.00140 }
   ];
@@ -8022,4 +8022,20 @@ test('Trading UI Live Heartbeat Modal ID & Realtime Chart Candle Signature (v2.1
   assert.doesNotMatch(appSrc, /\$\('modal-trading'\)/);
   assert.match(appSrc, /chartCandleSig/);
   assert.match(appSrc, /renderTradingChartNow\(st\);/);
+});
+
+test('USDJPY/EURUSD SL Tuning, Full Backtest CSV Export, Capped Pending Cancel & Chart Header Non-Overlap (v2.197.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(19[7-9]|[2-9]\d\d)\./);
+
+  const omSrc = fs.readFileSync(path.join(ROOT, 'electron/orderManager.cjs'), 'utf8');
+  assert.match(omSrc, /USDJPY:\s*\{\s*trailDistance:\s*0\.14,\s*minLockProfit:\s*0\.06,\s*breakEvenPips:\s*4/);
+  assert.match(omSrc, /EURUSD:\s*\{\s*trailDistance:\s*0\.0012,\s*minLockProfit:\s*0\.0005,\s*breakEvenPips:\s*4/);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /if \(recStatusTrail\?\.capped && pos\.slReversePending\)/);
+  assert.match(engSrc, /const fullExportTrades = \[\.\.\.closedTrades\]/);
+
+  const chartSrc = fs.readFileSync(path.join(ROOT, 'src/services/tradingChart.js'), 'utf8');
+  assert.match(chartSrc, /leftW \+ fullRightW \+ 16 <= availW/);
 });

@@ -5887,6 +5887,19 @@ class AutoTradingEngine {
         }
       }
       const recStatusTrail = this.ledger.recoveryLedger?.[marketId];
+      // Safety Cancel Pending: หาก Recovery ครบ maxAttempts (capped) แล้วแต่ยังมี Stop Order ค้างอยู่บน MT5 ให้ยกเลิกทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (recStatusTrail?.capped && pos.slReversePending) {
+        const cappedTicket = pos.slReversePending.ticket;
+        if (isMt5 && cappedTicket) {
+          await cancelMt5PendingOrder(cappedTicket, mt5Auth || {}).catch(() => {});
+        }
+        pos.slReversePending = null;
+        this.pushActivity(
+          'SL_REVERSE_CANCEL',
+          marketId,
+          `ยกเลิก Stop Order สวนทาง (${pos.side}) อัตโนมัติ เนื่องจาก Recovery ครบโควตาสูงสุด (capped)`
+        );
+      }
       const lastRevErr = Number(this.m1RevSyncErrAt[pos.id] || 0);
       if (SL_RECOVERY_CONFIG.enabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
         const revSync = evaluateSlZoneReverseSync({
@@ -9212,7 +9225,7 @@ class AutoTradingEngine {
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.194.0 (Tick-by-Tick + Capital/Leverage/Margin/Stop-Out + HTF H4/H1/D1 + SL-Zone Recovery)',
+      strategyVersion: 'v2.197.0 (Tick-by-Tick + Capital/Leverage/Margin/Stop-Out + HTF H4/H1/D1 + SL-Zone Recovery + Full CSV)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -9252,9 +9265,11 @@ class AutoTradingEngine {
     };
     this.ledger.lastBacktest7d = summary;
     await this.saveLedger();
-    // แนบแท่งเทียนและรายการเทรดแยกตามคู่เงินสำหรับ Replay บนกราฟและการออก Report กราฟ HTML ในหน่วยความจำ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    // แนบแท่งเทียนและรายการเทรดครบทุกไม้สำหรับ Replay บนกราฟ, Export CSV ครบ 100% และการออก Report กราฟ HTML (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const fullExportTrades = [...closedTrades].sort((a, b) => String(a.closedAt || '').localeCompare(String(b.closedAt || '')));
     return {
       ...summary,
+      exportTrades: fullExportTrades,
       candlesByMarket: replayCandlesByMarket,
       tradesByMarket
     };

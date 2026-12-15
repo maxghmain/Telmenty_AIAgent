@@ -393,13 +393,31 @@ export function renderBacktestReplayChart(canvas, opts = {}) {
 
   const curBar = candles[candles.length - 1];
   const curTime = String(curBar?.openTime || '').replace('T', ' ').slice(0, 16);
+  const leftText = `${opts.marketId || ''} • Bar ${maxIdx + 1}/${allCandles.length} • ${curTime} • Close ${Number(curBar.close).toFixed(decimals)} • Zoom ${windowSize}b`;
+  const fullRightText = `${opts.tickSourceLabel ? `${opts.tickSourceLabel} • ` : ''}▲ BUY ▼ SELL ✕ Exit`;
+  const compactRightText = '▲ BUY ▼ SELL ✕ Exit';
+
   ctx.fillStyle = '#e2e8f0';
   ctx.font = 'bold 11px sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(`${opts.marketId || ''} • Bar ${maxIdx + 1}/${allCandles.length} • ${curTime} • Close ${Number(curBar.close).toFixed(decimals)} • Zoom ${windowSize}b`, padLeft, 15);
+  const leftW = ctx.measureText(leftText).width;
+  ctx.fillText(leftText, padLeft, 15);
+
+  // ป้องกันข้อความหัวกราฟฝั่งซ้ายและขวาซ้อนทับกันเมื่อความกว้าง Canvas แคบ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
   ctx.font = '10px sans-serif';
   ctx.textAlign = 'right';
   ctx.fillStyle = '#94a3b8';
-  ctx.fillText(`${opts.tickSourceLabel ? `${opts.tickSourceLabel} • ` : ''}▲ BUY ▼ SELL ✕ Exit`, width - padRight, 15);
+  const availW = Math.max(120, width - padLeft - padRight);
+  const fullRightW = ctx.measureText(fullRightText).width;
+  if (leftW + fullRightW + 16 <= availW) {
+    ctx.fillText(fullRightText, width - padRight, 15);
+  } else {
+    const compactRightW = ctx.measureText(compactRightText).width;
+    if (leftW + compactRightW + 16 <= availW) {
+      ctx.fillText(compactRightText, width - padRight, 15);
+    } else {
+      ctx.fillText(compactRightText, width - padRight, 28);
+    }
+  }
   ctx.textAlign = 'left';
 }
