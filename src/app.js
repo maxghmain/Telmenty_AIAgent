@@ -2245,12 +2245,17 @@ function markTradingScrolling() {
 
 function buildTradingRenderSig(state) {
   if (!state) return '';
-  const openSig = (state.openPositions || []).map((p) => `${p.id}:${p.stopLoss}:${p.unrealizedUsd ?? ''}`).join(',');
+  const openSig = (state.openPositions || []).map((p) => `${p.id}:${p.stopLoss}:${p.unrealizedUsd ?? ''}:${p.slReversePending?.ticket || ''}:${p.slReversePending?.triggerPrice || ''}`).join(',');
   const pendingSig = (state.pendingOrders || []).map((p) => `${p.id}:${p.entryPrice}:${p.stopLoss}:${p.takeProfit}`).join(',');
   // รวมสถานะวิเคราะห์รายคู่เงิน (ราคา/สัญญาณ/คะแนน/Vision/AI/เวลา) เพื่อให้หน้าการ์ดอัปเดตทันทีทุกรอบที่สแกน (6 ธ.ค. 2026 ผู้ใช้สั่ง)
   const analysisSig = Object.values(state.latestAnalyses || {})
     .map((a) => `${a.marketId}:${a.price}:${a.signal}:${a.zoneStatus}:${a.compositeScore}:${a.winProbability}:${a.stopLoss}:${a.takeProfit}:${a.sessionWindow || ''}:${a.visionAnalysis?.checkedAt || ''}:${a.aiAnalysis?.checkedAt || ''}`)
     .join(';');
+  // รวมลายเซ็นแท่งเทียนล่าสุดของคู่เงินที่แสดงบนกราฟ เพื่อให้กราฟวิ่งเรียลไทม์ทุกแท่ง/ทุก Tick แม้ราคาปิดเท่าเดิม (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const selM = state.latestAnalyses?.[selectedChartMarketId];
+  const selCandles = Array.isArray(selM?.recentCandles) ? selM.recentCandles : [];
+  const lastC = selCandles.length > 0 ? selCandles[selCandles.length - 1] : null;
+  const chartCandleSig = lastC ? `${selCandles.length}:${lastC.time || ''}:${lastC.high || ''}:${lastC.low || ''}:${lastC.close || ''}` : '0';
   return [
     state.lastScanAt || '',
     state.scanning ? 1 : 0,
@@ -2263,6 +2268,7 @@ function buildTradingRenderSig(state) {
     state.mt5Status?.ok ? 1 : 0,
     state.activityLog?.[0]?.at || '',
     selectedChartMarketId,
+    chartCandleSig,
     openSig,
     pendingSig,
     analysisSig
@@ -2319,7 +2325,7 @@ function renderTradingChartNow(state) {
     supportZone: m?.supportZone,
     resistanceZone: m?.resistanceZone,
     decimals: selectedChartMarketId === 'USDJPY' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
-    title: `${m?.name || selectedChartMarketId} • M5 (${feedLabel})`
+    title: `${m?.name || selectedChartMarketId} • M1 (${feedLabel})`
   });
 }
 
@@ -2962,18 +2968,22 @@ async function init() {
   }
   api.onTradingStateUpdated?.((st) => scheduleTradingRender(st));
   api.getTradingState?.().then((st) => { if (st) renderTradingMonitor(st); }).catch(() => {});
-  // Live Auto-Refresh Heartbeat ทุก 2 วินาทีขณะเปิดหน้า Trading Studio เพื่อให้ราคา/ออเดอร์/AI อัปเดตตลอดเวลาโดยไม่ต้องกดรีโหลด (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // Live Auto-Refresh Heartbeat ทุก 1.5 วินาทีขณะเปิดหน้า Trading Studio (แก้ Modal ID เป็น modal-trading-monitor เพื่อให้กราฟและตัวเลขอัปเดตตลอดเวลาโดยไม่ต้องกดรีโหลด) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
   if (!window.__telmentyLiveUiHeartbeat) {
     let hbInFlight = false;
     window.__telmentyLiveUiHeartbeat = setInterval(() => {
-      const modal = $('modal-trading');
+      const modal = $('modal-trading-monitor');
       if (!modal || modal.classList.contains('hidden') || hbInFlight) return;
       hbInFlight = true;
       Promise.resolve(api.getTradingState?.())
-        .then((st) => { if (st) scheduleTradingRender(st); })
+        .then((st) => {
+          if (!st) return;
+          scheduleTradingRender(st);
+          renderTradingChartNow(st);
+        })
         .catch(() => {})
         .finally(() => { hbInFlight = false; });
-    }, 2000);
+    }, 1500);
   }
   initCloudAuthUi();
 }

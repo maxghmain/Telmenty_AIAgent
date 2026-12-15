@@ -8012,3 +8012,14 @@ test('Atomic In-Place Stop Order Trailing & Live MT5 Pending Auto-Link (v2.195.0
   assert.match(engSrc, /modifyMt5PendingOrder\(/);
   assert.match(engSrc, /matchedLivePend/);
 });
+
+test('Trading UI Live Heartbeat Modal ID & Realtime Chart Candle Signature (v2.196.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(19[6-9]|[2-9]\d\d)\./);
+
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
+  assert.match(appSrc, /const modal = \$\('modal-trading-monitor'\);/);
+  assert.doesNotMatch(appSrc, /\$\('modal-trading'\)/);
+  assert.match(appSrc, /chartCandleSig/);
+  assert.match(appSrc, /renderTradingChartNow\(st\);/);
+});
