@@ -2909,10 +2909,14 @@ async function init() {
       const days = Number($('trading-backtest-days')?.value || 7);
       const rawBtLot = Number($('trading-backtest-lot')?.value || 0.01);
       const backtestLot = Number.isFinite(rawBtLot) && rawBtLot > 0 ? Math.max(0.01, Math.min(100, rawBtLot)) : 0.01;
+      const rawBtBal = Number($('trading-backtest-balance')?.value || 500);
+      const backtestBalance = Number.isFinite(rawBtBal) && rawBtBal > 0 ? Math.max(10, Math.min(10_000_000, rawBtBal)) : 500;
+      const rawBtLev = Number($('trading-backtest-leverage')?.value || 500);
+      const backtestLeverage = Number.isFinite(rawBtLev) && rawBtLev > 0 ? Math.max(1, Math.min(5000, Math.round(rawBtLev))) : 500;
       if (btn) btn.disabled = true;
-      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน • Lot ${backtestLot.toFixed(2)} (MT5 Strategy Tester • M1_ENGULF_BOUNCE)...`);
+      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน • ทุน $${backtestBalance.toLocaleString()} • 1:${backtestLeverage} • Lot ${backtestLot.toFixed(2)} (Tick-by-Tick)...`);
       try {
-        const res = await api.runTradingBacktest7d?.({ days, backtestLot });
+        const res = await api.runTradingBacktest7d?.({ days, backtestLot, backtestBalance, backtestLeverage });
         latestBacktestReport = res?.ok ? res : null;
         if (box && res?.ok) {
           backtestPlayer.renderPanel(box, res);

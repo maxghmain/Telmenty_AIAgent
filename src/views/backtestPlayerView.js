@@ -30,6 +30,7 @@ export function createBacktestPlayerController({ api, showToast }) {
   let selectedMarket = 'XAUUSD';
   let tradeFilter = 'ALL'; // ALL | WIN | LOSS
   let cursorIdx = 0;
+  let tickCursorIdx = 0; // ดัชนี Tick ภายในแท่งปัจจุบัน เพื่อให้กราฟค่อยๆ ขยับทีละ Tick เหมือนของจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
   let windowSize = 54; // ยืด-หดกราฟ (15..240 แท่ง) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
   let speedMs = 180;
   let selectedTrade = null;
@@ -85,6 +86,7 @@ export function createBacktestPlayerController({ api, showToast }) {
         </div>
       </div>
       <div class="muted" style="font-size:12px; margin-top:4px;">เทรด ${Number(report.totalTrades || 0)} ไม้ • Winrate ${Number(report.winRate || 0)}% (<span style="color:#34d399;">${Number(report.wins || 0)} กำไร</span> / <span style="color:#f87171;">${Number(report.losses || 0)} ขาดทุน</span>) • PF ${Number(report.profitFactor || 0)} • MaxDD ${Number(report.maxDrawdownPct || 0)}%</div>
+      <div class="muted" style="font-size:11px; margin-top:2px;">💼 ทุนตั้งต้น $${Number(report.startBalance || 0).toLocaleString()} → คงเหลือ $${Number(report.endBalance || 0).toLocaleString()} • ⚡ Leverage 1:${Number(report.backtestLeverage || 500)} • 📦 BT Lot ${Number(report.backtestLot || 0.01).toFixed(2)} • 🛡️ Max Margin $${Number(report.maxMarginUsed || 0).toFixed(2)}${Number(report.marginRejectedCount || 0) > 0 ? ` • <span style="color:#fbbf24;">Margin ไม่พอ ${Number(report.marginRejectedCount)} ครั้ง</span>` : ''}${Number(report.stopOutCount || 0) > 0 ? ` • <span style="color:#f87171; font-weight:700;">Stop-Out ${Number(report.stopOutCount)} ครั้ง</span>` : ''}</div>
       <div id="bt-market-pills" class="inline-row" style="gap:6px; flex-wrap:wrap; margin-top:6px;">
         ${perMarketEntries.map(([m, s]) => {
           const mp = Number(s?.pnlUsd || 0);
@@ -179,23 +181,44 @@ export function createBacktestPlayerController({ api, showToast }) {
     };
 
     const drawCurrent = () => {
-      const candles = currentReport?.candlesByMarket?.[selectedMarket] || [];
+      const rawCandles = currentReport?.candlesByMarket?.[selectedMarket] || [];
       const marketTrades = getMarketTrades(currentReport, selectedMarket);
       const tSrc = currentReport?.tickSourceByMarket?.[selectedMarket];
       const tickLabel = tSrc?.source === 'BROKER_MT5_TICKS'
         ? `${tSrc.broker || 'Broker'} Ticks (${Number(tSrc.tickCount || 0).toLocaleString()})`
-        : `Sub-Bar Ticks (${Number(tSrc?.tickCount || candles.length * 8).toLocaleString()})`;
+        : `Sub-Bar Ticks (${Number(tSrc?.tickCount || rawCandles.length * 8).toLocaleString()})`;
+      // จำลองแท่งเทียนปัจจุบันค่อยๆ ฟอร์มตัวทีละ Tick (Growing Candle Tick-by-Tick) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      let displayCandles = rawCandles;
+      let liveTickText = '';
+      const curBar = rawCandles[cursorIdx];
+      const barTicks = Array.isArray(curBar?.ticks) && curBar.ticks.length > 0 ? curBar.ticks : null;
+      if (barTicks) {
+        const clampedTick = Math.max(0, Math.min(barTicks.length - 1, tickCursorIdx));
+        const sliceTicks = barTicks.slice(0, clampedTick + 1);
+        const bids = sliceTicks.map((t) => Number(t[0]));
+        const lastTk = sliceTicks[sliceTicks.length - 1];
+        const formingCandle = {
+          ...curBar,
+          open: bids[0],
+          high: Math.max(...bids),
+          low: Math.min(...bids),
+          close: bids[bids.length - 1]
+        };
+        displayCandles = rawCandles.slice(0, cursorIdx).concat([formingCandle]);
+        const dec = MARKET_DECIMALS[selectedMarket] ?? 2;
+        liveTickText = ` • Tick ${clampedTick + 1}/${barTicks.length} (Bid ${Number(lastTk[0]).toFixed(dec)} / Ask ${Number(lastTk[1]).toFixed(dec)})`;
+      }
       const infoEl = box.querySelector('#bt-tick-source-info');
       if (infoEl) {
-        infoEl.textContent = `📡 แหล่งข้อมูล: ${tickLabel} • Zoom: ${windowSize} แท่ง (เลื่อนลูกกลิ้งเพื่อยืด-หด / คลิกลากเพื่อเลื่อนกราฟ)`;
+        infoEl.textContent = `📡 ${tickLabel}${liveTickText} • Zoom: ${windowSize} แท่ง (ลูกกลิ้ง=ซูม / ลาก=เลื่อน)`;
       }
-      if (scrubber && candles.length > 3) {
+      if (scrubber && rawCandles.length > 3) {
         scrubber.min = '3';
-        scrubber.max = String(candles.length - 1);
-        scrubber.value = String(Math.max(3, Math.min(candles.length - 1, cursorIdx)));
+        scrubber.max = String(rawCandles.length - 1);
+        scrubber.value = String(Math.max(3, Math.min(rawCandles.length - 1, cursorIdx)));
       }
       renderBacktestReplayChart(canvas, {
-        candles,
+        candles: displayCandles,
         cursorIdx,
         windowSize,
         tickSourceLabel: tickLabel,
@@ -219,6 +242,8 @@ export function createBacktestPlayerController({ api, showToast }) {
         cursorIdx = Math.min(25, Math.max(3, candles.length - 1));
         selectedTrade = null;
       }
+      const curBarTicks = candles[cursorIdx]?.ticks;
+      tickCursorIdx = Array.isArray(curBarTicks) && curBarTicks.length > 0 ? curBarTicks.length - 1 : 0;
       box.querySelectorAll('.bt-mkt-pill').forEach((btn) => {
         const act = btn.dataset.market === selectedMarket;
         btn.style.borderColor = act ? '#38bdf8' : 'rgba(148,163,184,0.25)';
@@ -267,7 +292,13 @@ export function createBacktestPlayerController({ api, showToast }) {
         stopPlayback();
         if (playBtn) playBtn.textContent = '▶ Play';
         const candles = currentReport?.candlesByMarket?.[selectedMarket] || [];
-        cursorIdx = Math.min(candles.length - 1, cursorIdx + 1);
+        const curTicks = candles[cursorIdx]?.ticks;
+        if (Array.isArray(curTicks) && tickCursorIdx < curTicks.length - 1) {
+          tickCursorIdx += 1;
+        } else if (cursorIdx < candles.length - 1) {
+          cursorIdx += 1;
+          tickCursorIdx = 0;
+        }
         drawCurrent();
       };
     }
@@ -296,17 +327,28 @@ export function createBacktestPlayerController({ api, showToast }) {
           playBtn.textContent = '▶ Play';
           return;
         }
-        if (cursorIdx >= candles.length - 1) cursorIdx = Math.min(20, candles.length - 1);
+        if (cursorIdx >= candles.length - 1) {
+          cursorIdx = Math.min(20, candles.length - 1);
+          tickCursorIdx = 0;
+        }
         playBtn.textContent = '⏸ Pause';
+        const tickIntervalMs = Math.max(15, Math.round(speedMs / 3));
         activeTimer = setInterval(() => {
+          const curTicks = candles[cursorIdx]?.ticks;
+          if (Array.isArray(curTicks) && tickCursorIdx < curTicks.length - 1) {
+            tickCursorIdx += 1;
+            drawCurrent();
+            return;
+          }
           if (cursorIdx >= candles.length - 1) {
             stopPlayback();
             playBtn.textContent = '▶ Play';
             return;
           }
           cursorIdx += 1;
+          tickCursorIdx = 0;
           drawCurrent();
-        }, speedMs);
+        }, tickIntervalMs);
       };
     }
 

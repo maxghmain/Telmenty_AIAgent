@@ -472,6 +472,28 @@ function computePositionUnits(marketId = 'XAUUSD', lot = 0.01, isCent = false, r
 }
 
 /**
+ * คำนวณ Margin ที่ต้องใช้เปิดออเดอร์ตามคู่เงิน, Lot, ราคา และ Leverage จริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * ใช้ในระบบ Backtest สภาพแวดล้อมจริง เพื่อตรวจ Free Margin ก่อนเปิดไม้และจำลอง Stop-Out
+ */
+function computeRequiredMarginUsd(marketId = 'XAUUSD', lot = 0.01, entryPrice = 0, leverage = 500, isCent = false) {
+  const safeLot = Math.max(0.01, Number(lot || 0.01));
+  const safeLev = Math.max(1, Math.min(5000, Number(leverage || 500)));
+  const px = Math.max(0.0001, Number(entryPrice || 1));
+  let notional = safeLot * 100 * px;
+  if (marketId === 'USDJPY') {
+    notional = safeLot * 100_000;
+  } else if (marketId === 'EURUSD' || marketId === 'GBPUSD' || marketId === 'AUDUSD') {
+    notional = safeLot * 100_000 * px;
+  } else if (marketId === 'BTCUSD') {
+    notional = safeLot * 1 * px;
+  } else if (marketId === 'XAUUSD') {
+    notional = safeLot * 100 * px;
+  }
+  if (isCent) notional *= 0.1;
+  return Number(Math.max(0.01, notional / safeLev).toFixed(2));
+}
+
+/**
  * คำนวณขนาด Lot ตามความแม่นยำ (winProbability) เต็มช่วง [minLot, maxLot] ไม่กด Lot ด้วย Risk% (2 ธ.ค. ผู้ใช้สั่ง)
  */
 const PER_TRADE_MAX_RISK_PCT = {
@@ -8553,7 +8575,7 @@ class AutoTradingEngine {
   /**
    * ทดสอบย้อนหลังหลายช่วงเวลา (7 / 30 / 60 / 90 / 180 / 365 วัน) ด้วย Dynamic Unfixed Scalping (ให้ AI คำนวณเลือกแผน) (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, backtestLot = null, candlesByMarket = null, aiPreferredPlans = null } = {}) {
+  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, backtestLot = null, backtestBalance = null, backtestLeverage = null, stopOutLevelPct = 20, candlesByMarket = null, aiPreferredPlans = null } = {}) {
     const cleanDays = Math.max(7, Math.min(365, Math.round(Number(days || 7))));
     const cleanPeriod = Math.max(1, Math.min(5, Math.round(Number(fractalPeriod ?? this.ledger.fractalPeriod ?? 2))));
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
@@ -8564,10 +8586,22 @@ class AutoTradingEngine {
       : Number(this.ledger.backtestLot || cleanMinLot);
     const cleanBacktestLot = Number(Math.max(0.01, Math.min(100, rawBtLot)).toFixed(2));
     this.ledger.backtestLot = cleanBacktestLot;
+    // กำหนดเงินทุนตั้งต้นและ Leverage เฉพาะการทดสอบ Backtest เพื่อจำลองสภาพแวดล้อมจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-19])
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
-    const startBal = this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
+    const defaultStartBal = this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
       ? Number(this.ledger.mt5Status.balance)
       : Number(this.ledger.balanceUsd || 500);
+    const rawBtBal = (backtestBalance !== null && backtestBalance !== undefined && Number(backtestBalance) > 0)
+      ? Number(backtestBalance)
+      : Number(this.ledger.backtestBalance || defaultStartBal);
+    const startBal = Number(Math.max(10, Math.min(10_000_000, rawBtBal)).toFixed(2));
+    this.ledger.backtestBalance = startBal;
+    const rawBtLev = (backtestLeverage !== null && backtestLeverage !== undefined && Number(backtestLeverage) > 0)
+      ? Number(backtestLeverage)
+      : Number(this.ledger.backtestLeverage || this.ledger.mt5Status?.leverage || 500);
+    const cleanLeverage = Math.max(1, Math.min(5000, Math.round(rawBtLev)));
+    this.ledger.backtestLeverage = cleanLeverage;
+    const cleanStopOutPct = Math.max(0, Math.min(80, Number(stopOutLevelPct ?? 20)));
     const targetMarkets = marketId && marketId !== 'ALL' && TRADING_MARKETS[marketId]
       ? [marketId]
       : Object.keys(TRADING_MARKETS);
@@ -8716,13 +8750,24 @@ class AutoTradingEngine {
         continue;
       }
       const replayOffset = Math.max(0, valid.length - 2000);
-      replayCandlesByMarket[mId] = valid.slice(replayOffset).map((c) => ({
-        openTime: c.openTime || c.time || '',
-        open: Number(c.open),
-        high: Number(c.high),
-        low: Number(c.low),
-        close: Number(c.close)
-      }));
+      // แนบ Sub-Bar Ticks (bid/ask 8-10 จุดต่อแท่ง) เพื่อให้ Strategy Tester Replay กราฟวิ่งทีละ Tick แบบแท่งเทียนค่อยๆ ขยับจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      replayCandlesByMarket[mId] = valid.slice(replayOffset).map((c) => {
+        const rawT = Array.isArray(c.ticks) && c.ticks.length > 0
+          ? c.ticks
+          : synthesizeDetailedTicks(c, brokerCap.spread, spec.decimals);
+        const maxReplayTicksPerBar = 10;
+        const sampledTicks = rawT.length <= maxReplayTicksPerBar
+          ? rawT
+          : Array.from({ length: maxReplayTicksPerBar }, (_, k) => rawT[Math.min(rawT.length - 1, Math.round((k * (rawT.length - 1)) / (maxReplayTicksPerBar - 1)))]);
+        return {
+          openTime: c.openTime || c.time || '',
+          open: Number(c.open),
+          high: Number(c.high),
+          low: Number(c.low),
+          close: Number(c.close),
+          ticks: sampledTicks.map((t) => [Number(t.bid), Number(t.ask)])
+        };
+      });
       totalBars += valid.length;
       const firstT = String(valid[0]?.openTime || '');
       const lastT = String(valid[valid.length - 1]?.openTime || '');
@@ -8741,6 +8786,9 @@ class AutoTradingEngine {
       let mRecoveryCloses = 0;
       let mHtfFiltered = 0;
       let mAiVetoBlocked = 0;
+      let mMarginRejected = 0;
+      let mStopOuts = 0;
+      let mMaxMarginUsed = 0;
       let cachedHtfBias = null;
       let cachedHtfIdx = -999;
       const startIdx = 3;
@@ -8778,6 +8826,43 @@ class AutoTradingEngine {
             const refClosePx = openPos.side === 'BUY' ? curCap.bid : curCap.ask;
             const floatingDiff = openPos.side === 'BUY' ? (refClosePx - openPos.entryPrice) : (openPos.entryPrice - refClosePx);
             const floatingPnlUsd = Number((floatingDiff * openPos.units).toFixed(2));
+
+            // 1A-0) ตรวจ Margin Stop-Out ทุก Tick ตามสภาพแวดล้อมโบรกเกอร์จริง (Equity <= 0 หรือ Margin Level <= stopOutLevelPct) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const curEquity = Number((simBalance + floatingPnlUsd).toFixed(2));
+            const curMarginUsed = Number(openPos.marginUsed || 0);
+            const curMarginLevelPct = curMarginUsed > 0 ? (curEquity / curMarginUsed) * 100 : 99999;
+            if (curEquity <= 0 || curMarginLevelPct <= cleanStopOutPct) {
+              const exitPrice = Number(refClosePx.toFixed(spec.decimals));
+              simBalance = Math.max(0, curEquity);
+              if (simBalance > peakBalance) peakBalance = simBalance;
+              const dd = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 100;
+              if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+              mLosses += 1;
+              mStopOuts += 1;
+              mPnl = Number((mPnl + floatingPnlUsd).toFixed(2));
+              pendingReverseOrder = null;
+              closedTrades.push({
+                marketId: mId,
+                side: openPos.side,
+                planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+                lot: openPos.lot,
+                marginUsed: curMarginUsed,
+                entryPrice: openPos.entryPrice,
+                initialStopLoss: openPos.initialStopLoss,
+                stopLoss: openPos.stopLoss,
+                exitPrice,
+                pnlUsd: floatingPnlUsd,
+                closeReason: 'MARGIN_STOP_OUT',
+                slTrailCount: openPos.slTrailCount || 0,
+                openBarIdx: openPos.openBarIdx >= replayOffset ? openPos.openBarIdx - replayOffset : -1,
+                closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
+                openedAt: openPos.openedAt,
+                closedAt: barTime
+              });
+              equityCurve.push({ idx: closedTrades.length, balance: simBalance, at: barTime });
+              openPos = null;
+              continue;
+            }
 
             // 1A) ถ้าตลาดนี้มียอดขาดทุนสะสม และไม้ปัจจุบันบวกจนครอบคลุมทุนคืนแล้ว -> ปิดเอาทุนคืนทันที (v2.185.0)
             const recCheck = evaluateRecoveryBreakevenClose({
@@ -8883,32 +8968,39 @@ class AutoTradingEngine {
                 });
                 if (revInitSl) {
                   const revLot = cleanBacktestLot;
-                  const revUnits = computePositionUnits(mId, revLot, isCent, revEntry);
-                  openPos = {
-                    marketId: mId,
-                    side: revOrder.reverseSide,
-                    lot: revLot,
-                    units: revUnits,
-                    entryPrice: Number(revEntry.toFixed(spec.decimals)),
-                    initialStopLoss: revInitSl.stopLoss,
-                    stopLoss: revInitSl.stopLoss,
-                    takeProfit: 0,
-                    slTrailCount: 0,
-                    trailingActivated: false,
-                    breakEvenActivated: false,
-                    isRecoveryTrade: true,
-                    openBarIdx: idx,
-                    openedAt: barTime
-                  };
-                  pendingReverseOrder = computeSlZoneReverseSetup({
-                    side: openPos.side,
-                    stopLoss: openPos.stopLoss,
-                    lot: openPos.lot,
-                    marketId: mId,
-                    brokerCap: curCap,
-                    slSettings,
-                    decimals: spec.decimals
-                  });
+                  const revMargin = computeRequiredMarginUsd(mId, revLot, revEntry, cleanLeverage, isCent);
+                  if (simBalance <= 0 || simBalance < revMargin) {
+                    mMarginRejected += 1;
+                  } else {
+                    if (revMargin > mMaxMarginUsed) mMaxMarginUsed = revMargin;
+                    const revUnits = computePositionUnits(mId, revLot, isCent, revEntry);
+                    openPos = {
+                      marketId: mId,
+                      side: revOrder.reverseSide,
+                      lot: revLot,
+                      marginUsed: revMargin,
+                      units: revUnits,
+                      entryPrice: Number(revEntry.toFixed(spec.decimals)),
+                      initialStopLoss: revInitSl.stopLoss,
+                      stopLoss: revInitSl.stopLoss,
+                      takeProfit: 0,
+                      slTrailCount: 0,
+                      trailingActivated: false,
+                      breakEvenActivated: false,
+                      isRecoveryTrade: true,
+                      openBarIdx: idx,
+                      openedAt: barTime
+                    };
+                    pendingReverseOrder = computeSlZoneReverseSetup({
+                      side: openPos.side,
+                      stopLoss: openPos.stopLoss,
+                      lot: openPos.lot,
+                      marketId: mId,
+                      brokerCap: curCap,
+                      slSettings,
+                      decimals: spec.decimals
+                    });
+                  }
                 }
               }
               continue;
@@ -8961,14 +9053,15 @@ class AutoTradingEngine {
           });
           pendingSetup = m1Eval.activeSetup || null;
           if ((m1Eval.signal === 'BUY' || m1Eval.signal === 'SELL') && m1Eval.activeSetup) {
-            // กรองทิศทางด้วย HTF Trend Alignment (H4/H1/D1) ให้ตรงกับระบบเทรดจริง v2.184.0 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-            if (cachedHtfBias && cachedHtfBias.allowedDirection !== 'BOTH' && cachedHtfBias.allowedDirection !== m1Eval.signal) {
+            // แก้บัค Backtest 0 Order: evaluateM1HtfTrendBias() คืนค่า allowedSide (ไม่ใช่ allowedDirection) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+            const htfAllowedSide = cachedHtfBias?.allowedSide || 'HOLD';
+            if (cachedHtfBias?.hasHtfData && htfAllowedSide !== m1Eval.signal) {
               mHtfFiltered += 1;
               continue;
             }
-            // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (จำลองความมั่นใจ AI จาก HTF Consensus + RSI) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-            const simAiSignal = cachedHtfBias?.allowedDirection === 'BUY' ? 'BUY' : (cachedHtfBias?.allowedDirection === 'SELL' ? 'SELL' : 'HOLD');
-            const simAiConf = cachedHtfBias?.aligned ? 78 : 50;
+            // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (จำลองความมั่นใจ AI จาก HTF Consensus) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const simAiSignal = htfAllowedSide === 'BUY' ? 'BUY' : (htfAllowedSide === 'SELL' ? 'SELL' : 'HOLD');
+            const simAiConf = (htfAllowedSide === 'BUY' || htfAllowedSide === 'SELL') ? 78 : 50;
             const btAiVeto = evaluateAiDirectionVeto({
               signal: m1Eval.signal,
               aiData: { aiSignal: simAiSignal, aiConfidence: simAiConf },
@@ -8990,6 +9083,13 @@ class AutoTradingEngine {
             });
             if (initSl) {
               const lot = cleanBacktestLot;
+              // ตรวจ Free Margin ตาม Leverage และเงินทุนจริงก่อนเปิดไม้ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+              const reqMargin = computeRequiredMarginUsd(mId, lot, realEntryPx, cleanLeverage, isCent);
+              if (simBalance <= 0 || simBalance < reqMargin) {
+                mMarginRejected += 1;
+                continue;
+              }
+              if (reqMargin > mMaxMarginUsed) mMaxMarginUsed = reqMargin;
               const units = computePositionUnits(mId, lot, isCent, realEntryPx);
               lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
               pendingSetup = null;
@@ -8997,6 +9097,7 @@ class AutoTradingEngine {
                 marketId: mId,
                 side: m1Eval.signal,
                 lot,
+                marginUsed: reqMargin,
                 units,
                 entryPrice: Number(realEntryPx.toFixed(spec.decimals)),
                 initialStopLoss: initSl.stopLoss,
@@ -9025,7 +9126,7 @@ class AutoTradingEngine {
         tickSourceInfo.tickCount = valid.length * 8;
       }
       tickSourceByMarket[mId] = tickSourceInfo;
-      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, marginRejected: mMarginRejected, stopOuts: mStopOuts, maxMarginUsed: Number(mMaxMarginUsed.toFixed(2)), tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
     }
 
     const wins = closedTrades.filter((t) => t.pnlUsd >= 0).length;
@@ -9055,11 +9156,14 @@ class AutoTradingEngine {
     const totalRecoveryCloses = Object.values(perMarketStats).reduce((s, m) => s + Number(m.recoveryCloses || 0), 0);
     const totalHtfFiltered = Object.values(perMarketStats).reduce((s, m) => s + Number(m.htfFiltered || 0), 0);
     const totalAiVetoBlocked = Object.values(perMarketStats).reduce((s, m) => s + Number(m.aiVetoBlocked || 0), 0);
+    const totalMarginRejected = Object.values(perMarketStats).reduce((s, m) => s + Number(m.marginRejected || 0), 0);
+    const totalStopOuts = Object.values(perMarketStats).reduce((s, m) => s + Number(m.stopOuts || 0), 0);
+    const maxMarginUsed = Number(Math.max(0, ...Object.values(perMarketStats).map((m) => Number(m.maxMarginUsed || 0))).toFixed(2));
 
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.188.0 (HTF H4/H1/D1 + AI Veto + SL-Zone Recovery + Real Ask/Bid + BT Lot)',
+      strategyVersion: 'v2.194.0 (Tick-by-Tick + Capital/Leverage/Margin/Stop-Out + HTF H4/H1/D1 + SL-Zone Recovery)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -9070,6 +9174,12 @@ class AutoTradingEngine {
       dateRange: earliestBarTime && latestBarTime ? `${earliestBarTime.slice(0, 10)} → ${latestBarTime.slice(0, 10)}` : `${cleanDays}D`,
       fractalPeriod: cleanPeriod,
       backtestLot: cleanBacktestLot,
+      backtestBalance: startBal,
+      backtestLeverage: cleanLeverage,
+      stopOutLevelPct: cleanStopOutPct,
+      maxMarginUsed,
+      marginRejectedCount: totalMarginRejected,
+      stopOutCount: totalStopOuts,
       minLot: Number(cleanMinLot.toFixed(2)),
       maxLot: Number(cleanMaxLot.toFixed(2)),
       startBalance: Number(startBal.toFixed(2)),
@@ -9401,12 +9511,14 @@ function formatBacktestToHtml(report = {}) {
       </div>
     </header>
     <div class="grid">
-      <div class="kpi"><div class="l"><span class="lang-th">ทุนเริ่มต้น</span><span class="lang-en">Initial Deposit</span></div><div class="v">$${Number(report.startBalance || 0).toFixed(2)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">ทุนเริ่มต้น / Leverage</span><span class="lang-en">Deposit / Leverage</span></div><div class="v">$${Number(report.startBalance || 0).toFixed(2)} • 1:${Number(report.backtestLeverage || 500)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">กำไร/ขาดทุนสุทธิ</span><span class="lang-en">Total Net Profit</span></div><div class="v" style="color:${Number(report.netPnlUsd) >= 0 ? 'var(--ok)' : 'var(--bad)'};">${Number(report.netPnlUsd) >= 0 ? '+' : ''}$${Number(report.netPnlUsd || 0).toFixed(2)}</div></div>
       <div class="kpi"><div class="l">Winrate</div><div class="v">${Number(report.winRate || 0)}% (${Number(report.wins || 0)}W/${Number(report.losses || 0)}L)</div></div>
       <div class="kpi"><div class="l">Profit Factor</div><div class="v">${Number(report.profitFactor || 0)}</div></div>
       <div class="kpi"><div class="l">Max Drawdown</div><div class="v">${Number(report.maxDrawdownPct || 0)}%</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">จำนวนไม้ทั้งหมด</span><span class="lang-en">Total Trades</span></div><div class="v">${Number(report.totalTrades || 0)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">Margin สูงสุด / ไม่พอ</span><span class="lang-en">Max Margin / Rejected</span></div><div class="v">$${Number(report.maxMarginUsed || 0).toFixed(2)} / ${Number(report.marginRejectedCount || 0)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">ล้างพอร์ต (Stop-Out)</span><span class="lang-en">Margin Stop-Out</span></div><div class="v" style="color:${Number(report.stopOutCount || 0) > 0 ? 'var(--bad)' : 'var(--ok)'};">${Number(report.stopOutCount || 0)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">ปิดเอาทุนคืน (Recovery)</span><span class="lang-en">Recovery Closes</span></div><div class="v" style="color:#c084fc;">${Number(report.recoveryCloses || 0)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">กรองสวนเทรนด์ (HTF)</span><span class="lang-en">HTF Filtered</span></div><div class="v">${Number(report.htfFiltered || 0)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">AI Veto บล็อกสวนทาง</span><span class="lang-en">AI Veto Blocked</span></div><div class="v" style="color:#fb923c;">${Number(report.aiVetoBlocked || 0)}</div></div>
@@ -9784,5 +9896,6 @@ module.exports = {
   normalizeMt5SymbolToMarketId,
   syncLiveMt5PositionsToLedger,
   evaluateAiDirectionVeto,
-  buildBacktestMarketChartSvg
+  buildBacktestMarketChartSvg,
+  computeRequiredMarginUsd
 };

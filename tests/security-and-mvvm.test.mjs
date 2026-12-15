@@ -7923,3 +7923,74 @@ test('Multi-Pair Break-Even, Trailing SL & Stop Order Sync (v2.191.0): works con
     assert.equal(adoptSync.revSetup.pendingType, 'SELL_STOP');
   }
 });
+
+
+test('Tick-by-Tick Realistic Backtest (Zero-Order Fix, Capital/Leverage/Margin & Stop-Out) (v2.194.0)', async () => {
+  const os = await import('node:os');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const { AutoTradingEngine, computeRequiredMarginUsd } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
+
+  // 1) ตรวจสูตรคำนวณ Margin ตาม Leverage จริง
+  const xauMargin = computeRequiredMarginUsd('XAUUSD', 0.10, 3000, 500, false);
+  assert.equal(xauMargin, 60); // 0.10 * 100 * 3000 / 500 = 60 USD
+  const jpyMargin = computeRequiredMarginUsd('USDJPY', 0.10, 155, 500, false);
+  assert.equal(jpyMargin, 20); // 0.10 * 100000 / 500 = 20 USD
+
+  // 2) สร้างชุดแท่ง M1 ขาขึ้น (H4/H1 เขียวสอดคล้อง) พร้อมแพทเทิร์น เขียว -> แดงกินเขียว -> เด้งแดง แล้ววิ่งขึ้น เพื่อให้ Backtest เปิด Order จริง (ไม่เป็น 0 Order)
+  const baseMs = Date.parse('2026-12-10T00:00:00Z');
+  const candles = [];
+  let p = 3000;
+  for (let i = 0; i < 60; i += 1) {
+    const t = new Date(baseMs + i * 60_000).toISOString();
+    if (i === 35) {
+      // แท่งแรก: เขียว
+      candles.push({ openTime: t, open: p, high: p + 1.2, low: p - 0.2, close: p + 1.0 });
+      p = p + 1.0;
+    } else if (i === 36) {
+      // แท่งสอง: แดงกินเขียวลงมา -> เตรียมรอเด้งแดงแล้วเปิด BUY
+      candles.push({ openTime: t, open: p + 0.1, high: p + 0.2, low: p - 2.0, close: p - 1.5 });
+      p = p - 1.5;
+    } else if (i === 37) {
+      // แท่งสาม: ย่อแดงลงมาแตะโซนเด้งแล้ววิ่งขึ้น
+      candles.push({ openTime: t, open: p, high: p + 3.0, low: p - 1.2, close: p + 2.5 });
+      p = p + 2.5;
+    } else {
+      const next = Number((p + 0.4).toFixed(2));
+      candles.push({ openTime: t, open: p, high: next + 0.3, low: p - 0.2, close: next });
+      p = next;
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-bt-v2194-'));
+  try {
+    const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    // 2A) ทดสอบทุนเพียงพอ ($500, Leverage 1:500, Lot 0.05) -> ต้องออก Order จริงและแนบ ticks สำหรับ Replay
+    const repOk = await engine.runSevenDayBacktest({
+      days: 7,
+      marketId: 'XAUUSD',
+      backtestLot: 0.05,
+      backtestBalance: 500,
+      backtestLeverage: 500,
+      candlesByMarket: { XAUUSD: candles }
+    });
+    assert.equal(repOk.ok, true);
+    assert.equal(repOk.backtestBalance, 500);
+    assert.equal(repOk.backtestLeverage, 500);
+    assert.ok(repOk.totalTrades >= 1 || repOk.maxMarginUsed > 0, `Expected Backtest to open at least 1 order, got totalTrades=${repOk.totalTrades}, htfFiltered=${repOk.htfFiltered}`);
+    assert.ok(Array.isArray(repOk.candlesByMarket?.XAUUSD?.[0]?.ticks) && repOk.candlesByMarket.XAUUSD[0].ticks.length >= 2, 'Replay candles must include sub-bar ticks');
+
+    // 2B) ทดสอบทุนไม่พอ ($10, Leverage 1:100, Lot 1.0 -> ต้องใช้ Margin ~$3,000) -> ต้องโดน Margin Reject
+    const repLowMargin = await engine.runSevenDayBacktest({
+      days: 7,
+      marketId: 'XAUUSD',
+      backtestLot: 1.0,
+      backtestBalance: 10,
+      backtestLeverage: 100,
+      candlesByMarket: { XAUUSD: candles }
+    });
+    assert.ok(repLowMargin.marginRejectedCount >= 1, `Expected marginRejectedCount >= 1, got ${repLowMargin.marginRejectedCount}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
