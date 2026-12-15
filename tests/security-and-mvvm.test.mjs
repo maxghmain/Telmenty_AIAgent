@@ -4568,7 +4568,7 @@ test('M5 Pullback Candle Strategy: Uptrend Red Close -> BUY TP High & Downtrend 
 
 test('Imbalance Trend-Follow Override Across All Markets (v2.100.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const { TRADING_MARKETS, detectCandleImbalance, evaluateM5PullbackCandle } = await import('../electron/tradingEngine.cjs');
   assert.equal(typeof detectCandleImbalance, 'function');
@@ -4612,7 +4612,7 @@ test('Imbalance Trend-Follow Override Across All Markets (v2.100.0)', async () =
 
 test('1-Minute (M1) Scalping Mode with Pullback + Imbalance (v2.101.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const { M5_ONLY_TIMEFRAME, TRADING_PLANS, analyzeMarketSnapshot } = await import('../electron/tradingEngine.cjs');
   assert.equal(M5_ONLY_TIMEFRAME, 'M1');
@@ -4632,7 +4632,7 @@ test('1-Minute (M1) Scalping Mode with Pullback + Imbalance (v2.101.0)', async (
 
 test('MT5 Bridge VPS/Server IPC Fix: mt5.initialize timeout=12000 & SW_SHOWMINNOACTIVE Launch (v2.102.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const pySrc = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.py'), 'utf8');
   assert.match(pySrc, /init_kwargs\["timeout"\]\s*=\s*(10000|12000)/);
@@ -4644,7 +4644,7 @@ test('MT5 Bridge VPS/Server IPC Fix: mt5.initialize timeout=12000 & SW_SHOWMINNO
 
 test('Admin & User Key Auto-Sync After Auth Ready (v2.103.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
   assert.match(appSrc, /lastPrivilegedPoolSig/);
@@ -4653,7 +4653,7 @@ test('Admin & User Key Auto-Sync After Auth Ready (v2.103.0)', async () => {
 
 test('Anti-Peak/Valley Block & SIGNAL_REVERSAL_CLOSE on Opposite Flip (v2.104.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const { evaluateM5PullbackCandle } = await import('../electron/tradingEngine.cjs');
 
@@ -4695,7 +4695,7 @@ test('Anti-Peak/Valley Block & SIGNAL_REVERSAL_CLOSE on Opposite Flip (v2.104.0)
 
 test('3-Second Fast Scan, Non-Blocking News, No Verbose AI Essay & TP Extension (v2.105.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engineSrc, /scanIntervalMs:\s*1000/);
@@ -4706,7 +4706,7 @@ test('3-Second Fast Scan, Non-Blocking News, No Verbose AI Essay & TP Extension 
 
 test('Fast Scalping Trailing Stop: Starts TRAILING_LOCK at >= 0.45R with 0.28x ATR / 0.25R Gap (v2.106.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const { computeTrailingSlTarget } = await import('../electron/tradingEngine.cjs');
   const pos = {
@@ -4725,7 +4725,7 @@ test('Fast Scalping Trailing Stop: Starts TRAILING_LOCK at >= 0.45R with 0.28x A
 
 test('Admin Cloud Pool Keys merged into Key Vault & Badges across machines (v2.107.0)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.(10\d|1[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.((10\d|1[1-9]\d)|[2-9]\d\d)\./);
 
   const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
   assert.match(appJs, /isCloudPool:\s*true/);
@@ -4853,7 +4853,7 @@ test('MT5 Cross-Machine Connection Fix, Stale Daemon Guard & AI Analyst Fallback
 
 test('MT5 Zombie Auto-Kill, VPS Prerequisites & Daemon Error Logging (v2.109.0)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(09|[1-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(09|[1-9]\d)|[2-9]\d\d)\./);
 
   const bridgePy = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.py'), 'utf8');
   const bridgeCjs = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.cjs'), 'utf8');
@@ -4876,7 +4876,7 @@ test('Bundled Brain Auto-Upgrade, Quarantine Floor & Cross-Machine Adopted Trail
   const { AutoTradingEngine } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1\d|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1\d|[2-9]\d)|[2-9]\d\d)\./);
   assert.ok(pkg.build.files.includes('data/brain/**/*'));
 
   const bundledBrainPath = path.join(ROOT, 'data/brain/ai-memory.json');
@@ -4923,7 +4923,7 @@ test('Bundled Brain Auto-Upgrade, Quarantine Floor & Cross-Machine Adopted Trail
 
 test('Cloud D1 Hybrid Brain Sync & DB-Only API Key Storage (v2.111.0)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1\d|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1\d|[2-9]\d)|[2-9]\d\d)\./);
 
   const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron/cloudClient.cjs'), 'utf8');
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
@@ -5022,7 +5022,7 @@ test('6-Pair Selection (enabledMarkets + AUDUSD) & Chromium Visual Chart Scanner
 
 test('agent:runTurn prioritizes Cloud Proxy before Local Vault empty check (v2.114.0)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1[4-9]|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1[4-9]|[2-9]\d)|[2-9]\d\d)\./);
 
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
   assert.match(mainSrc, /function emitTurnStatus\s*\(/);
@@ -5039,7 +5039,7 @@ test('agent:runTurn prioritizes Cloud Proxy before Local Vault empty check (v2.1
 
 test('Session Language Enforcement: Thai session rejects pure-English/foreign replies & preserves language on Proceed/Continue (v2.115.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1[5-9]|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1[5-9]|[2-9]\d)|[2-9]\d\d)\./);
 
   const {
     detectTextLanguage,
@@ -5093,7 +5093,7 @@ test('Session Language Enforcement: Thai session rejects pure-English/foreign re
 
 test('Soft Pre-SL Early Exit & Slippage Case Logger (EXIT_BEYOND_SL / ENTRY_BEYOND_TP) (v2.116.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1[6-9]|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1[6-9]|[2-9]\d)|[2-9]\d\d)\./);
 
   const os = await import('node:os');
   const {
@@ -5167,7 +5167,7 @@ test('Soft Pre-SL Early Exit & Slippage Case Logger (EXIT_BEYOND_SL / ENTRY_BEYO
 
 test('Support & Resistance Zone Guard + LIMIT-First Pending Execution (v2.117.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1[7-9]|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1[7-9]|[2-9]\d)|[2-9]\d\d)\./);
 
   const { evaluateSupportResistanceGuard } = await import('../electron/tradingEngine.cjs');
   const zones = {
@@ -5199,7 +5199,7 @@ test('Support & Resistance Zone Guard + LIMIT-First Pending Execution (v2.117.0)
 
 test('Cloud Session Sliding/401 Guard, M15+M5 Candle Timing & Recovery-Gated Trailing (v2.118.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(1[8-9]|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(1[8-9]|[2-9]\d)|[2-9]\d\d)\./);
 
   // 1) Cloud auth session resilience
   const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron/cloudClient.cjs'), 'utf8');
@@ -5293,7 +5293,7 @@ test('Cloud Session Sliding/401 Guard, M15+M5 Candle Timing & Recovery-Gated Tra
 
 test('High-Confidence Instant Market Execution (winProb >= 75% / M15 Flip / Expiry Sweep) (v2.119.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(19|[2-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(19|[2-9]\d)|[2-9]\d\d)\./);
 
   const { shouldUseInstantMarket } = await import('../electron/tradingEngine.cjs');
   assert.equal(shouldUseInstantMarket({ winProbability: 78, activePlan: 'M5_CANDLE_PULLBACK' }), true);
@@ -5305,7 +5305,7 @@ test('High-Confidence Instant Market Execution (winProb >= 75% / M15 Flip / Expi
 
 test('Let Winners Run Trailing, Trend-Follow Fallback & Adverse 10s Loss Reverse with Recovery TP (v2.120.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1[2-9]\d\./);
+  assert.match(pkg.version, /^2\.(1[2-9]\d|[2-9]\d\d)\./);
 
   const {
     computeTrailingSlTarget,
@@ -5339,7 +5339,7 @@ test('Let Winners Run Trailing, Trend-Follow Fallback & Adverse 10s Loss Reverse
 
 test('Relaxed Trend-Follow RSI, Tight S/R Edge Block, 3s Guard & Backtest DD Circuit Breaker (v2.121.0)', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(2[1-9]|[3-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(2[1-9]|[3-9]\d)|[2-9]\d\d)\./);
 
   const {
     evaluateTrendFollowEntry,
@@ -5362,7 +5362,7 @@ test('Relaxed Trend-Follow RSI, Tight S/R Edge Block, 3s Guard & Backtest DD Cir
 
 test('Dynamic AI Strategy Selection (No Fixed M5_CANDLE_PULLBACK Lock) & EMA20 Tolerance (v2.122.0)', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.match(pkg.version, /^2\.1(2[2-9]|[3-9]\d)\./);
+  assert.match(pkg.version, /^2\.(1(2[2-9]|[3-9]\d)|[2-9]\d\d)\./);
 
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engSrc, /preferredPlan:\s*chosenPlan/);
@@ -8073,4 +8073,19 @@ test('Hard TP 3x Trail & Peak-Profit Retrace Close in Live and Backtest (v2.199.
   assert.match(engSrc, /PEAK_PROFIT_RETRACE_CLOSE/);
   assert.match(engSrc, /HARD_TP_HIT/);
   assert.match(engSrc, /tp: Number\(pos\.takeProfit \|\| 0\)/);
+});
+
+test('Profit-Protection Guard Spread Buffer & Backtest Sync (v2.200.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.([2-9]\d\d)\./);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  // Live Trading: guardFloor ต้องเผื่อ Spread 1.5x และ guardTrigger ต้องสูงกว่า guardFloor เสมอ
+  assert.match(engSrc, /const guardSpread = Math\.max\(0, Number\(pos\.spreadAtEntry \|\| 0\), Number\(brokerCap\?\.spread \|\| 0\)\);/);
+  assert.match(engSrc, /const guardFloor = Math\.max\(guardPipSize \* 2, guardTrailDist \* 0\.08, guardSpread \* 1\.5\);/);
+  assert.match(engSrc, /const guardTrigger = Math\.max\(guardTrailDist \* 0\.25, guardPipSize \* 2, guardFloor \+ guardPipSize \* 2\);/);
+  // Backtest Sync [RULE-28]: ต้องมี btGuardFloor / btProfitProtectHit / PROFIT_PROTECT_GUARD_CLOSE ตรงกัน
+  assert.match(engSrc, /const btGuardFloor = Math\.max\(btPipSize \* 2, btTrailDist \* 0\.08, btSpread \* 1\.5\);/);
+  assert.match(engSrc, /const btProfitProtectHit = btTrailDist > 0/);
+  assert.match(engSrc, /btProfitProtectHit \? 'PROFIT_PROTECT_GUARD_CLOSE' : 'PEAK_PROFIT_RETRACE_CLOSE'/);
 });

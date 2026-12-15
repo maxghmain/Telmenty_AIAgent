@@ -5995,11 +5995,12 @@ class AutoTradingEngine {
         }
       }
 
-      // Software Profit-Protection Guard (v2.198.0): หากไม้เคยทำกำไร (mfePoints) พ้นระยะ Early BE แล้ว แต่ราคาสวิงลดลงกลับมาใกล้ทุนขณะที่ SL ยังอยู่ฝั่งขาดทุน → ปิดทันทีเพื่อกันขาดทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // Software Profit-Protection Guard (v2.198.0 / v2.200.0): หากไม้เคยทำกำไร (mfePoints) พ้นระยะ Early BE แล้ว แต่ราคาสวิงลดลงกลับมาใกล้ทุนขณะที่ SL ยังอยู่ฝั่งขาดทุน → ปิดทันทีพร้อมเผื่อ Spread & Slippage Buffer (1.5x Spread) เพื่อป้องกันปิดติดลบ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       const guardTrailDist = Number(slSettings?.trailDistance || 0);
       const guardPipSize = Number(slSettings?.pipSize || Math.pow(10, -spec.decimals));
-      const guardTrigger = Math.max(guardTrailDist * 0.25, guardPipSize * 2);
-      const guardFloor = Math.max(guardPipSize, guardTrailDist * 0.05);
+      const guardSpread = Math.max(0, Number(pos.spreadAtEntry || 0), Number(brokerCap?.spread || 0));
+      const guardFloor = Math.max(guardPipSize * 2, guardTrailDist * 0.08, guardSpread * 1.5);
+      const guardTrigger = Math.max(guardTrailDist * 0.25, guardPipSize * 2, guardFloor + guardPipSize * 2);
       const curSlInLoss = pos.side === 'BUY'
         ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
         : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
@@ -8973,7 +8974,7 @@ class AutoTradingEngine {
               openPos = null;
               continue;
             }
-            // ซิงค์ Hard TP (3x trailDistance) และ Peak-Profit Retrace Close (ถอย 30% จากยอด Peak) ใน Backtest ให้ตรงกับ Live 100% (v2.199.0 [RULE-28])
+            // ซิงค์ Hard TP (3x trailDistance), Peak-Profit Retrace Close (ถอย 30% จากยอด Peak) และ Profit-Protection Guard (เผื่อ Spread 1.5x) ใน Backtest ให้ตรงกับ Live 100% (v2.199.0 / v2.200.0 [RULE-28])
             const btFavDist = openPos.side === 'BUY'
               ? Math.max(0, curCap.bid - openPos.entryPrice)
               : Math.max(0, openPos.entryPrice - curCap.ask);
@@ -8982,17 +8983,31 @@ class AutoTradingEngine {
               openPos.side === 'BUY' ? curCap.bid >= openPos.takeProfit : curCap.ask <= openPos.takeProfit
             );
             const btTrailDist = Number(slSettings?.trailDistance || 0);
+            const btPipSize = Number(slSettings?.pipSize || Math.pow(10, -(spec?.decimals || 2)));
+            const btSpread = Math.max(0, Number(curCap.ask || 0) - Number(curCap.bid || 0));
+            const btGuardFloor = Math.max(btPipSize * 2, btTrailDist * 0.08, btSpread * 1.5);
+            const btGuardTrigger = Math.max(btTrailDist * 0.25, btPipSize * 2, btGuardFloor + btPipSize * 2);
+            const btCurSlInLoss = openPos.side === 'BUY'
+              ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
+              : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
+            const btProfitProtectHit = btTrailDist > 0
+              && btCurSlInLoss
+              && openPos.mfePoints >= btGuardTrigger
+              && btFavDist <= btGuardFloor
+              && btFavDist >= 0;
             const btPeakRetraceHit = btTrailDist > 0
               && openPos.mfePoints >= (btTrailDist * 1.5)
               && btFavDist > 0
               && btFavDist <= (openPos.mfePoints * 0.70);
-            if (btHardTpHit || btPeakRetraceHit) {
+            if (btHardTpHit || btProfitProtectHit || btPeakRetraceHit) {
               const exitPrice = btHardTpHit
                 ? openPos.takeProfit
                 : (openPos.side === 'BUY' ? curCap.bid : curCap.ask);
               const priceDiff = openPos.side === 'BUY' ? (exitPrice - openPos.entryPrice) : (openPos.entryPrice - exitPrice);
               const pnlUsd = Number((priceDiff * openPos.units).toFixed(2));
-              const closeReason = btHardTpHit ? 'HARD_TP_HIT' : 'PEAK_PROFIT_RETRACE_CLOSE';
+              const closeReason = btHardTpHit
+                ? 'HARD_TP_HIT'
+                : (btProfitProtectHit ? 'PROFIT_PROTECT_GUARD_CLOSE' : 'PEAK_PROFIT_RETRACE_CLOSE');
               simBalance = Number((simBalance + pnlUsd).toFixed(2));
               if (simBalance > peakBalance) peakBalance = simBalance;
               if (pnlUsd >= 0) mWins += 1;
