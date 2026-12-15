@@ -8140,3 +8140,14 @@ test('AI Brain Analysis Box Always Visible on Trading Cards (v2.203.0)', async (
   assert.match(appSrc, /ai\.reasonTh \|\| ai\.newsImpact \|\| ai\.psychologyNote/);
   assert.match(appSrc, /กำลังประมวลผลรอบแรก\.\.\./);
 });
+
+test('Backtest 7D vs 30D Span Guard & Adaptive MT5 Timeframe (v2.204.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(20[4-9]|2[1-9]\d|[3-9]\d\d)\./);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  // ตรวจว่ามี tickSpanDays guard ป้องกัน 35,000 ticks (~1.3D) ทับ 7D/30D
+  assert.match(engSrc, /tickSpanDays >= Math\.max\(0\.8, cleanDays \* 0\.6\)/);
+  // ตรวจว่าเลือก Timeframe ตามจำนวนวัน (<=7D M1, 8-60D M5, >60D H1)
+  assert.match(engSrc, /const mt5Tf = cleanDays <= 7 \? 'M1' : \(cleanDays <= 60 \? 'M5' : 'H1'\);/);
+});

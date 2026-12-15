@@ -8842,30 +8842,42 @@ class AutoTradingEngine {
         minStopDist: defaultSpread * 1.5
       };
 
-      // 1) พยายามดึง Real Historical Ticks จาก Broker ที่เชื่อมต่อก่อนเสมอ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // 1) ดึง Real Broker Ticks ช่วงล่าสุดเพื่อวัด Spread จริงของโบรคเกอร์ และใช้เป็นแท่งหลักเฉพาะเมื่อครอบคลุมช่วงเวลาจริง (spanDays >= 60% ของ cleanDays) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+      let detectedBrokerName = 'MT5 Broker';
       if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
-        const tickRes = await getMt5Ticks(mId, Math.min(cleanDays, 14), 35_000, auth || {}).catch(() => null);
+        const tickRes = await getMt5Ticks(mId, Math.min(cleanDays, 3), 12_000, auth || {}).catch(() => null);
         if (tickRes?.ok && Array.isArray(tickRes.ticks) && tickRes.ticks.length >= 200) {
+          detectedBrokerName = String(tickRes.broker || 'MT5 Broker');
+          const sampleSpreads = tickRes.ticks.slice(-200).map((t) => Math.max(0, Number(t.ask) - Number(t.bid))).filter((s) => s > 0);
+          if (sampleSpreads.length > 0) {
+            const avgSpread = sampleSpreads.reduce((a, b) => a + b, 0) / sampleSpreads.length;
+            brokerCap = { ...brokerCap, spread: Number(avgSpread.toFixed(spec.decimals)), minStopDist: Number((avgSpread * 1.5).toFixed(spec.decimals)) };
+          }
           const grouped = groupBrokerTicksToM1(tickRes.ticks, spec.decimals);
-          if (grouped.length >= 30) {
+          const tkFirstMs = Date.parse(grouped[0]?.openTime || '');
+          const tkLastMs = Date.parse(grouped[grouped.length - 1]?.openTime || '');
+          const tickSpanDays = Number.isFinite(tkFirstMs) && Number.isFinite(tkLastMs)
+            ? (tkLastMs - tkFirstMs) / 86_400_000
+            : 0;
+          // ป้องกันบัคเลือก 7D/30D แล้วได้แค่ 35,000 ticks (~1.3 วัน) เท่าเดิมทุกครั้ง: ใช้ Ticks ตรงเฉพาะเมื่อครอบคลุม >= 60% ของวันที่เลือก (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+          if (grouped.length >= 30 && tickSpanDays >= Math.max(0.8, cleanDays * 0.6)) {
             candles = grouped;
             timeframeUsed = 'M1 (Broker Ticks)';
             tickSourceInfo = {
               source: 'BROKER_MT5_TICKS',
-              broker: String(tickRes.broker || 'MT5 Broker'),
+              broker: detectedBrokerName,
               tickCount: tickRes.ticks.length
             };
-            const sampleSpreads = tickRes.ticks.slice(-200).map((t) => Math.max(0, Number(t.ask) - Number(t.bid))).filter((s) => s > 0);
-            if (sampleSpreads.length > 0) {
-              const avgSpread = sampleSpreads.reduce((a, b) => a + b, 0) / sampleSpreads.length;
-              brokerCap = { ...brokerCap, spread: Number(avgSpread.toFixed(spec.decimals)), minStopDist: Number((avgSpread * 1.5).toFixed(spec.decimals)) };
-            }
           }
         }
       }
 
       if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
-        const mt5Res = await getMt5Candles(mId, 'M1', reqBarsMt5, auth || {}).catch(() => null);
+        // เลือก Timeframe ให้ครอบคลุมเต็มจำนวนวันจริงโดยไม่โดนตัดทอน: <=7D ใช้ M1, 8-60D ใช้ M5 (30D ~8,640 แท่ง), >60D ใช้ H1 (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+        const mt5Tf = cleanDays <= 7 ? 'M1' : (cleanDays <= 60 ? 'M5' : 'H1');
+        const barsPerDay = mt5Tf === 'M1' ? 1440 : (mt5Tf === 'M5' ? 288 : 24);
+        const mt5ReqBars = Math.min(12_000, Math.max(200, cleanDays * barsPerDay));
+        const mt5Res = await getMt5Candles(mId, mt5Tf, mt5ReqBars, auth || {}).catch(() => null);
         if (mt5Res?.ok && Array.isArray(mt5Res.candles) && mt5Res.candles.length >= 40) {
           const mt5FirstMs = Date.parse(mt5Res.candles[0]?.openTime || '');
           const mt5LastMs = Date.parse(mt5Res.candles[mt5Res.candles.length - 1]?.openTime || '');
@@ -8874,8 +8886,8 @@ class AutoTradingEngine {
             : 0;
           if (spanDays >= Math.max(1.5, cleanDays * 0.45)) {
             candles = mt5Res.candles;
-            timeframeUsed = 'M1';
-            tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: 'MT5 M1 Candles', tickCount: candles.length * 8 };
+            timeframeUsed = `${mt5Tf} (${detectedBrokerName})`;
+            tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: `${detectedBrokerName} ${mt5Tf} Candles`, tickCount: candles.length * 8 };
           }
         }
       }
