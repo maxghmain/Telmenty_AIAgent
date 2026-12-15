@@ -5354,9 +5354,9 @@ test('Relaxed Trend-Follow RSI, Tight S/R Edge Block, 3s Guard & Backtest DD Cir
   const zones = { supportLevel: 3700, resistanceLevel: 3720, supportZone: { low: 3699, high: 3703 }, resistanceZone: { low: 3717, high: 3721 } };
   assert.equal(evaluateSupportResistanceGuard({ signal: 'BUY', price: 3718.5, zones, atr14: 2.0 }).blocked, false);
 
-  // 3) Backtest DD circuit breaker & 3s open guard present
+  // 3) Backtest 3s open guard present (v2.198.0: removed shared 20% Hard DD Lock so all pairs run via real Margin/Stop-Out)
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engSrc, /curBtDdPct >= 20/);
+  assert.doesNotMatch(engSrc, /if\s*\(curBtDdPct\s*>=\s*20\)\s*continue;/);
   assert.match(engSrc, /const inCandleOpenGuard = false;/);
 });
 
