@@ -399,13 +399,19 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 if not mt5_server or cur_server == mt5_server.lower():
                     already_connected = True
     if not already_connected:
+        # ล้าง IPC Session เก่าใน Daemon ก่อนเชื่อมต่อใหม่ เพื่อป้องกัน Error (-10004, 'No IPC connection') เมื่อสลับบัญชี/Reconnect (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if keep_alive:
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
         just_launched = False
         if mt5_path and not _get_mt5_pids() and (has_credentials or action != "ping" or allow_launch):
             _launch_mt5_on_hidden_desktop(mt5_path)
             just_launched = True
             _hide_mt5_windows()
         initialized = False
-        max_attempts = 3 if (just_launched or has_credentials) else 2
+        max_attempts = 4 if (just_launched or has_credentials) else 3
         if just_launched:
             time.sleep(2.5)
         global _last_zombie_kill_ts
@@ -415,7 +421,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 break
             last_err = mt5.last_error()
             err_code = int(last_err[0]) if isinstance(last_err, tuple) and len(last_err) > 0 else 0
-            # ถ้า terminal64.exe ค้างซ่อนอยู่ (PID มีแต่ Pipe ไม่ตอบ -10003/-10005 และ terminal_info เป็น None) ให้ Auto-Kill PID เก่าแล้วเปิดใหม่ 1 ครั้ง (Cooldown 60s)
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+            # ถ้า terminal64.exe ค้างซ่อนอยู่ (PID มีแต่ Pipe ไม่ตอบ -10005/-10004/-10003 และ terminal_info เป็น None) ให้ Auto-Kill PID เก่าแล้วเปิดใหม่ 1 ครั้ง (Cooldown 60s) (15 ธ.ค. 2026 เพิ่ม -10004 No IPC connection)
             existing_pids = _get_mt5_pids()
             if (
                 attempt == 0
@@ -423,7 +433,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 and mt5_path
                 and existing_pids
                 and mt5.terminal_info() is None
-                and err_code in (-10005, -10003)
+                and err_code in (-10005, -10004, -10003)
                 and (time.monotonic() - _last_zombie_kill_ts) >= 60.0
             ):
                 _last_zombie_kill_ts = time.monotonic()
@@ -433,8 +443,8 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                     just_launched = True
                     time.sleep(2.5)
                     continue
-            # รอเฉพาะ Error ที่เกิดจาก IPC/Terminal กำลังบูต (-10005, -10003, -10001) ถ้าเป็นรหัสผิด/ไม่พบไฟล์ให้ออกทันที
-            if attempt + 1 < max_attempts and (just_launched or err_code in (-10005, -10003, -10001)):
+            # รอเฉพาะ Error ที่เกิดจาก IPC/Terminal กำลังบูต (-10005, -10003, -10001, -10004) ถ้าเป็นรหัสผิด/ไม่พบไฟล์ให้ออกทันที
+            if attempt + 1 < max_attempts and (just_launched or err_code in (-10005, -10003, -10001, -10004)):
                 time.sleep(2.0)
             else:
                 break
@@ -447,6 +457,24 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "code": "MT5_NOT_RUNNING",
                 "error": f"ไม่สามารถเชื่อมต่อ/เปิด MT5 ได้ (ตรวจสอบ Path, Login, Password, Server): {err}",
             }
+        # ยืนยันการ Login บัญชีที่ระบุจริงด้วย mt5.login() หากบัญชีปัจจุบันยังไม่ตรง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if has_credentials:
+            target_login = int(str(mt5_login).strip())
+            cur_acc = mt5.account_info()
+            cur_login = int(getattr(cur_acc, "login", 0) or 0) if cur_acc is not None else 0
+            cur_server = str(getattr(cur_acc, "server", "") or "").strip().lower() if cur_acc is not None else ""
+            need_login = cur_login != target_login or (bool(mt5_server) and cur_server != mt5_server.lower())
+            if need_login:
+                login_kwargs: Dict[str, Any] = {"password": mt5_password}
+                if mt5_server:
+                    login_kwargs["server"] = mt5_server
+                if not mt5.login(target_login, **login_kwargs):
+                    l_err = mt5.last_error()
+                    return {
+                        "ok": False,
+                        "code": "MT5_LOGIN_FAILED",
+                        "error": f"เปิด MT5 ได้แล้ว แต่ Login บัญชี #{target_login} ไม่สำเร็จ (ตรวจสอบ Login/Password/Server): {l_err}",
+                    }
 
     try:
         trade_allowed = _enable_algo_trading_via_win32(mt5)

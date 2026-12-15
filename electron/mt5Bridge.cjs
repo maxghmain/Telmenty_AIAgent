@@ -432,7 +432,7 @@ function ensureMt5Daemon() {
     const reasonTag = child._killReason ? `/${child._killReason}` : '';
     const codeTag = `${code ?? signal ?? '?'}${reasonTag}`;
     const msg = detail ? `MT5 Daemon closed (code ${codeTag}): ${detail}` : `MT5 Daemon closed (code ${codeTag})`;
-    if (mt5BridgeLogger && child._killReason !== 'APP_QUIT' && child._killReason !== 'PKG_INSTALL' && child._killReason !== 'TEST_SUITE_END') {
+    if (mt5BridgeLogger && child._killReason !== 'APP_QUIT' && child._killReason !== 'PKG_INSTALL' && child._killReason !== 'TEST_SUITE_END' && child._killReason !== 'MT5_RECONFIG') {
       try { mt5BridgeLogger('MT5_DAEMON_CLOSED', msg, { codeTag, stderr: detail }); } catch { /* ignore */ }
     }
     resetDaemon('MT5_DAEMON_CLOSED', msg);
@@ -514,7 +514,7 @@ async function checkMt5Status(auth = {}, { allowLaunch = true } = {}) {
     { action: 'ping', ...auth, path: resolvedPath, allowLaunch: Boolean(allowLaunch) },
     hasCredentials ? 45_000 : 35_000
   );
-  if (!res?.ok && res?.error && /-10003|-10005|MT5_TIMEOUT/i.test(`${res.code || ''} ${res.error}`)) {
+  if (!res?.ok && res?.error && /-10003|-10004|-10005|MT5_TIMEOUT/i.test(`${res.code || ''} ${res.error}`)) {
     const prereq = checkVpsPrerequisites();
     if (!prereq.ok) {
       res.error = `${res.error} | ขาด ${prereq.missingDlls.join(', ')} (ติดตั้ง Microsoft Visual C++ Redistributable x64)`;

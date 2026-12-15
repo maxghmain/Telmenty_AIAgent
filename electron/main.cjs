@@ -4006,6 +4006,8 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   }
   await fs.mkdir(path.dirname(MT5_VAULT_FILE), { recursive: true });
   await fs.writeFile(MT5_VAULT_FILE, JSON.stringify(next, null, 2), 'utf8');
+  // รีเซ็ต MT5 Python Daemon ทุกครั้งเมื่อผู้ใช้กด Save & Connect เพื่อล้าง IPC Session เก่าที่อาจติด (-10004, 'No IPC connection') (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  try { stopMt5Daemon('MT5_RECONFIG'); } catch { /* ignore */ }
   return await ensureTradingEngine().refreshMt5Health();
 });
 
