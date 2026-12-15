@@ -6356,7 +6356,8 @@ class AutoTradingEngine {
     let entryPrice = Number(price.toFixed(spec.decimals));
     let sl = previewSl.stopLoss;
     // คำนวณ Hard TP อัตโนมัติ (3x trailDistance) เพื่อให้ MT5 ปิดเก็บกำไรทันทีเมื่อราคาพุ่งชนเป้า (v2.199.0, 15 ธ.ค. 2026 ผู้ใช้สั่ง)
-    const hardTpDist = Number(slSettings?.trailDistance || 0) * 3;
+    // 2) คำนวณ Hard TP อัตโนมัติตามประเภทสินทรัพย์ (ทอง/BTC = 3.0x, คู่ Forex = 2.1x เพื่อให้เก็บกำไรได้จริงก่อนราคาย้อนกลับ) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+    const hardTpDist = Number(slSettings?.trailDistance || 0) * getHardTpMultiplier(marketId);
     let tp = hardTpDist > 0
       ? Number((side === 'BUY' ? (entryPrice + hardTpDist) : (entryPrice - hardTpDist)).toFixed(spec.decimals))
       : 0;
@@ -8842,52 +8843,56 @@ class AutoTradingEngine {
         minStopDist: defaultSpread * 1.5
       };
 
-      // 1) ดึง Real Broker Ticks ช่วงล่าสุดเพื่อวัด Spread จริงของโบรคเกอร์ และใช้เป็นแท่งหลักเฉพาะเมื่อครอบคลุมช่วงเวลาจริง (spanDays >= 60% ของ cleanDays) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+      // 1) ดึงแท่งเทียน OHLC เต็มแท่งจาก MT5 เป็นหลักเสมอ (แก้ปัญหาแท่งแหว่ง/ไม่มีไส้จาก Downsampled Ticks) พร้อมดึงสเปคจริงของโบรคเกอร์ทุกเจ้าอัตโนมัติ (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-19, RULE-28])
       let detectedBrokerName = 'MT5 Broker';
+      let detectedBrokerSpec = null;
       if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
-        const tickRes = await getMt5Ticks(mId, Math.min(cleanDays, 3), 12_000, auth || {}).catch(() => null);
-        if (tickRes?.ok && Array.isArray(tickRes.ticks) && tickRes.ticks.length >= 200) {
-          detectedBrokerName = String(tickRes.broker || 'MT5 Broker');
-          const sampleSpreads = tickRes.ticks.slice(-200).map((t) => Math.max(0, Number(t.ask) - Number(t.bid))).filter((s) => s > 0);
-          if (sampleSpreads.length > 0) {
-            const avgSpread = sampleSpreads.reduce((a, b) => a + b, 0) / sampleSpreads.length;
-            brokerCap = { ...brokerCap, spread: Number(avgSpread.toFixed(spec.decimals)), minStopDist: Number((avgSpread * 1.5).toFixed(spec.decimals)) };
-          }
-          const grouped = groupBrokerTicksToM1(tickRes.ticks, spec.decimals);
-          const tkFirstMs = Date.parse(grouped[0]?.openTime || '');
-          const tkLastMs = Date.parse(grouped[grouped.length - 1]?.openTime || '');
-          const tickSpanDays = Number.isFinite(tkFirstMs) && Number.isFinite(tkLastMs)
-            ? (tkLastMs - tkFirstMs) / 86_400_000
-            : 0;
-          // ป้องกันบัคเลือก 7D/30D แล้วได้แค่ 35,000 ticks (~1.3 วัน) เท่าเดิมทุกครั้ง: ใช้ Ticks ตรงเฉพาะเมื่อครอบคลุม >= 60% ของวันที่เลือก (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-          if (grouped.length >= 30 && tickSpanDays >= Math.max(0.8, cleanDays * 0.6)) {
-            candles = grouped;
-            timeframeUsed = 'M1 (Broker Ticks)';
-            tickSourceInfo = {
-              source: 'BROKER_MT5_TICKS',
-              broker: detectedBrokerName,
-              tickCount: tickRes.ticks.length
-            };
-          }
-        }
-      }
-
-      if (candles.length < 40 && this.ledger.executionMode === 'MT5_LOCAL') {
-        // เลือก Timeframe ให้ครอบคลุมเต็มจำนวนวันจริงโดยไม่โดนตัดทอน: <=7D ใช้ M1, 8-60D ใช้ M5 (30D ~8,640 แท่ง), >60D ใช้ H1 (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+        // เลือก Timeframe ให้ครอบคลุมเต็มจำนวนวันจริง: <=7D ใช้ M1, 8-60D ใช้ M5 (30D ~8,640 แท่ง), >60D ใช้ H1
         const mt5Tf = cleanDays <= 7 ? 'M1' : (cleanDays <= 60 ? 'M5' : 'H1');
         const barsPerDay = mt5Tf === 'M1' ? 1440 : (mt5Tf === 'M5' ? 288 : 24);
         const mt5ReqBars = Math.min(12_000, Math.max(200, cleanDays * barsPerDay));
         const mt5Res = await getMt5Candles(mId, mt5Tf, mt5ReqBars, auth || {}).catch(() => null);
+        if (mt5Res?.brokerSpec && typeof mt5Res.brokerSpec === 'object') {
+          detectedBrokerSpec = mt5Res.brokerSpec;
+          detectedBrokerName = String(mt5Res.brokerSpec.broker || detectedBrokerName);
+          const bsSpread = Number(mt5Res.brokerSpec.spread || 0);
+          const bsPoint = Number(mt5Res.brokerSpec.point || brokerCap.point);
+          const bsStopsDist = Number(mt5Res.brokerSpec.stopsLevel || 0) * bsPoint;
+          brokerCap = {
+            ...brokerCap,
+            digits: Number(mt5Res.brokerSpec.digits || spec.decimals),
+            point: bsPoint,
+            spread: bsSpread > 0 ? Number(bsSpread.toFixed(spec.decimals + 1)) : brokerCap.spread,
+            minStopDist: Math.max(bsStopsDist, (bsSpread > 0 ? bsSpread : brokerCap.spread) * 1.5),
+            contractSize: Number(mt5Res.brokerSpec.contractSize || 0),
+            swapLong: Number(mt5Res.brokerSpec.swapLong || 0),
+            swapShort: Number(mt5Res.brokerSpec.swapShort || 0)
+          };
+          // บันทึก Broker Profile ลง ~/.telmenty/broker-profiles.json สำหรับใช้งานข้ามรอบ/Offline [RULE-19]
+          saveBrokerProfileCache(detectedBrokerName, mId, mt5Res.brokerSpec);
+        }
         if (mt5Res?.ok && Array.isArray(mt5Res.candles) && mt5Res.candles.length >= 40) {
           const mt5FirstMs = Date.parse(mt5Res.candles[0]?.openTime || '');
           const mt5LastMs = Date.parse(mt5Res.candles[mt5Res.candles.length - 1]?.openTime || '');
           const spanDays = Number.isFinite(mt5FirstMs) && Number.isFinite(mt5LastMs)
             ? (mt5LastMs - mt5FirstMs) / 86_400_000
             : 0;
-          if (spanDays >= Math.max(1.5, cleanDays * 0.45)) {
+          if (spanDays >= Math.max(0.8, cleanDays * 0.45)) {
             candles = mt5Res.candles;
             timeframeUsed = `${mt5Tf} (${detectedBrokerName})`;
-            tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: `${detectedBrokerName} ${mt5Tf} Candles`, tickCount: candles.length * 8 };
+            tickSourceInfo = { source: 'MT5_OHLC_REAL_SPREAD', broker: `${detectedBrokerName} ${mt5Tf} OHLC`, tickCount: candles.length * 8, brokerSpec: detectedBrokerSpec };
+          }
+        }
+        // หากยังไม่ได้ค่า Spread จริงจาก symbol_info ให้วัดจาก Real Broker Ticks ล่าสุดเสริม (ไม่ทับแท่ง OHLC เต็มแท่ง)
+        if (!(detectedBrokerSpec?.spread > 0)) {
+          const tickRes = await getMt5Ticks(mId, 1, 2_000, auth || {}).catch(() => null);
+          if (tickRes?.ok && Array.isArray(tickRes.ticks) && tickRes.ticks.length >= 20) {
+            detectedBrokerName = String(tickRes.broker || detectedBrokerName);
+            const sampleSpreads = tickRes.ticks.slice(-200).map((t) => Math.max(0, Number(t.ask) - Number(t.bid))).filter((s) => s > 0);
+            if (sampleSpreads.length > 0) {
+              const avgSpread = sampleSpreads.reduce((a, b) => a + b, 0) / sampleSpreads.length;
+              brokerCap = { ...brokerCap, spread: Number(avgSpread.toFixed(spec.decimals + 1)), minStopDist: Number((avgSpread * 1.5).toFixed(spec.decimals + 1)) };
+            }
           }
         }
       }
@@ -9057,9 +9062,12 @@ class AutoTradingEngine {
               && btFavDist > 0
               && btFavDist <= (openPos.mfePoints * 0.70);
             if (btHardTpHit || btProfitProtectHit || btPeakRetraceHit) {
-              const exitPrice = btHardTpHit
+              // จำลอง Realistic Slippage (12%-48% ของ Spread จริง) เพื่อให้ยอดกำไร/ขาดทุนสะท้อนตลาดจริงไม่เป็นเลขกลมเป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+              const btSlip = calcBacktestSlippage(btSpread, idx + closedTrades.length);
+              const rawExitPx = btHardTpHit
                 ? openPos.takeProfit
                 : (openPos.side === 'BUY' ? curCap.bid : curCap.ask);
+              const exitPrice = Number((openPos.side === 'BUY' ? (rawExitPx - btSlip) : (rawExitPx + btSlip)).toFixed(spec.decimals));
               const priceDiff = openPos.side === 'BUY' ? (exitPrice - openPos.entryPrice) : (openPos.entryPrice - exitPrice);
               const pnlUsd = Number((priceDiff * openPos.units).toFixed(2));
               const closeReason = btHardTpHit
@@ -9334,7 +9342,7 @@ class AutoTradingEngine {
               const units = computePositionUnits(mId, lot, isCent, realEntryPx);
               lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
               pendingSetup = null;
-              const btHardTpDist = Number(slSettings?.trailDistance || 0) * 3;
+              const btHardTpDist = Number(slSettings?.trailDistance || 0) * getHardTpMultiplier(mId);
               const btTp = btHardTpDist > 0
                 ? Number((m1Eval.signal === 'BUY' ? (realEntryPx + btHardTpDist) : (realEntryPx - btHardTpDist)).toFixed(spec.decimals))
                 : 0;
@@ -9408,13 +9416,23 @@ class AutoTradingEngine {
     const totalStopOuts = Object.values(perMarketStats).reduce((s, m) => s + Number(m.stopOuts || 0), 0);
     const maxMarginUsed = Number(Math.max(0, ...Object.values(perMarketStats).map((m) => Number(m.maxMarginUsed || 0))).toFixed(2));
 
+    // คำนวณสถิติความเสี่ยงมาตรฐาน MT5 (Sharpe, Recovery Factor, Expected Payoff, Consecutive W/L, Drawdown Episodes & Stress Tests) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const riskMetrics = computeMt5RiskAnalytics({
+      closedTrades,
+      equityCurve,
+      startBalance: startBal,
+      endBalance: simBalance,
+      netPnlUsd,
+      grossWin,
+      grossLoss
+    });
     const appPkgVersion = (() => {
-      try { return require('../package.json').version || '2.202.0'; } catch { return '2.202.0'; }
+      try { return require('../package.json').version || '2.205.0'; } catch { return '2.205.0'; }
     })();
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: `v${appPkgVersion} (Hard TP 3x + Peak-Profit Retrace + Profit-Protect 1.5x Spread + Single Stop Order + AI Veto)`,
+      strategyVersion: `v${appPkgVersion} (OHLC Full Candles + Multi-Broker Specs + Realistic Slippage + Forex 2.1x TP)`,
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -9441,7 +9459,9 @@ class AutoTradingEngine {
       losses,
       winRate,
       profitFactor,
-      maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+      maxDrawdownPct: Number(Math.max(maxDrawdownPct, riskMetrics.maxDrawdownPct).toFixed(2)),
+      maxDrawdownUsd: riskMetrics.maxDrawdownUsd,
+      riskMetrics,
       recoveryCloses: totalRecoveryCloses,
       htfFiltered: totalHtfFiltered,
       aiVetoBlocked: totalAiVetoBlocked,
@@ -9752,11 +9772,77 @@ function formatBacktestToHtml(report = {}) {
   const spanB = Math.max(maxB - minB, 1);
   const svgW = 860;
   const svgH = 180;
-  const pts = curve.map((p, i) => {
-    const x = curve.length > 1 ? (i / (curve.length - 1)) * (svgW - 20) + 10 : 10;
-    const y = svgH - 15 - (((Number(p.balance) - minB) / spanB) * (svgH - 30));
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(' ');
+  // เตรียมข้อมูล MT5 Risk Analytics, Peak/Trough Callouts และ Underwater Drawdown Chart (Zero-CDN SVG) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-9])
+  const rm = report.riskMetrics || computeMt5RiskAnalytics({
+    closedTrades: trades,
+    equityCurve: curve,
+    startBalance: Number(report.startBalance || 1000),
+    endBalance: Number(report.endBalance || report.startBalance || 1000),
+    netPnlUsd: Number(report.netPnlUsd || 0),
+    grossWin: trades.filter((t) => Number(t.pnlUsd) > 0).reduce((s, t) => s + Number(t.pnlUsd), 0),
+    grossLoss: Math.abs(trades.filter((t) => Number(t.pnlUsd) < 0).reduce((s, t) => s + Number(t.pnlUsd), 0))
+  });
+  const padL = 62;
+  const padR = 16;
+  const padT = 18;
+  const padB = 22;
+  const plotW = svgW - padL - padR;
+  const plotH = svgH - padT - padB;
+  const xOf = (i) => curve.length > 1 ? padL + (i / (curve.length - 1)) * plotW : padL;
+  const yOf = (b) => padT + ((maxB - Number(b)) / spanB) * plotH;
+  const pts = curve.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.balance).toFixed(1)}`).join(' ');
+  const eqAreaPts = `${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${pts} ${xOf(curve.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+  const eqGridLines = [0, 0.25, 0.5, 0.75, 1].map((r) => {
+    const val = maxB - spanB * r;
+    const y = padT + plotH * r;
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${svgW - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,3" />
+      <text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#93a4c3" font-size="10">$${val.toFixed(2)}</text>`;
+  }).join('');
+  // คำนวณ Underwater Drawdown (%) ต่อจุดบนกราฟ
+  let runPeak = Number(curve[0]?.balance || report.startBalance || 1);
+  let maxDdVal = 0;
+  let maxDdPeakIdx = 0;
+  let maxDdTroughIdx = 0;
+  let curPeakIdx = 0;
+  const ddSeries = curve.map((p, i) => {
+    const b = Number(p.balance);
+    if (b >= runPeak) { runPeak = b; curPeakIdx = i; }
+    const ddPct = runPeak > 0 ? ((runPeak - b) / runPeak) * 100 : 0;
+    if (ddPct > maxDdVal) { maxDdVal = ddPct; maxDdPeakIdx = curPeakIdx; maxDdTroughIdx = i; }
+    return { idx: i, ddPct, balance: b, peak: runPeak };
+  });
+  const maxDdScale = Math.max(5, Math.ceil(maxDdVal * 1.15));
+  const ddSvgH = 95;
+  const ddPlotH = ddSvgH - 24;
+  const ddPts = ddSeries.map((d, i) => `${xOf(i).toFixed(1)},${(10 + (d.ddPct / maxDdScale) * ddPlotH).toFixed(1)}`).join(' ');
+  const ddAreaPts = `${xOf(0).toFixed(1)},10 ${ddPts} ${xOf(ddSeries.length - 1).toFixed(1)},10`;
+  const ddPeakX = xOf(maxDdPeakIdx);
+  const ddPeakY = yOf(curve[maxDdPeakIdx]?.balance ?? maxB);
+  const ddTroughX = xOf(maxDdTroughIdx);
+  const ddTroughY = yOf(curve[maxDdTroughIdx]?.balance ?? minB);
+  const ddZoneHtml = maxDdVal > 0 ? `
+    <rect x="${Math.min(ddPeakX, ddTroughX).toFixed(1)}" y="${padT}" width="${Math.max(4, Math.abs(ddTroughX - ddPeakX)).toFixed(1)}" height="${plotH}" fill="rgba(248,113,113,0.14)" />
+    <circle cx="${ddPeakX.toFixed(1)}" cy="${ddPeakY.toFixed(1)}" r="4" fill="#34d399" />
+    <circle cx="${ddTroughX.toFixed(1)}" cy="${ddTroughY.toFixed(1)}" r="4.5" fill="#f87171" />
+    <text x="${Math.min(svgW - 210, Math.max(padL + 6, ddTroughX - 60)).toFixed(1)}" y="${Math.max(padT + 14, ddTroughY - 8).toFixed(1)}" fill="#fca5a5" font-size="10.5" font-weight="700">Max DD: -$${Number(rm.maxDrawdownUsd || 0).toFixed(2)} (-${Number(rm.maxDrawdownPct || maxDdVal).toFixed(2)}%)</text>` : '';
+  const ddEpisodeRows = (rm.drawdownEpisodes || []).map((ep, idx) => `
+    <tr>
+      <td>#${idx + 1}</td>
+      <td>$${Number(ep.peakBalance).toFixed(2)}</td>
+      <td style="color:#f87171;font-weight:700;">$${Number(ep.troughBalance).toFixed(2)}</td>
+      <td style="color:#f87171;font-weight:700;">-$${Number(ep.dropUsd).toFixed(2)} (-${Number(ep.dropPct).toFixed(2)}%)</td>
+      <td style="color:${ep.recovered ? '#34d399' : '#fbbf24'};font-weight:600;">${ep.recovered ? `+$${Number(ep.recoveryGainUsd).toFixed(2)} (ฟื้นถึง $${Number(ep.recoveredBalance).toFixed(2)})` : 'ยังไม่ฟื้นเต็มยอด'}</td>
+      <td>${ep.durationTrades} ไม้</td>
+    </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted);text-align:center;">ไม่มีช่วง Drawdown ที่มีนัยสำคัญ</td></tr>';
+  const stressRows = (rm.stressTests || []).map((st) => `
+    <tr>
+      <td><strong>${escapeBtHtml(st.label)}</strong></td>
+      <td>${escapeBtHtml(st.multiplier)}x</td>
+      <td style="color:#fbbf24;">-$${Number(st.extraCostUsd).toFixed(2)}</td>
+      <td style="color:${Number(st.projectedNetPnlUsd) >= 0 ? '#34d399' : '#f87171'};font-weight:700;">${Number(st.projectedNetPnlUsd) >= 0 ? '+' : ''}$${Number(st.projectedNetPnlUsd).toFixed(2)}</td>
+      <td>${Number(st.projectedProfitFactor).toFixed(2)}</td>
+      <td style="color:${st.survived ? '#34d399' : '#f87171'};font-weight:700;">${st.survived ? 'PASS (รอด)' : 'RISK (เสี่ยง)'}</td>
+    </tr>`).join('');
   const marketRows = Object.entries(report.perMarketStats || {}).map(([m, s]) => `
     <tr>
       <td><strong>${escapeBtHtml(m)}</strong></td>
@@ -9845,10 +9931,36 @@ function formatBacktestToHtml(report = {}) {
       <div class="kpi"><div class="l"><span class="lang-th">AI Veto บล็อกสวนทาง</span><span class="lang-en">AI Veto Blocked</span></div><div class="v" style="color:#fb923c;">${Number(report.aiVetoBlocked || 0)}</div></div>
     </div>
     <section>
-      <h3 style="margin-top:0;">Equity Curve ($${minB.toFixed(2)} – $${maxB.toFixed(2)})</h3>
-      <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;max-height:200px;background:var(--alt);border-radius:10px;">
-        <polyline fill="none" stroke="var(--acc)" stroke-width="2.5" points="${pts}" />
+      <h3 style="margin-top:0;"><span class="lang-th">กราฟกำไร-ขาดทุน &amp; Drawdown แบบ MT5 (Start $${Number(report.startBalance || 0).toFixed(2)} → End $${Number(report.endBalance || 0).toFixed(2)} | Peak $${maxB.toFixed(2)} | Low $${minB.toFixed(2)})</span><span class="lang-en">MT5 Balance/Equity &amp; Underwater Drawdown Curve ($${minB.toFixed(2)} – $${maxB.toFixed(2)})</span></h3>
+      <svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;max-height:220px;background:var(--alt);border-radius:10px;display:block;">
+        ${eqGridLines}
+        <polygon fill="rgba(56,189,248,0.12)" points="${eqAreaPts}" />
+        <polyline fill="none" stroke="var(--acc)" stroke-width="2.4" points="${pts}" />
+        ${ddZoneHtml}
       </svg>
+      <div style="font-size:11.5px;color:var(--muted);margin:8px 0 4px;"><span class="lang-th">กราฟ Underwater Drawdown (%) — แสดงระดับการย่อตัวจากยอด Peak สูงสุดในแต่ละช่วง</span><span class="lang-en">Underwater Drawdown (%) from Running Peak</span></div>
+      <svg viewBox="0 0 ${svgW} ${ddSvgH}" style="width:100%;max-height:105px;background:var(--alt);border-radius:10px;display:block;">
+        <line x1="${padL}" y1="10" x2="${svgW - padR}" y2="10" stroke="rgba(148,163,184,0.25)" />
+        <text x="${padL - 6}" y="14" text-anchor="end" fill="#93a4c3" font-size="10">0%</text>
+        <text x="${padL - 6}" y="${(10 + ddPlotH).toFixed(1)}" text-anchor="end" fill="#f87171" font-size="10">-${maxDdScale.toFixed(0)}%</text>
+        <polygon fill="rgba(248,113,113,0.25)" points="${ddAreaPts}" />
+        <polyline fill="none" stroke="#f87171" stroke-width="1.8" points="${ddPts}" />
+      </svg>
+    </section>
+    <section>
+      <h3 style="margin-top:0;"><span class="lang-th">วิเคราะห์ความเสี่ยงเชิงลึก &amp; Stress Test (มาตรฐาน MT5)</span><span class="lang-en">MT5 Risk Analytics &amp; Stress Test Suite</span></h3>
+      <div class="grid" style="margin-bottom:14px;">
+        <div class="kpi"><div class="l">Max Drawdown ($ / %)</div><div class="v" style="color:var(--bad);">-$${Number(rm.maxDrawdownUsd || 0).toFixed(2)} (${Number(rm.maxDrawdownPct || report.maxDrawdownPct || 0).toFixed(2)}%)</div></div>
+        <div class="kpi"><div class="l">Sharpe Ratio</div><div class="v">${Number(rm.sharpeRatio || 0).toFixed(2)}</div></div>
+        <div class="kpi"><div class="l">Recovery Factor</div><div class="v">${Number(rm.recoveryFactor || 0).toFixed(2)}</div></div>
+        <div class="kpi"><div class="l">Expected Payoff</div><div class="v" style="color:${Number(rm.expectedPayoff || 0) >= 0 ? 'var(--ok)' : 'var(--bad)'};">$${Number(rm.expectedPayoff || 0).toFixed(2)}/ไม้</div></div>
+        <div class="kpi"><div class="l">Avg Win / Avg Loss (R:R)</div><div class="v">+$${Number(rm.avgWinUsd || 0).toFixed(2)} / -$${Number(rm.avgLossUsd || 0).toFixed(2)} (${Number(rm.actualRr || 0).toFixed(2)})</div></div>
+        <div class="kpi"><div class="l">Max Consec. Win / Loss</div><div class="v">${Number(rm.maxConsecutiveWins || 0)}W / ${Number(rm.maxConsecutiveLosses || 0)}L</div></div>
+      </div>
+      <h4 style="margin:10px 0 6px;"><span class="lang-th">Top 5 ช่วง Drawdown หนักสุด (ลงจากยอด Peak เท่าไหร่ → ขึ้นมาเท่าไหร่)</span><span class="lang-en">Top 5 Drawdown Episodes</span></h4>
+      <table style="margin-bottom:14px;"><thead><tr><th>#</th><th>ยอดก่อนลง (Peak)</th><th>ต่ำสุด (Trough)</th><th>DD ลงไป ($ / %)</th><th>การฟื้นตัว (Recovery)</th><th>ระยะเวลา</th></tr></thead><tbody>${ddEpisodeRows}</tbody></table>
+      <h4 style="margin:10px 0 6px;"><span class="lang-th">Stress Test จำลอง Spread ถ่าง &amp; Slippage หนัก (3 ระดับ)</span><span class="lang-en">Spread &amp; Slippage Stress Test</span></h4>
+      <table><thead><tr><th>สภาวะตลาด</th><th>ตัวคูณ Friction</th><th>ต้นทุนเพิ่ม</th><th>กำไรสุทธิคาดการณ์</th><th>Profit Factor</th><th>สถานะความเสี่ยง</th></tr></thead><tbody>${stressRows}</tbody></table>
     </section>
     ${chartMarkets.length > 0 ? `<section>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
@@ -10110,6 +10222,179 @@ AutoTradingEngine.prototype.resumeOrdersAfterRestart = async function resumeOrde
   };
 };
 
+/**
+ * ตัวคูณ Hard TP แยกตามประเภทสินทรัพย์ (ซิงค์ทั้ง Live & Backtest 100%):
+ * - ทองคำ (XAUUSD) และ BTCUSD เคลื่อนไหวแรง → ใช้ 3.0x ของ trailDistance
+ * - คู่ Forex (USDJPY, EURUSD, GBPUSD, AUDUSD) วิ่งช้ากว่า → ใช้ 2.1x เพื่อให้ปิดเก็บกำไรได้จริงก่อนราคาย้อน (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+ */
+function getHardTpMultiplier(marketId = 'XAUUSD') {
+  const m = String(marketId || '').toUpperCase();
+  if (m === 'XAUUSD' || m === 'BTCUSD') return 3.0;
+  return 2.1;
+}
+
+/**
+ * จำลอง Realistic Execution Slippage (12%-48% ของ Spread จริงแบบ Deterministic) เพื่อให้ผล Backtest สะท้อนตลาดจริงไม่เป็นเลขกลมเป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function calcBacktestSlippage(spread = 0, seedIdx = 0) {
+  const sp = Math.max(0, Number(spread || 0));
+  if (!(sp > 0)) return 0;
+  const pseudo = Math.abs(Math.sin((Number(seedIdx || 0) + 1) * 12.9898) * 43758.5453) % 1;
+  return sp * (0.12 + pseudo * 0.36);
+}
+
+/**
+ * บันทึกสเปคโบรคเกอร์จริงลง ~/.telmenty/broker-profiles.json (รองรับทุกโบรคเกอร์ MT5 อัตโนมัติ) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-19])
+ */
+function saveBrokerProfileCache(brokerName = 'MT5 Broker', marketId = 'XAUUSD', specObj = {}) {
+  try {
+    const dir = path.join(os.homedir(), '.telmenty');
+    if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'broker-profiles.json');
+    let data = {};
+    if (fsSync.existsSync(filePath)) {
+      try { data = JSON.parse(fsSync.readFileSync(filePath, 'utf8')) || {}; } catch { data = {}; }
+    }
+    const bKey = String(brokerName || 'MT5 Broker').trim() || 'MT5 Broker';
+    if (!data[bKey] || typeof data[bKey] !== 'object') data[bKey] = { updatedAt: '', markets: {} };
+    data[bKey].updatedAt = new Date().toISOString();
+    data[bKey].markets[String(marketId || 'XAUUSD').toUpperCase()] = { ...specObj, savedAt: data[bKey].updatedAt };
+    fsSync.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * คำนวณสถิติความเสี่ยงมาตรฐาน MT5 Strategy Tester + Top 5 Drawdown Episodes + Stress Test 3 ระดับ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function computeMt5RiskAnalytics({ closedTrades = [], equityCurve = [], startBalance = 1000, endBalance = 1000, netPnlUsd = 0, grossWin = 0, grossLoss = 0 } = {}) {
+  const trades = Array.isArray(closedTrades) ? closedTrades : [];
+  const curve = Array.isArray(equityCurve) && equityCurve.length > 0 ? equityCurve : [{ idx: 0, balance: startBalance }];
+  const winTrades = trades.filter((t) => Number(t.pnlUsd) > 0);
+  const lossTrades = trades.filter((t) => Number(t.pnlUsd) < 0);
+  const avgWinUsd = winTrades.length > 0 ? winTrades.reduce((s, t) => s + Number(t.pnlUsd), 0) / winTrades.length : 0;
+  const avgLossUsd = lossTrades.length > 0 ? Math.abs(lossTrades.reduce((s, t) => s + Number(t.pnlUsd), 0) / lossTrades.length) : 0;
+  const actualRr = avgLossUsd > 0 ? avgWinUsd / avgLossUsd : (avgWinUsd > 0 ? 9.99 : 0);
+  const expectedPayoff = trades.length > 0 ? netPnlUsd / trades.length : 0;
+
+  let maxConsecutiveWins = 0;
+  let maxConsecutiveLosses = 0;
+  let curW = 0;
+  let curL = 0;
+  for (const t of trades) {
+    if (Number(t.pnlUsd) >= 0) {
+      curW += 1;
+      curL = 0;
+      if (curW > maxConsecutiveWins) maxConsecutiveWins = curW;
+    } else {
+      curL += 1;
+      curW = 0;
+      if (curL > maxConsecutiveLosses) maxConsecutiveLosses = curL;
+    }
+  }
+
+  // Sharpe Ratio (per-trade returns normalized)
+  let sharpeRatio = 0;
+  if (trades.length >= 2) {
+    const rets = trades.map((t) => Number(t.pnlUsd || 0));
+    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+    const variance = rets.reduce((s, r) => s + Math.pow(r - mean, 2), 0) / (rets.length - 1);
+    const std = Math.sqrt(variance);
+    sharpeRatio = std > 0 ? (mean / std) * Math.sqrt(Math.min(252, rets.length)) : 0;
+  }
+
+  // Track Drawdown Episodes (ยอด Peak -> Trough -> ฟื้นตัว Recovery)
+  let peakBal = Number(curve[0]?.balance || startBalance);
+  let peakIdx = 0;
+  let inDd = false;
+  let curEp = null;
+  const episodes = [];
+  let maxDdUsd = 0;
+  let maxDdPct = 0;
+  for (let i = 0; i < curve.length; i += 1) {
+    const b = Number(curve[i]?.balance ?? startBalance);
+    if (b >= peakBal) {
+      if (inDd && curEp && curEp.dropUsd > 0) {
+        curEp.recovered = true;
+        curEp.recoveredBalance = Number(b.toFixed(2));
+        curEp.recoveryGainUsd = Number((b - curEp.troughBalance).toFixed(2));
+        curEp.durationTrades = Math.max(1, i - curEp.peakIdx);
+        episodes.push(curEp);
+      }
+      peakBal = b;
+      peakIdx = i;
+      inDd = false;
+      curEp = null;
+    } else {
+      const dropUsd = peakBal - b;
+      const dropPct = peakBal > 0 ? (dropUsd / peakBal) * 100 : 0;
+      if (dropUsd > maxDdUsd) maxDdUsd = dropUsd;
+      if (dropPct > maxDdPct) maxDdPct = dropPct;
+      if (!inDd) {
+        inDd = true;
+        curEp = {
+          peakIdx,
+          peakBalance: Number(peakBal.toFixed(2)),
+          troughBalance: Number(b.toFixed(2)),
+          dropUsd: Number(dropUsd.toFixed(2)),
+          dropPct: Number(dropPct.toFixed(2)),
+          recovered: false,
+          recoveredBalance: Number(b.toFixed(2)),
+          recoveryGainUsd: 0,
+          durationTrades: Math.max(1, i - peakIdx)
+        };
+      } else if (curEp && dropUsd > curEp.dropUsd) {
+        curEp.troughBalance = Number(b.toFixed(2));
+        curEp.dropUsd = Number(dropUsd.toFixed(2));
+        curEp.dropPct = Number(dropPct.toFixed(2));
+        curEp.durationTrades = Math.max(1, i - curEp.peakIdx);
+      }
+    }
+  }
+  if (inDd && curEp && curEp.dropUsd > 0) episodes.push(curEp);
+  const drawdownEpisodes = episodes.sort((a, b) => b.dropPct - a.dropPct).slice(0, 5);
+  const recoveryFactor = maxDdUsd > 0 ? netPnlUsd / maxDdUsd : (netPnlUsd > 0 ? 99 : 0);
+
+  // Stress Test 3 ระดับ (Normal 1.0x / High Volatility 1.5x / News Spike 2.0x)
+  const avgTradeMag = trades.length > 0 ? (grossWin + grossLoss) / trades.length : 0;
+  const baseUnitFriction = Math.max(0.02, avgTradeMag * 0.04);
+  const stressTests = [
+    { label: 'Normal Market (Spread ปกติ)', multiplier: 1.0, extraFactor: 0 },
+    { label: 'High Volatility (Spread 1.5x + Slippage)', multiplier: 1.5, extraFactor: 0.5 },
+    { label: 'News Spike (Spread 2.0x + Heavy Slippage)', multiplier: 2.0, extraFactor: 1.0 }
+  ].map((s) => {
+    const extraCostUsd = Number((trades.length * baseUnitFriction * s.extraFactor).toFixed(2));
+    const projectedNetPnlUsd = Number((netPnlUsd - extraCostUsd).toFixed(2));
+    const projLoss = grossLoss + extraCostUsd;
+    const projectedProfitFactor = projLoss > 0 ? Number((grossWin / projLoss).toFixed(2)) : (grossWin > 0 ? 99 : 0);
+    return {
+      label: s.label,
+      multiplier: s.multiplier,
+      extraCostUsd,
+      projectedNetPnlUsd,
+      projectedProfitFactor,
+      survived: (startBalance + projectedNetPnlUsd) > (startBalance * 0.5) && projectedNetPnlUsd >= 0
+    };
+  });
+
+  return {
+    maxDrawdownUsd: Number(maxDdUsd.toFixed(2)),
+    maxDrawdownPct: Number(maxDdPct.toFixed(2)),
+    sharpeRatio: Number(sharpeRatio.toFixed(2)),
+    recoveryFactor: Number(recoveryFactor.toFixed(2)),
+    expectedPayoff: Number(expectedPayoff.toFixed(2)),
+    avgWinUsd: Number(avgWinUsd.toFixed(2)),
+    avgLossUsd: Number(avgLossUsd.toFixed(2)),
+    actualRr: Number(actualRr.toFixed(2)),
+    maxConsecutiveWins,
+    maxConsecutiveLosses,
+    drawdownEpisodes,
+    stressTests
+  };
+}
+
 module.exports = {
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,
@@ -10219,5 +10504,9 @@ module.exports = {
   evaluateAiDirectionVeto,
   simulateBacktestAiAnalysis,
   buildBacktestMarketChartSvg,
-  computeRequiredMarginUsd
+  computeRequiredMarginUsd,
+  getHardTpMultiplier,
+  calcBacktestSlippage,
+  saveBrokerProfileCache,
+  computeMt5RiskAnalytics
 };

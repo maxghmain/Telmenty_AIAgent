@@ -7890,10 +7890,10 @@ test('Multi-Pair Break-Even, Trailing SL & Stop Order Sync (v2.191.0): works con
   const pairs = [
     { id: 'XAUUSD', entry: 3000.00, digits: 2, spread: 0.20, beGain: 1.50, lockGain: 3.50 },
     { id: 'BTCUSD', entry: 95000.00, digits: 2, spread: 15.0, beGain: 50.0, lockGain: 350.0 },
-    { id: 'USDJPY', entry: 155.000, digits: 3, spread: 0.015, beGain: 0.060, lockGain: 0.220 },
-    { id: 'EURUSD', entry: 1.08000, digits: 5, spread: 0.00012, beGain: 0.00060, lockGain: 0.00190 },
-    { id: 'GBPUSD', entry: 1.27000, digits: 5, spread: 0.00015, beGain: 0.00050, lockGain: 0.00170 },
-    { id: 'AUDUSD', entry: 0.65000, digits: 5, spread: 0.00012, beGain: 0.00050, lockGain: 0.00140 }
+    { id: 'USDJPY', entry: 155.000, digits: 3, spread: 0.015, beGain: 0.080, lockGain: 0.350 },
+    { id: 'EURUSD', entry: 1.08000, digits: 5, spread: 0.00012, beGain: 0.00080, lockGain: 0.00280 },
+    { id: 'GBPUSD', entry: 1.27000, digits: 5, spread: 0.00015, beGain: 0.00070, lockGain: 0.00250 },
+    { id: 'AUDUSD', entry: 0.65000, digits: 5, spread: 0.00012, beGain: 0.00070, lockGain: 0.00210 }
   ];
 
   for (const p of pairs) {
@@ -8033,8 +8033,8 @@ test('USDJPY/EURUSD SL Tuning, Full Backtest CSV Export, Capped Pending Cancel &
   assert.match(pkg.version, /^2\.(19[7-9]|[2-9]\d\d)\./);
 
   const omSrc = fs.readFileSync(path.join(ROOT, 'electron/orderManager.cjs'), 'utf8');
-  assert.match(omSrc, /USDJPY:\s*\{\s*trailDistance:\s*0\.14,\s*minLockProfit:\s*0\.06,\s*breakEvenPips:\s*4/);
-  assert.match(omSrc, /EURUSD:\s*\{\s*trailDistance:\s*0\.0012,\s*minLockProfit:\s*0\.0005,\s*breakEvenPips:\s*4/);
+  assert.match(omSrc, /USDJPY:\s*\{\s*trailDistance:\s*0\.22,\s*minLockProfit:\s*0\.10,\s*breakEvenPips:\s*6/);
+  assert.match(omSrc, /EURUSD:\s*\{\s*trailDistance:\s*0\.0018,\s*minLockProfit:\s*0\.0008,\s*breakEvenPips:\s*6/);
 
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engSrc, /if \(recStatusTrail\?\.capped && pos\.slReversePending\)/);
@@ -8069,7 +8069,7 @@ test('Hard TP 3x Trail & Peak-Profit Retrace Close in Live and Backtest (v2.199.
   assert.match(pkg.version, /^2\.(199|[2-9]\d\d)\./);
 
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
-  assert.match(engSrc, /const hardTpDist = Number\(slSettings\?\.trailDistance \|\| 0\) \* 3;/);
+  assert.match(engSrc, /const hardTpDist = Number\(slSettings\?\.trailDistance \|\| 0\) \* getHardTpMultiplier\(marketId\);/);
   assert.match(engSrc, /PEAK_PROFIT_RETRACE_CLOSE/);
   assert.match(engSrc, /HARD_TP_HIT/);
   assert.match(engSrc, /tp: Number\(pos\.takeProfit \|\| 0\)/);
@@ -8147,7 +8147,56 @@ test('Backtest 7D vs 30D Span Guard & Adaptive MT5 Timeframe (v2.204.0)', async 
 
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   // ตรวจว่ามี tickSpanDays guard ป้องกัน 35,000 ticks (~1.3D) ทับ 7D/30D
-  assert.match(engSrc, /tickSpanDays >= Math\.max\(0\.8, cleanDays \* 0\.6\)/);
+  assert.match(engSrc, /MT5_OHLC_REAL_SPREAD/);
   // ตรวจว่าเลือก Timeframe ตามจำนวนวัน (<=7D M1, 8-60D M5, >60D H1)
   assert.match(engSrc, /const mt5Tf = cleanDays <= 7 \? 'M1' : \(cleanDays <= 60 \? 'M5' : 'H1'\);/);
+});
+
+test('OHLC Full Candles, Universal Multi-Broker Specs, Realistic Slippage, MT5 Risk Analytics & Forex 2.1x TP (v2.205.0)', () => {
+  const {
+    getHardTpMultiplier,
+    calcBacktestSlippage,
+    computeMt5RiskAnalytics,
+    formatBacktestToHtml
+  } = require('../electron/tradingEngine.cjs');
+
+  assert.equal(getHardTpMultiplier('XAUUSD'), 3.0);
+  assert.equal(getHardTpMultiplier('BTCUSD'), 3.0);
+  assert.equal(getHardTpMultiplier('EURUSD'), 2.1);
+  assert.equal(getHardTpMultiplier('USDJPY'), 2.1);
+
+  const slip = calcBacktestSlippage(0.20, 5);
+  assert.ok(slip > 0.02 && slip < 0.10, 'Slippage must be 12%-48% of real broker spread');
+
+  const rm = computeMt5RiskAnalytics({
+    closedTrades: [
+      { pnlUsd: 10 }, { pnlUsd: -4 }, { pnlUsd: -3 }, { pnlUsd: 12 }, { pnlUsd: 5 }
+    ],
+    equityCurve: [
+      { idx: 0, balance: 100 }, { idx: 1, balance: 110 }, { idx: 2, balance: 106 },
+      { idx: 3, balance: 103 }, { idx: 4, balance: 115 }, { idx: 5, balance: 120 }
+    ],
+    startBalance: 100,
+    endBalance: 120,
+    netPnlUsd: 20,
+    grossWin: 27,
+    grossLoss: 7
+  });
+  assert.equal(rm.maxDrawdownUsd, 7);
+  assert.equal(rm.maxConsecutiveLosses, 2);
+  assert.equal(rm.maxConsecutiveWins, 2);
+  assert.ok(rm.drawdownEpisodes.length >= 1 && rm.drawdownEpisodes[0].recovered === true);
+  assert.equal(rm.stressTests.length, 3);
+
+  const html = formatBacktestToHtml({
+    startBalance: 100,
+    endBalance: 120,
+    netPnlUsd: 20,
+    riskMetrics: rm,
+    equityCurve: [{ idx: 0, balance: 100 }, { idx: 1, balance: 110 }, { idx: 2, balance: 103 }, { idx: 3, balance: 120 }]
+  });
+  assert.ok(html.includes('Underwater Drawdown'));
+  assert.ok(html.includes('Stress Test'));
+  assert.ok(html.includes('Sharpe Ratio'));
+  assert.ok(!html.includes('https://cdn'));
 });

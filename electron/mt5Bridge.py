@@ -519,6 +519,8 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 return {"ok": False, "code": "SYMBOL_NOT_FOUND", "error": f"ไม่พบ Symbol {base_sym}"}
             rates = mt5.copy_rates_from_pos(sym, tf_val, 0, count)
             tick = mt5.symbol_info_tick(sym)
+            sym_info = mt5.symbol_info(sym)
+            acc_info = mt5.account_info()
             if rates is None or len(rates) == 0:
                 return {"ok": False, "code": "NO_RATES", "error": f"ไม่มีข้อมูลแท่งเทียน {sym}"}
             from datetime import datetime, timezone
@@ -535,7 +537,31 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                         "volume": int(r["tick_volume"]),
                     })
             live_price = float(tick.bid) if tick and tick.bid > 0 else (candles[-1]["close"] if candles else 0.0)
-            return {"ok": True, "symbol": sym, "timeframe": tf_str, "livePrice": live_price, "candles": candles}
+            # ดึงสเปคจริงของโบรคเกอร์ที่เชื่อมต่ออยู่ (Universal Multi-Broker Specs) เพื่อใช้จำลอง Backtest ให้ตรงกับโบรคเกอร์นั้นๆ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            point_val = float(getattr(sym_info, "point", 0.0) or 0.0)
+            digits_val = int(getattr(sym_info, "digits", 2) or 2)
+            spread_pts = int(getattr(sym_info, "spread", 0) or 0)
+            live_spread = (float(tick.ask) - float(tick.bid)) if (tick and tick.ask > 0 and tick.bid > 0 and tick.ask >= tick.bid) else (spread_pts * point_val)
+            broker_spec = {
+                "broker": str(getattr(acc_info, "company", "") or getattr(acc_info, "server", "") or "MT5 Broker") if acc_info else "MT5 Broker",
+                "server": str(getattr(acc_info, "server", "") or "") if acc_info else "",
+                "currency": str(getattr(acc_info, "currency", "USD") or "USD") if acc_info else "USD",
+                "leverage": int(getattr(acc_info, "leverage", 0) or 0) if acc_info else 0,
+                "stopOutPct": float(getattr(acc_info, "margin_so_so", 0.0) or 0.0) if acc_info else 0.0,
+                "symbol": sym,
+                "digits": digits_val,
+                "point": point_val,
+                "spread": round(max(0.0, live_spread), digits_val + 1),
+                "spreadPoints": spread_pts,
+                "stopsLevel": int(getattr(sym_info, "trade_stops_level", 0) or 0) if sym_info else 0,
+                "freezeLevel": int(getattr(sym_info, "trade_freeze_level", 0) or 0) if sym_info else 0,
+                "contractSize": float(getattr(sym_info, "trade_contract_size", 0.0) or 0.0) if sym_info else 0.0,
+                "volumeMin": float(getattr(sym_info, "volume_min", 0.01) or 0.01) if sym_info else 0.01,
+                "volumeStep": float(getattr(sym_info, "volume_step", 0.01) or 0.01) if sym_info else 0.01,
+                "swapLong": float(getattr(sym_info, "swap_long", 0.0) or 0.0) if sym_info else 0.0,
+                "swapShort": float(getattr(sym_info, "swap_short", 0.0) or 0.0) if sym_info else 0.0,
+            }
+            return {"ok": True, "symbol": sym, "timeframe": tf_str, "livePrice": live_price, "candles": candles, "brokerSpec": broker_spec}
 
         if action == "ticks":
             # ดึงข้อมูล Tick ย้อนหลังจริงจาก Broker ที่เชื่อมต่ออยู่เพื่อใช้ Backtest แบบ Tick-by-Tick (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-6, RULE-17]

@@ -50,11 +50,11 @@ const PREVIEW_TTL_MS = 60_000;
 const DEFAULT_SL_SETTINGS = Object.freeze({
   XAUUSD: { trailDistance: 2, minLockProfit: 1, breakEvenPips: 10, pipSize: 0.1 },
   BTCUSD: { trailDistance: 200, minLockProfit: 100, breakEvenPips: 10, pipSize: 1 },
-  // ปรับจูน USDJPY/EURUSD จากผล Backtest 7D CSV (v2.197.0): ขยาย SL พ้น Noise M1 และปรับ Lock/BE ให้สมดุล (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-  USDJPY: { trailDistance: 0.14, minLockProfit: 0.06, breakEvenPips: 4, pipSize: 0.01 },
-  EURUSD: { trailDistance: 0.0012, minLockProfit: 0.0005, breakEvenPips: 4, pipSize: 0.0001 },
-  GBPUSD: { trailDistance: 0.0010, minLockProfit: 0.0004, breakEvenPips: 3, pipSize: 0.0001 },
-  AUDUSD: { trailDistance: 0.0008, minLockProfit: 0.0003, breakEvenPips: 3, pipSize: 0.0001 }
+  // ปรับจูนคู่ Forex (v2.205.0): ขยาย SL พ้น Noise M1 + Spread จริง และตั้ง Lock/BE ให้ไม่โดนไส้กวาดก่อนถึง TP (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+  USDJPY: { trailDistance: 0.22, minLockProfit: 0.10, breakEvenPips: 6, pipSize: 0.01 },
+  EURUSD: { trailDistance: 0.0018, minLockProfit: 0.0008, breakEvenPips: 6, pipSize: 0.0001 },
+  GBPUSD: { trailDistance: 0.0016, minLockProfit: 0.0007, breakEvenPips: 5, pipSize: 0.0001 },
+  AUDUSD: { trailDistance: 0.0013, minLockProfit: 0.0006, breakEvenPips: 5, pipSize: 0.0001 }
 });
 
 /** แปลงชื่อ Symbol ของทุก Broker (XAUUSDm, XAUUSDc, EURUSD.r, #XAUUSD.a, GOLD, BTCUSDT, BITCOIN) กลับเป็นชื่อคู่เงินกลาง */
