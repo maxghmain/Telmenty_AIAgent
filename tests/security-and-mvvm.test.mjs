@@ -7790,3 +7790,90 @@ test('v2.189.0 Force Update Modal & Order Continuity Snapshot/Resume', async () 
   assert.ok(indexHtml.includes('id="modal-force-update"'));
   assert.ok(indexHtml.includes('id="btn-force-update-now"'));
 });
+
+
+test('Stop Order Dynamic Trail & Slippage Buffer Sync (v2.190.0): moves Stop Order on loss/BE slippage risk and cancels on safe locked profit', () => {
+  const { evaluateSlZoneReverseSync } = require('../electron/tradingEngine.cjs');
+
+  // 1) BUY: SL ขยับขึ้นแต่ยังติดลบอยู่ (entry 3000, newSl 2997, spread 0.25 -> buffer 0.45) -> ต้อง MOVE_STOP
+  const buyLoss = evaluateSlZoneReverseSync({
+    pos: {
+      side: 'BUY',
+      entryPrice: 3000.00,
+      lot: 0.05,
+      slReversePending: { triggerPrice: 2995.00 }
+    },
+    newSl: 2997.00,
+    marketId: 'XAUUSD',
+    brokerCap: { spread: 0.25, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(buyLoss.action, 'MOVE_STOP');
+  assert.equal(buyLoss.reason, 'SL_IN_LOSS');
+  assert.equal(buyLoss.revSetup.pendingType, 'SELL_STOP');
+  assert.equal(buyLoss.revSetup.triggerPrice, 2997.00);
+
+  // 2) BUY: SL กันทุนขึ้นมานิดหน่อย (+0.15) แต่ยังไม่พ้น Slippage Buffer (0.45) -> ต้อง MOVE_STOP ไม่ใช่ยกเลิก
+  const buyBeSlippageRisk = evaluateSlZoneReverseSync({
+    pos: {
+      side: 'BUY',
+      entryPrice: 3000.00,
+      lot: 0.05,
+      slReversePending: { triggerPrice: 2997.00 }
+    },
+    newSl: 3000.15,
+    marketId: 'XAUUSD',
+    brokerCap: { spread: 0.25, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(buyBeSlippageRisk.action, 'MOVE_STOP');
+  assert.equal(buyBeSlippageRisk.reason, 'SL_BE_SLIPPAGE_RISK');
+  assert.equal(buyBeSlippageRisk.revSetup.triggerPrice, 3000.15);
+
+  // 3) BUY: SL ล็อกกำไรพ้นระยะ Slippage Buffer (+1.20 >= 0.45) -> ต้อง CANCEL_STOP ทันที
+  const buySafeProfit = evaluateSlZoneReverseSync({
+    pos: {
+      side: 'BUY',
+      entryPrice: 3000.00,
+      lot: 0.05,
+      slReversePending: { triggerPrice: 3000.15 }
+    },
+    newSl: 3001.20,
+    marketId: 'XAUUSD',
+    brokerCap: { spread: 0.25, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(buySafeProfit.action, 'CANCEL_STOP');
+  assert.equal(buySafeProfit.reason, 'SL_LOCKED_PROFIT_BEYOND_SLIPPAGE');
+
+  // 4) SELL symmetry: กันทุนลงมานิดหน่อย (-0.10) ยังไม่พ้น Buffer -> MOVE_STOP, ล็อกกำไรพ้น Buffer (-1.00) -> CANCEL_STOP
+  const sellBeRisk = evaluateSlZoneReverseSync({
+    pos: {
+      side: 'SELL',
+      entryPrice: 3000.00,
+      lot: 0.05,
+      slReversePending: { triggerPrice: 3004.00 }
+    },
+    newSl: 2999.90,
+    marketId: 'XAUUSD',
+    brokerCap: { spread: 0.25, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(sellBeRisk.action, 'MOVE_STOP');
+  assert.equal(sellBeRisk.revSetup.pendingType, 'BUY_STOP');
+  assert.equal(sellBeRisk.revSetup.triggerPrice, 2999.90);
+
+  const sellSafe = evaluateSlZoneReverseSync({
+    pos: {
+      side: 'SELL',
+      entryPrice: 3000.00,
+      lot: 0.05,
+      slReversePending: { triggerPrice: 2999.90 }
+    },
+    newSl: 2998.80,
+    marketId: 'XAUUSD',
+    brokerCap: { spread: 0.25, digits: 2 },
+    decimals: 2
+  });
+  assert.equal(sellSafe.action, 'CANCEL_STOP');
+});

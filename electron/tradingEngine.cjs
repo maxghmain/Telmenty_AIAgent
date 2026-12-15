@@ -5827,6 +5827,84 @@ class AutoTradingEngine {
             `เลื่อน SL ${pos.side}: ${trail.oldSl} → ${pos.stopLoss} (${trail.ruleReason} @ ${trail.refPrice})`
           );
         }
+
+        // ซิงค์ Stop Order สวนทาง (SELL_STOP / BUY_STOP) ตาม SL ใหม่พร้อมเผื่อ Slippage Buffer (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        // - หาก SL ยังขาดทุนอยู่ หรือกันทุนนิดหน่อยที่ยังไม่พ้น Slippage Buffer → เลื่อน Stop Order ตาม SL ใหม่
+        // - หาก SL ล็อกกำไรสุทธิพ้นระยะ Slippage Buffer แล้ว → ยกเลิก Stop Order ทันที ไม่ให้เปิดไม้สวนเมื่อปิดกำไร
+        const recStatusTrail = this.ledger.recoveryLedger?.[marketId];
+        if (SL_RECOVERY_CONFIG.enabled && pos.slReversePending && !recStatusTrail?.capped) {
+          const revSync = evaluateSlZoneReverseSync({
+            pos,
+            newSl: pos.stopLoss,
+            marketId,
+            brokerCap,
+            slSettings,
+            decimals: spec.decimals,
+            atrM1: atr14
+          });
+          if (revSync.action === 'CANCEL_STOP') {
+            const oldTicket = pos.slReversePending.ticket;
+            if (isMt5 && oldTicket) {
+              await cancelMt5PendingOrder(oldTicket, mt5Auth || {}).catch(() => {});
+            }
+            pos.slReversePending = null;
+            this.pushActivity(
+              'SL_REVERSE_CANCEL',
+              marketId,
+              `ยกเลิก Stop Order สวนทาง (${pos.side}) เนื่องจาก SL=${pos.stopLoss} ล็อกกำไรพ้น Slippage Buffer (+${revSync.slippageBuffer})`
+            );
+          } else if (revSync.action === 'MOVE_STOP' && revSync.revSetup?.ok) {
+            const oldTrigger = pos.slReversePending.triggerPrice;
+            if (isMt5) {
+              const oldTicket = pos.slReversePending.ticket;
+              if (oldTicket) {
+                await cancelMt5PendingOrder(oldTicket, mt5Auth || {}).catch(() => {});
+              }
+              const pRes = await sendMt5PendingOrder({
+                symbol: marketId,
+                side: revSync.revSetup.reverseSide,
+                orderType: revSync.revSetup.pendingType,
+                price: revSync.revSetup.triggerPrice,
+                lot: revSync.revSetup.lot,
+                sl: revSync.revSetup.reverseSl,
+                tp: 0,
+                comment: 'Telmenty SL-Reverse Trail',
+                ...(mt5Auth || {})
+              }).catch(() => ({ ok: false }));
+              if (pRes?.ok) {
+                pos.slReversePending = {
+                  ticket: pRes.ticket || null,
+                  pendingType: revSync.revSetup.pendingType,
+                  side: revSync.revSetup.reverseSide,
+                  triggerPrice: revSync.revSetup.triggerPrice,
+                  sl: revSync.revSetup.reverseSl,
+                  lot: revSync.revSetup.lot
+                };
+                this.pushActivity(
+                  'SL_REVERSE_MOVE',
+                  marketId,
+                  `เลื่อน ${revSync.revSetup.pendingType} ตาม SL (${revSync.reason}): ${oldTrigger} → ${revSync.revSetup.triggerPrice} (Buffer ${revSync.slippageBuffer})`
+                );
+              } else {
+                pos.slReversePending = null;
+              }
+            } else {
+              pos.slReversePending = {
+                ticket: null,
+                pendingType: revSync.revSetup.pendingType,
+                side: revSync.revSetup.reverseSide,
+                triggerPrice: revSync.revSetup.triggerPrice,
+                sl: revSync.revSetup.reverseSl,
+                lot: revSync.revSetup.lot
+              };
+              this.pushActivity(
+                'SL_REVERSE_MOVE',
+                marketId,
+                `เลื่อน ${revSync.revSetup.pendingType} ตาม SL (${revSync.reason}): ${oldTrigger} → ${revSync.revSetup.triggerPrice} (Buffer ${revSync.slippageBuffer})`
+              );
+            }
+          }
+        }
       }
 
       // ตรวจสอบเป้าปิดกันทุนของระบบ Recovery: หากมีขาดทุนสะสมของตลาดนี้ และกำไรลอยตัวถึงยอดคืนทุนแล้ว ให้ปิดทันทีเพื่อกันทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -8844,6 +8922,23 @@ class AutoTradingEngine {
               openPos.slTrailCount = (openPos.slTrailCount || 0) + 1;
               if (trail.isBreakEven) openPos.breakEvenActivated = true;
               if (trail.isLockProfit) openPos.trailingActivated = true;
+
+              // ซิงค์ Stop Order สวนทางใน Backtest ให้ตรงกับของจริง 100% (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
+              if (SL_RECOVERY_CONFIG.enabled && pendingReverseOrder?.ok) {
+                const btRevSync = evaluateSlZoneReverseSync({
+                  pos: { ...openPos, slReversePending: pendingReverseOrder },
+                  newSl: openPos.stopLoss,
+                  marketId: mId,
+                  brokerCap: curCap,
+                  slSettings,
+                  decimals: spec.decimals
+                });
+                if (btRevSync.action === 'CANCEL_STOP') {
+                  pendingReverseOrder = null;
+                } else if (btRevSync.action === 'MOVE_STOP' && btRevSync.revSetup?.ok) {
+                  pendingReverseOrder = btRevSync.revSetup;
+                }
+              }
             }
             continue;
           }
@@ -9415,6 +9510,77 @@ function computeSlZoneReverseSetup({ side, stopLoss, lot = 0.01, marketId = 'XAU
   };
 }
 
+/**
+ * ประเมินการเลื่อนหรือยกเลิก Stop Order (SELL_STOP / BUY_STOP) ตาม SL ใหม่ที่ขยับ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * - เผื่อระยะ Slippage + Spread Buffer = Math.max(spread * 1.8, pipSize * 3)
+ * - หาก SL ยังติดลบ หรือกันทุนขึ้นนิดหน่อยแต่ยังไม่พ้น Slippage Buffer → สั่ง MOVE_STOP เลื่อน Stop Order ตาม SL ใหม่
+ * - หาก SL ล็อกกำไรสุทธิพ้นระยะ Slippage Buffer แล้ว → สั่ง CANCEL_STOP ยกเลิก Stop Order ทันที
+ */
+function evaluateSlZoneReverseSync({
+  pos,
+  newSl,
+  marketId = 'XAUUSD',
+  brokerCap = null,
+  slSettings = null,
+  decimals = 2,
+  atrM1 = 0
+} = {}) {
+  const slPx = Number(newSl || 0);
+  const entryPx = Number(pos?.entryPrice || 0);
+  if (!pos || !(slPx > 0) || !(entryPx > 0) || (pos.side !== 'BUY' && pos.side !== 'SELL')) {
+    return { action: 'NONE', reason: 'INVALID_INPUT' };
+  }
+  const cfg = normalizeOrderManagerSlSettings(slSettings || {}, marketId);
+  const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const spread = Math.max(0, Number(brokerCap?.spread || 0));
+  const pipSize = Math.max(Math.pow(10, -digits), Number(cfg.pipSize || Math.pow(10, -digits)));
+  const slippageBuffer = Number(Math.max(spread * 1.8, pipSize * 3).toFixed(digits + 1));
+
+  const isBuy = pos.side === 'BUY';
+  const safelyInProfit = isBuy
+    ? (slPx >= (entryPx + slippageBuffer))
+    : (slPx <= (entryPx - slippageBuffer));
+
+  if (safelyInProfit) {
+    return {
+      action: 'CANCEL_STOP',
+      reason: 'SL_LOCKED_PROFIT_BEYOND_SLIPPAGE',
+      slippageBuffer,
+      safeThreshold: Number((isBuy ? entryPx + slippageBuffer : entryPx - slippageBuffer).toFixed(digits))
+    };
+  }
+
+  const curPendingTrigger = Number(pos?.slReversePending?.triggerPrice || 0);
+  const minMoveStep = Math.max(Math.pow(10, -digits), pipSize * 0.5);
+  if (curPendingTrigger > 0 && Math.abs(slPx - curPendingTrigger) < minMoveStep) {
+    return {
+      action: 'KEEP_STOP',
+      reason: 'BELOW_MIN_STEP',
+      slippageBuffer
+    };
+  }
+
+  const revSetup = computeSlZoneReverseSetup({
+    side: pos.side,
+    stopLoss: slPx,
+    lot: pos.lot || 0.01,
+    marketId,
+    brokerCap,
+    slSettings,
+    decimals: digits,
+    atrM1
+  });
+  if (!revSetup.ok) {
+    return { action: 'NONE', reason: revSetup.reason || 'REV_SETUP_FAILED', slippageBuffer };
+  }
+  return {
+    action: 'MOVE_STOP',
+    reason: isBuy ? (slPx < entryPx ? 'SL_IN_LOSS' : 'SL_BE_SLIPPAGE_RISK') : (slPx > entryPx ? 'SL_IN_LOSS' : 'SL_BE_SLIPPAGE_RISK'),
+    slippageBuffer,
+    revSetup
+  };
+}
+
 function updateRecoveryLedgerOnClose(ledgerMap, { marketId, pnlUsd = 0, closeReason = '', isRecoveryOrder = false, side = 'BUY', lot = 0.01, stopLoss = 0 } = {}) {
   if (!ledgerMap || typeof ledgerMap !== 'object' || !marketId) return null;
   const prev = ledgerMap[marketId] || {
@@ -9510,6 +9676,7 @@ AutoTradingEngine.prototype.resumeOrdersAfterRestart = async function resumeOrde
 module.exports = {
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,
+  evaluateSlZoneReverseSync,
   updateRecoveryLedgerOnClose,
   evaluateRecoveryBreakevenClose,
   M5_ONLY_TIMEFRAME,
