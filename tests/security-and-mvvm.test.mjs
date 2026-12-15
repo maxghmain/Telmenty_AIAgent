@@ -7620,3 +7620,77 @@ test('v2.185.0 HTF fallback uses aggregateM1ToTimeframeCandles and SL-Zone Stop-
   assert.equal(ledgerMap.XAUUSD.attempts, 0);
   assert.equal(ledgerMap.XAUUSD.capped, false);
 });
+
+test('v2.186.0 MT5 Live Position Auto-Adopt Sync & HTML Backtest SVG Chart Report', () => {
+  const {
+    normalizeMt5SymbolToMarketId,
+    syncLiveMt5PositionsToLedger,
+    buildBacktestMarketChartSvg,
+    formatBacktestToHtml
+  } = require('../electron/tradingEngine.cjs');
+
+  // 1) แปลง Symbol จากหลากหลายโบรกเกอร์เป็น marketId มาตรฐาน
+  assert.equal(normalizeMt5SymbolToMarketId('XAUUSDm'), 'XAUUSD');
+  assert.equal(normalizeMt5SymbolToMarketId('GOLD'), 'XAUUSD');
+  assert.equal(normalizeMt5SymbolToMarketId('EURUSD.a'), 'EURUSD');
+
+  // 2) Auto-Adopt ออเดอร์จริงจาก MT5 เมื่อ Local Ledger ว่าง และอัปเดตออเดอร์เดิมโดยไม่ซ้ำ
+  const liveMt5 = [
+    { ticket: 9001, symbol: 'XAUUSDm', side: 'BUY', volume: 0.02, priceOpen: 3670.5, sl: 3668.0, tp: 0, profit: 4.25 },
+    { ticket: 9002, symbol: 'USDJPYm', side: 'SELL', volume: 0.01, priceOpen: 161.8, sl: 162.1, tp: 0, profit: -1.10 }
+  ];
+  const firstSync = syncLiveMt5PositionsToLedger({ openPositions: [], liveMt5Positions: liveMt5, isCent: false });
+  assert.equal(firstSync.adoptedCount, 2);
+  assert.equal(firstSync.openPositions.length, 2);
+  assert.equal(firstSync.openPositions[0].marketId, 'XAUUSD');
+  assert.equal(firstSync.openPositions[0].adoptedFromMt5, true);
+  assert.equal(firstSync.openPositions[0].mt5Profit, 4.25);
+
+  const secondSync = syncLiveMt5PositionsToLedger({
+    openPositions: firstSync.openPositions,
+    liveMt5Positions: [{ ...liveMt5[0], profit: 8.5, sl: 3671.0 }],
+    isCent: false
+  });
+  assert.equal(secondSync.adoptedCount, 0);
+  assert.equal(secondSync.openPositions[0].mt5Profit, 8.5);
+  assert.equal(secondSync.openPositions[0].stopLoss, 3671.0);
+
+  // 3) สร้างกราฟ SVG แท่งเทียนพร้อมจุดเข้า-ออก Order ใน HTML Report (Zero CDN)
+  const sampleCandles = Array.from({ length: 10 }, (_, i) => ({
+    openTime: `2026-12-15T08:0${i}:00Z`,
+    open: 3670 + i * 0.2,
+    high: 3671 + i * 0.2,
+    low: 3669.5 + i * 0.2,
+    close: 3670.5 + i * 0.2
+  }));
+  const sampleTrades = [
+    { marketId: 'XAUUSD', side: 'BUY', lot: 0.01, entryPrice: 3670.4, stopLoss: 3669.0, exitPrice: 3671.8, pnlUsd: 1.4, closeReason: 'RECOVERY_BREAKEVEN_CLOSE', openBarIdx: 2, closeBarIdx: 7 }
+  ];
+  const svg = buildBacktestMarketChartSvg('XAUUSD', sampleCandles, sampleTrades);
+  assert.ok(svg.includes('<svg') && svg.includes('<polygon') && svg.includes('<circle'));
+
+  const html = formatBacktestToHtml({
+    days: 7,
+    timeframe: 'M1',
+    strategyVersion: 'v2.186.0 (HTF H4/H1/D1 + SL-Zone Recovery)',
+    startBalance: 1000,
+    endBalance: 1050,
+    netPnlUsd: 50,
+    totalTrades: 1,
+    wins: 1,
+    losses: 0,
+    winRate: 100,
+    profitFactor: 99,
+    maxDrawdownPct: 0.2,
+    recoveryCloses: 1,
+    htfFiltered: 12,
+    perMarketStats: { XAUUSD: { bars: 10, trades: 1, wins: 1, losses: 0, pnlUsd: 1.4 } },
+    exportTrades: sampleTrades,
+    candlesByMarket: { XAUUSD: sampleCandles },
+    tradesByMarket: { XAUUSD: sampleTrades }
+  });
+  assert.ok(html.includes('showChartTab'));
+  assert.ok(html.includes('Recovery Closes'));
+  assert.ok(html.includes('HTF Filtered'));
+  assert.ok(!html.includes('https://cdn'));
+});

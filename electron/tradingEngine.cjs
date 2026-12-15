@@ -6934,25 +6934,27 @@ class AutoTradingEngine {
           if (healthRes) {
             this.ledger.mt5Status = { ...healthRes, checkedAt: new Date().toISOString() };
           }
-          if (this.ledger.openPositions.length > 0) {
-            const posRes = await getMt5Positions(mt5Auth).catch(() => ({ ok: false, positions: [] }));
-            if (posRes?.ok && Array.isArray(posRes.positions)) {
-              liveMt5Positions = posRes.positions;
-              mt5PositionsSynced = true;
-            }
+          // ดึงออเดอร์จริงจาก MT5 เสมอแม้ Local Ledger จะว่าง เพื่อให้ Auto-Adopt ออเดอร์จริง/Pending ที่ Trigger แล้วขึ้น UI ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+          const posRes = await getMt5Positions(mt5Auth).catch(() => ({ ok: false, positions: [] }));
+          if (posRes?.ok && Array.isArray(posRes.positions)) {
+            liveMt5Positions = posRes.positions;
+            mt5PositionsSynced = true;
           }
         }
       }
 
-      // อัปเดตกำไรจริงจาก MT5 (pos.mt5Profit) ให้ทุกออเดอร์ทันทีตั้งแต่ต้นรอบ เพื่อใช้คำนวณ Peak +1% / -5% Reverse ได้แม่นยำ 100% (9 ธ.ค. 2026)
+      // Sync + Auto-Adopt ออเดอร์จริงจาก MT5 เข้ามาใน this.ledger.openPositions เพื่อให้แสดงบน UI และให้ Trailing SL / Recovery คุมต่อได้ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       if (mt5PositionsSynced && Array.isArray(liveMt5Positions)) {
-        const liveByTicket = new Map(liveMt5Positions.map((mp) => [Number(mp.ticket), mp]));
-        for (const pos of (this.ledger.openPositions || [])) {
-          if (!pos?.mt5Ticket) continue;
-          const mp = liveByTicket.get(Number(pos.mt5Ticket));
-          if (mp && Number.isFinite(Number(mp.profit))) {
-            pos.mt5Profit = Number(mp.profit);
-          }
+        const isCentAcc = this.ledger.accountCurrency === 'USC';
+        const syncRes = syncLiveMt5PositionsToLedger({
+          openPositions: this.ledger.openPositions || [],
+          liveMt5Positions,
+          isCent: isCentAcc
+        });
+        this.ledger.openPositions = syncRes.openPositions;
+        if (syncRes.adoptedCount > 0) {
+          this.ledger.lastScanSummary = `Sync ออเดอร์จริงจาก MT5 เข้าพอร์ตแล้ว +${syncRes.adoptedCount} ไม้`;
+          this.emitState();
         }
       }
 
@@ -8625,13 +8627,19 @@ class AutoTradingEngine {
       if (firstT && (!earliestBarTime || firstT < earliestBarTime)) earliestBarTime = firstT;
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
 
-      // จำลองกลยุทธ์หลักจริง M1_ENGULF_BOUNCE + เลื่อน SL สูตร Order Manager แบบ MT5 Strategy Tester (14 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // จำลองกลยุทธ์หลักจริง M1_ENGULF_BOUNCE + HTF Trend Filter (H4/H1/D1) + SL-Zone Stop-Reverse Recovery (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       let openPos = null;
       let pendingSetup = null;
+      let pendingReverseOrder = null;
+      const btRecoveryLedger = {};
       let lastTradedSetupKey = 0;
       let mWins = 0;
       let mLosses = 0;
       let mPnl = 0;
+      let mRecoveryCloses = 0;
+      let mHtfFiltered = 0;
+      let cachedHtfBias = null;
+      let cachedHtfIdx = -999;
       const startIdx = 3;
 
       for (let idx = startIdx; idx < valid.length; idx += 1) {
@@ -8640,6 +8648,15 @@ class AutoTradingEngine {
         }
         const bar = valid[idx];
         const barTime = String(bar.openTime || bar.time || idx);
+        // คำนวณแนวโน้ม HTF (H4 / H1 / D1) จากแท่งย้อนหลังทุก 15 แท่ง ให้ตรงกับระบบเทรดจริง v2.184.0 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if ((idx - cachedHtfIdx) >= 15 || !cachedHtfBias) {
+          const histSlice = valid.slice(Math.max(0, idx - 1440), idx + 1);
+          const h4C = aggregateM1ToTimeframeCandles(histSlice, 14_400_000);
+          const h1C = aggregateM1ToTimeframeCandles(histSlice, 3_600_000);
+          const d1C = aggregateM1ToTimeframeCandles(histSlice, 86_400_000);
+          cachedHtfBias = evaluateHtfTrendAlignment({ h4Candles: h4C, h1Candles: h1C, d1Candles: d1C });
+          cachedHtfIdx = idx;
+        }
         // ใช้ Real Broker Ticks ภายในแท่ง (bid/ask จริง) หากมี; หากไม่มีให้สังเคราะห์ Sub-Bar Ticks 8 จุด/แท่ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
         const intraTicks = Array.isArray(bar.ticks) && bar.ticks.length > 0
           ? bar.ticks
@@ -8653,9 +8670,58 @@ class AutoTradingEngine {
           const curSpread = Math.max(brokerCap.point, Number((askPx - px).toFixed(spec.decimals)));
           const curCap = { ...brokerCap, bid: px, ask: askPx, spread: curSpread };
 
-          // 1) บริหารไม้ที่เปิดอยู่: ตรวจชน SL ก่อน แล้วค่อยเลื่อน SL อิงเส้นราคาเมื่อกำไรเพิ่ม
+          // 1) บริหารไม้ที่เปิดอยู่: ตรวจ Recovery Breakeven Close -> ชน SL (พร้อม Trigger Stop-Reverse) -> เลื่อน Trailing SL
           if (openPos) {
             const refClosePx = openPos.side === 'BUY' ? curCap.bid : curCap.ask;
+            const floatingDiff = openPos.side === 'BUY' ? (refClosePx - openPos.entryPrice) : (openPos.entryPrice - refClosePx);
+            const floatingPnlUsd = Number((floatingDiff * openPos.units).toFixed(2));
+
+            // 1A) ถ้าตลาดนี้มียอดขาดทุนสะสม และไม้ปัจจุบันบวกจนครอบคลุมทุนคืนแล้ว -> ปิดเอาทุนคืนทันที (v2.185.0)
+            const recCheck = evaluateRecoveryBreakevenClose({
+              pos: openPos,
+              floatingPnlUsd,
+              recoveryState: btRecoveryLedger[mId] || null
+            });
+            if (recCheck.shouldClose) {
+              const exitPrice = Number(refClosePx.toFixed(spec.decimals));
+              simBalance = Number((simBalance + floatingPnlUsd).toFixed(2));
+              if (simBalance > peakBalance) peakBalance = simBalance;
+              if (floatingPnlUsd >= 0) mWins += 1;
+              else mLosses += 1;
+              mPnl = Number((mPnl + floatingPnlUsd).toFixed(2));
+              mRecoveryCloses += 1;
+              updateRecoveryLedgerOnClose(btRecoveryLedger, {
+                marketId: mId,
+                pnlUsd: floatingPnlUsd,
+                closeReason: 'RECOVERY_BREAKEVEN_CLOSE',
+                isRecoveryOrder: Boolean(openPos.isRecoveryTrade),
+                side: openPos.side,
+                lot: openPos.lot,
+                stopLoss: openPos.stopLoss
+              });
+              pendingReverseOrder = null;
+              closedTrades.push({
+                marketId: mId,
+                side: openPos.side,
+                planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+                lot: openPos.lot,
+                entryPrice: openPos.entryPrice,
+                initialStopLoss: openPos.initialStopLoss,
+                stopLoss: openPos.stopLoss,
+                exitPrice,
+                pnlUsd: floatingPnlUsd,
+                closeReason: 'RECOVERY_BREAKEVEN_CLOSE',
+                slTrailCount: openPos.slTrailCount || 0,
+                openBarIdx: openPos.openBarIdx >= replayOffset ? openPos.openBarIdx - replayOffset : -1,
+                closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
+                openedAt: openPos.openedAt,
+                closedAt: barTime
+              });
+              equityCurve.push({ idx: closedTrades.length, balance: simBalance, at: barTime });
+              openPos = null;
+              continue;
+            }
+
             const hitSL = openPos.side === 'BUY' ? refClosePx <= openPos.stopLoss : refClosePx >= openPos.stopLoss;
             if (hitSL) {
               const exitPrice = Number(openPos.stopLoss);
@@ -8669,6 +8735,15 @@ class AutoTradingEngine {
               else mLosses += 1;
               mPnl = Number((mPnl + pnlUsd).toFixed(2));
               const closeReason = (openPos.trailingActivated || openPos.breakEvenActivated) ? 'M1_TRAILING_SL_CLOSE' : 'STOP_LOSS';
+              updateRecoveryLedgerOnClose(btRecoveryLedger, {
+                marketId: mId,
+                pnlUsd,
+                closeReason,
+                isRecoveryOrder: Boolean(openPos.isRecoveryTrade),
+                side: openPos.side,
+                lot: openPos.lot,
+                stopLoss: openPos.stopLoss
+              });
               closedTrades.push({
                 marketId: mId,
                 side: openPos.side,
@@ -8687,7 +8762,52 @@ class AutoTradingEngine {
                 closedAt: barTime
               });
               equityCurve.push({ idx: closedTrades.length, balance: simBalance, at: barTime });
+
+              // 1B) หากขาดทุนและมี Pending Stop-Reverse ตรงโซน SL -> Trigger เปิดไม้สวนทันทีเพื่อตามเก็บทุนคืน (v2.185.0)
+              const revOrder = pendingReverseOrder;
+              pendingReverseOrder = null;
               openPos = null;
+              const recStateAfterSl = btRecoveryLedger[mId];
+              if (pnlUsd < 0 && revOrder?.ok && recStateAfterSl && !recStateAfterSl.capped && (recStateAfterSl.attempts || 0) <= SL_RECOVERY_CONFIG.maxAttempts) {
+                const revEntry = Number(revOrder.triggerPrice);
+                const revInitSl = resolveM1InitialSl({
+                  marketId: mId,
+                  side: revOrder.reverseSide,
+                  entryPrice: revEntry,
+                  brokerCap: curCap,
+                  slSettings,
+                  decimals: spec.decimals
+                });
+                if (revInitSl) {
+                  const revLot = cleanMinLot;
+                  const revUnits = computePositionUnits(mId, revLot, isCent);
+                  openPos = {
+                    marketId: mId,
+                    side: revOrder.reverseSide,
+                    lot: revLot,
+                    units: revUnits,
+                    entryPrice: Number(revEntry.toFixed(spec.decimals)),
+                    initialStopLoss: revInitSl.stopLoss,
+                    stopLoss: revInitSl.stopLoss,
+                    takeProfit: 0,
+                    slTrailCount: 0,
+                    trailingActivated: false,
+                    breakEvenActivated: false,
+                    isRecoveryTrade: true,
+                    openBarIdx: idx,
+                    openedAt: barTime
+                  };
+                  pendingReverseOrder = computeSlZoneReverseSetup({
+                    side: openPos.side,
+                    stopLoss: openPos.stopLoss,
+                    lot: openPos.lot,
+                    marketId: mId,
+                    brokerCap: curCap,
+                    slSettings,
+                    decimals: spec.decimals
+                  });
+                }
+              }
               continue;
             }
             const trail = computeM1OrderManagerTrailingSl({
@@ -8721,6 +8841,11 @@ class AutoTradingEngine {
           });
           pendingSetup = m1Eval.activeSetup || null;
           if ((m1Eval.signal === 'BUY' || m1Eval.signal === 'SELL') && m1Eval.activeSetup) {
+            // กรองทิศทางด้วย HTF Trend Alignment (H4/H1/D1) ให้ตรงกับระบบเทรดจริง v2.184.0 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            if (cachedHtfBias && cachedHtfBias.allowedDirection !== 'BOTH' && cachedHtfBias.allowedDirection !== m1Eval.signal) {
+              mHtfFiltered += 1;
+              continue;
+            }
             const initSl = resolveM1InitialSl({
               marketId: mId,
               side: m1Eval.signal,
@@ -8749,6 +8874,15 @@ class AutoTradingEngine {
                 openBarIdx: idx,
                 openedAt: barTime
               };
+              pendingReverseOrder = computeSlZoneReverseSetup({
+                side: openPos.side,
+                stopLoss: openPos.stopLoss,
+                lot: openPos.lot,
+                marketId: mId,
+                brokerCap: curCap,
+                slSettings,
+                decimals: spec.decimals
+              });
             }
           }
         }
@@ -8757,7 +8891,7 @@ class AutoTradingEngine {
         tickSourceInfo.tickCount = valid.length * 8;
       }
       tickSourceByMarket[mId] = tickSourceInfo;
-      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
     }
 
     const wins = closedTrades.filter((t) => t.pnlUsd >= 0).length;
@@ -8784,9 +8918,13 @@ class AutoTradingEngine {
       .flatMap((list) => list.slice(-perMarketExportQuota))
       .sort((a, b) => String(a.closedAt || '').localeCompare(String(b.closedAt || '')));
 
+    const totalRecoveryCloses = Object.values(perMarketStats).reduce((s, m) => s + Number(m.recoveryCloses || 0), 0);
+    const totalHtfFiltered = Object.values(perMarketStats).reduce((s, m) => s + Number(m.htfFiltered || 0), 0);
+
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
+      strategyVersion: 'v2.186.0 (HTF H4/H1/D1 + SL-Zone Recovery)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -8807,6 +8945,8 @@ class AutoTradingEngine {
       winRate,
       profitFactor,
       maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+      recoveryCloses: totalRecoveryCloses,
+      htfFiltered: totalHtfFiltered,
       planUsage,
       perMarketStats,
       equityCurve: equityCurve.slice(-500),
@@ -8816,7 +8956,7 @@ class AutoTradingEngine {
     };
     this.ledger.lastBacktest7d = summary;
     await this.saveLedger();
-    // แนบแท่งเทียนและรายการเทรดแยกตามคู่เงินสำหรับ Replay บนกราฟในหน่วยความจำเท่านั้น (ไม่เขียนลง ledger.json เพื่อไม่ให้ไฟล์บวม) (15 ธ.ค. 2026 max-nakorn)
+    // แนบแท่งเทียนและรายการเทรดแยกตามคู่เงินสำหรับ Replay บนกราฟและการออก Report กราฟ HTML ในหน่วยความจำ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     return {
       ...summary,
       candlesByMarket: replayCandlesByMarket,
@@ -8825,8 +8965,161 @@ class AutoTradingEngine {
   }
 }
 
+/**
+ * แปลงชื่อ Symbol ของ MT5 จากทุกโบรกเกอร์ (เช่น XAUUSDm, XAUUSDc, GOLD, EURUSD.a) ให้เป็น marketId มาตรฐาน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function normalizeMt5SymbolToMarketId(symbol = '') {
+  const raw = String(symbol || '').trim().toUpperCase();
+  if (!raw) return 'XAUUSD';
+  if (TRADING_MARKETS[raw]) return raw;
+  const cleaned = raw.replace(/[^A-Z0-9]/g, '');
+  if (cleaned.startsWith('GOLD') || cleaned.startsWith('XAUUSD')) return 'XAUUSD';
+  for (const mId of Object.keys(TRADING_MARKETS)) {
+    if (cleaned.startsWith(mId)) return mId;
+  }
+  return raw;
+}
+
+/**
+ * Sync และ Auto-Adopt ออเดอร์จริงจาก MT5 เข้าสู่ Local Ledger เพื่อให้ออเดอร์จริงขึ้นบน UI และให้ Trailing SL / Recovery คุมต่อได้ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function syncLiveMt5PositionsToLedger({ openPositions = [], liveMt5Positions = [], isCent = false } = {}) {
+  const current = Array.isArray(openPositions) ? openPositions.map((p) => ({ ...p })) : [];
+  const liveList = Array.isArray(liveMt5Positions) ? liveMt5Positions : [];
+  const liveByTicket = new Map(liveList.map((mp) => [Number(mp.ticket), mp]));
+  const existingTickets = new Set();
+  let adoptedCount = 0;
+
+  for (const pos of current) {
+    if (!pos?.mt5Ticket) continue;
+    const t = Number(pos.mt5Ticket);
+    existingTickets.add(t);
+    const mp = liveByTicket.get(t);
+    if (mp) {
+      if (Number.isFinite(Number(mp.profit))) pos.mt5Profit = Number(mp.profit);
+      if (Number(mp.sl) > 0) pos.stopLoss = Number(mp.sl);
+      if (Number(mp.tp) > 0) pos.takeProfit = Number(mp.tp);
+    }
+  }
+
+  for (const mp of liveList) {
+    const ticket = Number(mp.ticket);
+    if (!Number.isFinite(ticket) || ticket <= 0 || existingTickets.has(ticket)) continue;
+    const marketId = normalizeMt5SymbolToMarketId(mp.symbol);
+    const lot = Number(mp.volume || 0.01);
+    const side = String(mp.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+    const entryPrice = Number(mp.priceOpen || 0);
+    const sl = Number(mp.sl || 0);
+    const tp = Number(mp.tp || 0);
+    current.push({
+      id: `MT5_${ticket}`,
+      mt5Ticket: ticket,
+      mt5Symbol: String(mp.symbol || marketId),
+      marketId,
+      side,
+      lot,
+      units: computePositionUnits(marketId, lot, isCent),
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      mt5Profit: Number(mp.profit || 0),
+      planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+      adoptedFromMt5: true,
+      slTrailCount: 0,
+      trailingActivated: false,
+      breakEvenActivated: false,
+      openedAt: new Date().toISOString()
+    });
+    existingTickets.add(ticket);
+    adoptedCount += 1;
+  }
+
+  return { openPositions: current, adoptedCount };
+}
+
 function escapeBtHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+/**
+ * สร้างกราฟแท่งเทียน SVG พร้อมจุดเปิด-ปิด Order (BUY/SELL/TRAIL/SL/RECOVERY) แบบ Zero-CDN สำหรับฝังในรายงาน HTML Backtest (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function buildBacktestMarketChartSvg(marketId, candles = [], trades = []) {
+  if (!Array.isArray(candles) || candles.length < 2) {
+    return `<div style="color:var(--muted);padding:14px;">ไม่มีข้อมูลแท่งเทียนสำหรับกราฟ ${escapeBtHtml(marketId)}</div>`;
+  }
+  const maxBars = 120;
+  const startOffset = Math.max(0, candles.length - maxBars);
+  const viewCandles = candles.slice(startOffset);
+  const svgW = 920;
+  const svgH = 260;
+  const padL = 16;
+  const padR = 68;
+  const padT = 18;
+  const padB = 22;
+  const plotW = svgW - padL - padR;
+  const plotH = svgH - padT - padB;
+
+  let minP = Infinity;
+  let maxP = -Infinity;
+  for (const c of viewCandles) {
+    if (Number(c.low) < minP) minP = Number(c.low);
+    if (Number(c.high) > maxP) maxP = Number(c.high);
+  }
+  const span = Math.max(maxP - minP, 1e-6);
+  const stepX = plotW / viewCandles.length;
+  const bodyW = Math.max(2, Math.min(8, stepX * 0.65));
+  const yOf = (p) => padT + ((maxP - Number(p)) / span) * plotH;
+
+  const barsSvg = viewCandles.map((c, i) => {
+    const cx = padL + i * stepX + stepX / 2;
+    const isUp = Number(c.close) >= Number(c.open);
+    const col = isUp ? '#34d399' : '#f87171';
+    const yH = yOf(c.high);
+    const yL = yOf(c.low);
+    const yO = yOf(c.open);
+    const yC = yOf(c.close);
+    const top = Math.min(yO, yC);
+    const h = Math.max(1.2, Math.abs(yC - yO));
+    return `<line x1="${cx.toFixed(1)}" y1="${yH.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yL.toFixed(1)}" stroke="${col}" stroke-width="1" />`
+      + `<rect x="${(cx - bodyW / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${h.toFixed(1)}" fill="${col}" />`;
+  }).join('');
+
+  const markersSvg = (Array.isArray(trades) ? trades : []).map((t) => {
+    const oIdx = Number(t.openBarIdx) - startOffset;
+    const cIdx = Number(t.closeBarIdx) - startOffset;
+    let out = '';
+    if (oIdx >= 0 && oIdx < viewCandles.length) {
+      const ox = padL + oIdx * stepX + stepX / 2;
+      const oy = yOf(t.entryPrice);
+      const isBuy = t.side === 'BUY';
+      const col = isBuy ? '#38bdf8' : '#fb923c';
+      const pts = isBuy
+        ? `${ox.toFixed(1)},${(oy - 5).toFixed(1)} ${(ox - 4).toFixed(1)},${(oy + 3).toFixed(1)} ${(ox + 4).toFixed(1)},${(oy + 3).toFixed(1)}`
+        : `${ox.toFixed(1)},${(oy + 5).toFixed(1)} ${(ox - 4).toFixed(1)},${(oy - 3).toFixed(1)} ${(ox + 4).toFixed(1)},${(oy - 3).toFixed(1)}`;
+      out += `<polygon points="${pts}" fill="${col}"><title>${escapeBtHtml(t.side)} @ ${escapeBtHtml(t.entryPrice)}</title></polygon>`;
+    }
+    if (cIdx >= 0 && cIdx < viewCandles.length) {
+      const cx = padL + cIdx * stepX + stepX / 2;
+      const cy = yOf(t.exitPrice);
+      const col = t.closeReason === 'RECOVERY_BREAKEVEN_CLOSE' ? '#c084fc' : (Number(t.pnlUsd) >= 0 ? '#34d399' : '#ef4444');
+      out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.5" fill="${col}" stroke="#0b1020" stroke-width="1"><title>${escapeBtHtml(t.closeReason)} (${Number(t.pnlUsd) >= 0 ? '+' : ''}${Number(t.pnlUsd || 0).toFixed(2)})</title></circle>`;
+    }
+    return out;
+  }).join('');
+
+  const dec = (TRADING_MARKETS[marketId]?.decimals ?? 2);
+  return `<svg viewBox="0 0 ${svgW} ${svgH}" style="width:100%;max-height:280px;background:var(--alt);border-radius:10px;">
+    <line x1="${padL}" y1="${padT}" x2="${svgW - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3" />
+    <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${svgW - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />
+    <line x1="${padL}" y1="${(padT + plotH).toFixed(1)}" x2="${svgW - padR}" y2="${(padT + plotH).toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />
+    <text x="${svgW - padR + 6}" y="${padT + 4}" fill="var(--muted)" font-size="10">${maxP.toFixed(dec)}</text>
+    <text x="${svgW - padR + 6}" y="${(padT + plotH / 2 + 4).toFixed(1)}" fill="var(--muted)" font-size="10">${((maxP + minP) / 2).toFixed(dec)}</text>
+    <text x="${svgW - padR + 6}" y="${(padT + plotH + 4).toFixed(1)}" fill="var(--muted)" font-size="10">${minP.toFixed(dec)}</text>
+    ${barsSvg}
+    ${markersSvg}
+  </svg>`;
 }
 
 /**
@@ -8871,6 +9164,19 @@ function formatBacktestToHtml(report = {}) {
       <td>${escapeBtHtml(String(t.closedAt || '').replace('T', ' ').slice(0, 19))}</td>
     </tr>`).join('');
 
+  const chartMarkets = Object.keys(report.candlesByMarket || {});
+  const marketChartTabs = chartMarkets.map((m, idx) =>
+    `<button type="button" class="tab-btn" onclick="showChartTab('${escapeBtHtml(m)}')" style="${idx === 0 ? 'border-color:var(--acc);color:var(--acc);' : ''}" data-tab="${escapeBtHtml(m)}">${escapeBtHtml(m)}</button>`
+  ).join(' ');
+  const marketChartPanels = chartMarkets.map((m, idx) => `
+    <div class="chart-panel" data-panel="${escapeBtHtml(m)}" style="display:${idx === 0 ? 'block' : 'none'};">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">
+        <span class="lang-th">กราฟแท่งเทียน ${escapeBtHtml(m)} (120 แท่งล่าสุด) • ▲ BUY (ฟ้า) • ▼ SELL (ส้ม) • ● ปิดกำไร (เขียว) • ● Recovery (ม่วง) • ● SL (แดง)</span>
+        <span class="lang-en">${escapeBtHtml(m)} Candlestick Chart (Last 120 bars) • ▲ BUY • ▼ SELL • ● Profit • ● Recovery • ● SL</span>
+      </div>
+      ${buildBacktestMarketChartSvg(m, report.candlesByMarket[m], (report.tradesByMarket || {})[m] || [])}
+    </div>`).join('');
+
   return `<!DOCTYPE html>
 <html lang="th" data-theme="dark">
 <head>
@@ -8884,7 +9190,7 @@ function formatBacktestToHtml(report = {}) {
     header, section, .kpi { background:var(--card); border:1px solid var(--border); border-radius:14px; }
     header { display:flex; justify-content:space-between; align-items:center; padding:20px 24px; margin-bottom:20px; }
     button { cursor:pointer; background:var(--alt); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 12px; font-weight:600; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:20px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:20px; }
     .kpi { padding:14px 16px; }
     .kpi .l { color:var(--muted); font-size:12px; }
     .kpi .v { font-size:20px; font-weight:700; margin-top:4px; }
@@ -8902,7 +9208,7 @@ function formatBacktestToHtml(report = {}) {
     <header>
       <div>
         <h2 style="margin:0;">Telmenty Strategy Tester Report — ${escapeBtHtml(report.strategyMode || 'M1_ENGULF_BOUNCE')}</h2>
-        <div style="color:var(--muted);font-size:13px;">${escapeBtHtml(report.days || 7)}D • ${escapeBtHtml(report.timeframe || 'M1')} • ${escapeBtHtml(report.dateRange || '')}</div>
+        <div style="color:var(--muted);font-size:13px;">${escapeBtHtml(report.strategyVersion || 'v2.186.0')} • ${escapeBtHtml(report.days || 7)}D • ${escapeBtHtml(report.timeframe || 'M1')} • ${escapeBtHtml(report.dateRange || '')}</div>
       </div>
       <div style="display:flex;gap:8px;">
         <button type="button" onclick="document.body.dataset.lang=document.body.dataset.lang==='th'?'en':'th'">TH / EN</button>
@@ -8916,6 +9222,8 @@ function formatBacktestToHtml(report = {}) {
       <div class="kpi"><div class="l">Profit Factor</div><div class="v">${Number(report.profitFactor || 0)}</div></div>
       <div class="kpi"><div class="l">Max Drawdown</div><div class="v">${Number(report.maxDrawdownPct || 0)}%</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">จำนวนไม้ทั้งหมด</span><span class="lang-en">Total Trades</span></div><div class="v">${Number(report.totalTrades || 0)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">ปิดเอาทุนคืน (Recovery)</span><span class="lang-en">Recovery Closes</span></div><div class="v" style="color:#c084fc;">${Number(report.recoveryCloses || 0)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">กรองสวนเทรนด์ (HTF)</span><span class="lang-en">HTF Filtered</span></div><div class="v">${Number(report.htfFiltered || 0)}</div></div>
     </div>
     <section>
       <h3 style="margin-top:0;">Equity Curve ($${minB.toFixed(2)} – $${maxB.toFixed(2)})</h3>
@@ -8923,6 +9231,13 @@ function formatBacktestToHtml(report = {}) {
         <polyline fill="none" stroke="var(--acc)" stroke-width="2.5" points="${pts}" />
       </svg>
     </section>
+    ${chartMarkets.length > 0 ? `<section>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;"><span class="lang-th">กราฟแท่งเทียนและจุดเข้า-ออก Order (Zero-CDN SVG)</span><span class="lang-en">Candlestick &amp; Order Entry/Exit Charts (Zero-CDN SVG)</span></h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${marketChartTabs}</div>
+      </div>
+      ${marketChartPanels}
+    </section>` : ''}
     <section>
       <h3 style="margin-top:0;"><span class="lang-th">สรุปผลรายคู่เงิน</span><span class="lang-en">Performance by Market</span></h3>
       <table><thead><tr><th>Market</th><th>Bars</th><th>Trades</th><th>W / L</th><th>Net PnL (USD)</th></tr></thead><tbody>${marketRows}</tbody></table>
@@ -8932,6 +9247,16 @@ function formatBacktestToHtml(report = {}) {
       <table><thead><tr><th>#</th><th>Market</th><th>Side</th><th>Lot</th><th>Entry</th><th>Final SL</th><th>Exit</th><th>PnL</th><th>Reason</th><th>Opened</th><th>Closed</th></tr></thead><tbody>${tradeRows}</tbody></table>
     </section>
   </div>
+  <script>
+    function showChartTab(m) {
+      document.querySelectorAll('.chart-panel').forEach(el => { el.style.display = el.dataset.panel === m ? 'block' : 'none'; });
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        const active = btn.dataset.tab === m;
+        btn.style.borderColor = active ? 'var(--acc)' : 'var(--border)';
+        btn.style.color = active ? 'var(--acc)' : 'var(--text)';
+      });
+    }
+  </script>
 </body>
 </html>`;
 }
@@ -9165,5 +9490,8 @@ module.exports = {
   normalizeEnabledMarkets,
   fetchYahooCandles,
   formatBacktestToCsv,
-  formatBacktestToHtml
+  formatBacktestToHtml,
+  normalizeMt5SymbolToMarketId,
+  syncLiveMt5PositionsToLedger,
+  buildBacktestMarketChartSvg
 };
