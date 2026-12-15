@@ -8089,3 +8089,15 @@ test('Profit-Protection Guard Spread Buffer & Backtest Sync (v2.200.0)', async (
   assert.match(engSrc, /const btProfitProtectHit = btTrailDist > 0/);
   assert.match(engSrc, /btProfitProtectHit \? 'PROFIT_PROTECT_GUARD_CLOSE' : 'PEAK_PROFIT_RETRACE_CLOSE'/);
 });
+
+test('Single-Active Stop Order Enforcement: Prune Stale Stop Orders on New Order & Reconcile (v2.201.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(20[1-9]|2[1-9]\d|[3-9]\d\d)\./);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /async cancelStaleStopOrdersForMarket\(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null\)/);
+  assert.match(engSrc, /SL_REVERSE_PRUNE/);
+  // ต้องเรียก cancelStaleStopOrdersForMarket ทั้งตอนเปิดไม้ใหม่ (keepTicket=0) และตอน Reconcile ทุก Scan
+  assert.match(engSrc, /await this\.cancelStaleStopOrdersForMarket\(marketId, 0, mt5Auth\);/);
+  assert.match(engSrc, /await this\.cancelStaleStopOrdersForMarket\(marketId, keepStopTicket, mt5Auth, liveMt5PendingOrders\);/);
+});

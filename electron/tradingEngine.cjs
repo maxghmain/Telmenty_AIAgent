@@ -5726,6 +5726,43 @@ class AutoTradingEngine {
    * โหลดค่าตั้งสูตร SL อิงเส้นราคาของ Order Manager จาก ~/.telmenty/order-manager/settings.json [RULE-19]
    * Cache 5 วินาทีเพื่อให้ใช้ค่าตั้งเดียวกับหน้าจัดการ Order โดยไม่เปิดไฟล์ถี่เกินไป (14 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
+  /**
+   * กวาดลบ Pending Stop Order (BUY_STOP / SELL_STOP) ของคู่เงินเดียวกันที่ค้างเก่าหรือซ้ำซ้อนบน MT5
+   * เพื่อบังคับให้ 1 คู่เงินมี Stop Order ค้างอยู่ไม่เกิน 1 ไม้ (keepTicket) เสมอ (v2.201.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async cancelStaleStopOrdersForMarket(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null) {
+    if (!marketId || this.ledger?.executionMode !== 'MT5_LOCAL') return 0;
+    let pendingList = Array.isArray(livePendingList) ? livePendingList : null;
+    if (!pendingList) {
+      const snap = await getMt5Positions(mt5Auth || {}).catch(() => null);
+      pendingList = Array.isArray(snap?.pendingOrders) ? snap.pendingOrders : [];
+    }
+    if (!pendingList.length) return 0;
+    const normMarket = String(marketId).toUpperCase();
+    const mappedBrokerSym = String(this.ledger.mt5Status?.symbols?.[marketId] || '').toUpperCase();
+    const keepNum = Number(keepTicket || 0);
+    let pruned = 0;
+    for (const mo of pendingList) {
+      const moTicket = Number(mo?.ticket || 0);
+      if (!moTicket || (keepNum > 0 && moTicket === keepNum)) continue;
+      const moType = String(mo?.orderType || '').toUpperCase();
+      if (moType !== 'BUY_STOP' && moType !== 'SELL_STOP') continue;
+      const moSym = String(mo?.symbol || '').toUpperCase();
+      const symMatch = moSym.startsWith(normMarket) || (mappedBrokerSym && moSym === mappedBrokerSym);
+      if (!symMatch) continue;
+      const cRes = await cancelMt5PendingOrder(moTicket, mt5Auth || {}).catch(() => ({ ok: false }));
+      if (cRes?.ok) {
+        pruned += 1;
+        this.pushActivity(
+          'SL_REVERSE_PRUNE',
+          marketId,
+          `ยกเลิก Stop Order เก่า/ซ้ำซ้อน (${moType} #${moTicket}) เพื่อคงเหลือเพียง 1 ไม้ล่าสุด`
+        );
+      }
+    }
+    return pruned;
+  }
+
   async loadOrderManagerSlSettings(marketId) {
     const now = Date.now();
     if (!this.omSettingsCache || (now - Number(this.omSettingsCache.at || 0)) >= M1_ENGULF_BOUNCE_CONFIG.settingsCacheTtlMs) {
@@ -5885,6 +5922,9 @@ class AutoTradingEngine {
           // Ticket เดิมหายไปจาก MT5 แล้ว (อาจถูก Trigger หรือยกเลิกไปแล้ว) → เคลียร์เพื่อสร้างใหม่ได้หากจำเป็น
           pos.slReversePending = null;
         }
+        // บังคับ Single-Active Stop Order (v2.201.0): กวาดลบ BUY_STOP/SELL_STOP ส่วนเกินหรือของไม้เก่าที่ค้างบน MT5 ให้เหลือไม่เกิน 1 ไม้ต่อคู่เงิน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        const keepStopTicket = Number(pos.slReversePending?.ticket || 0);
+        await this.cancelStaleStopOrdersForMarket(marketId, keepStopTicket, mt5Auth, liveMt5PendingOrders);
       }
       const recStatusTrail = this.ledger.recoveryLedger?.[marketId];
       // Safety Cancel Pending: หาก Recovery ครบ maxAttempts (capped) แล้วแต่ยังมี Stop Order ค้างอยู่บน MT5 ให้ยกเลิกทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -6342,6 +6382,11 @@ class AutoTradingEngine {
       sl = Number(res.sl || sl);
       tp = Number(res.tp || 0);
       brokerSymbol = res.symbol || marketId;
+    }
+
+    // กวาดลบ Stop Order เก่าที่ค้างอยู่บน MT5 ของคู่เงินนี้ทันทีเมื่อเปิดออเดอร์ใหม่ เพื่อไม่ให้ Stop Order เก่าซ้อนกับของใหม่ (v2.201.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (isMt5) {
+      await this.cancelStaleStopOrdersForMarket(marketId, 0, mt5Auth);
     }
 
     // วาง Pending Order สวนทางตรงโซน SL (SELL_STOP สำหรับ BUY / BUY_STOP สำหรับ SELL) เพื่อเก็บยอดคืนทุนทันทีหากโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -9293,6 +9338,8 @@ class AutoTradingEngine {
                 openBarIdx: idx,
                 openedAt: barTime
               };
+              // เคลียร์ Stop Order เก่าก่อนสร้างใหม่ทุกครั้งที่เปิดออเดอร์ใหม่ใน Backtest เพื่อซิงค์กับ Live 100% (v2.201.0 [RULE-28])
+              pendingReverseOrder = null;
               pendingReverseOrder = computeSlZoneReverseSetup({
                 side: openPos.side,
                 stopLoss: openPos.stopLoss,
