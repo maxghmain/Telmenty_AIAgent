@@ -965,6 +965,70 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 return {"ok": False, "code": "CANCEL_REJECTED", "error": getattr(res, "comment", "Cancel pending rejected")}
             return {"ok": True, "ticket": ticket}
 
+        if action == "modify_pending_order":
+            # เลื่อนราคา Pending Order (SELL_STOP / BUY_STOP) แบบ In-Place ผ่าน TRADE_ACTION_MODIFY โดยไม่ลบ Ticket เดิม (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            ticket = int(payload.get("ticket", 0))
+            req_price = float(payload.get("price", 0) or 0)
+            req_sl = float(payload.get("sl", 0) or 0)
+            req_tp = float(payload.get("tp", 0) or 0)
+            orders = mt5.orders_get(ticket=ticket)
+            if not orders:
+                return {"ok": False, "code": "PENDING_NOT_FOUND", "error": f"ไม่พบ Pending Ticket #{ticket}"}
+            ord_obj = orders[0]
+            sym = ord_obj.symbol
+            sym_info = mt5.symbol_info(sym)
+            tick = mt5.symbol_info_tick(sym)
+            if not sym_info or not tick:
+                return {"ok": False, "code": "NO_TICK", "error": f"ไม่มีราคา Bid/Ask สำหรับ {sym}"}
+
+            bcap = _extract_broker_cap(sym_info, tick)
+            digits = int(bcap["digits"])
+            min_dist = float(bcap["minStopDist"])
+
+            otype = int(ord_obj.type)
+            is_buy = otype in (mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_BUY_STOP)
+            ref_price = float(tick.ask if is_buy else tick.bid)
+            if req_price <= 0:
+                req_price = float(ord_obj.price_open)
+
+            if otype == mt5.ORDER_TYPE_BUY_LIMIT:
+                entry_price = min(req_price, ref_price - min_dist)
+            elif otype == mt5.ORDER_TYPE_BUY_STOP:
+                entry_price = max(req_price, ref_price + min_dist)
+            elif otype == mt5.ORDER_TYPE_SELL_LIMIT:
+                entry_price = max(req_price, ref_price + min_dist)
+            else:  # ORDER_TYPE_SELL_STOP
+                entry_price = min(req_price, ref_price - min_dist)
+            entry_price = round(entry_price, digits)
+
+            sl = req_sl
+            tp = req_tp
+            if sl > 0:
+                eff_sl = max(abs(entry_price - sl), min_dist)
+                sl = round(entry_price - eff_sl if is_buy else entry_price + eff_sl, digits)
+            if tp > 0:
+                eff_tp = max(abs(tp - entry_price), min_dist)
+                tp = round(entry_price + eff_tp if is_buy else entry_price - eff_tp, digits)
+
+            res = mt5.order_send({
+                "action": mt5.TRADE_ACTION_MODIFY,
+                "order": ticket,
+                "symbol": sym,
+                "price": entry_price,
+                "sl": sl,
+                "tp": tp,
+                "type_time": int(getattr(ord_obj, "type_time", mt5.ORDER_TIME_GTC)),
+                "expiration": int(getattr(ord_obj, "time_expiration", 0)),
+            })
+            if res is None or res.retcode not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_NO_CHANGES):
+                return {
+                    "ok": False,
+                    "code": "MODIFY_PENDING_REJECTED",
+                    "retcode": getattr(res, "retcode", None),
+                    "error": getattr(res, "comment", "Modify pending order rejected"),
+                }
+            return {"ok": True, "ticket": ticket, "symbol": sym, "price": entry_price, "sl": sl, "tp": tp}
+
         if action == "close_position":
             ticket = int(payload.get("ticket", 0))
             pos_list = mt5.positions_get(ticket=ticket)

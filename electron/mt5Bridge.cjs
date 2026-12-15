@@ -549,6 +549,14 @@ async function cancelMt5PendingOrder(ticket, auth = {}) {
   return await runMt5BridgeCommand({ action: 'cancel_pending_order', ticket, ...auth }, timeoutMs);
 }
 
+/**
+ * เลื่อนราคา Pending Order (SELL_STOP / BUY_STOP) บน MT5 แบบ In-Place (TRADE_ACTION_MODIFY) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+async function modifyMt5PendingOrder(ticket, { price = 0, sl = 0, tp = 0 } = {}, auth = {}) {
+  const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
+  return await runMt5BridgeCommand({ action: 'modify_pending_order', ticket, price, sl, tp, ...auth }, timeoutMs);
+}
+
 async function closeMt5Position(ticket, auth = {}) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
   return await runMt5BridgeCommand({ action: 'close_position', ticket, ...auth }, timeoutMs);
@@ -689,6 +697,7 @@ module.exports = {
   sendMt5Order,
   sendMt5PendingOrder,
   cancelMt5PendingOrder,
+  modifyMt5PendingOrder,
   closeMt5Position,
   getMt5ClosedDealInfo,
   modifyMt5Position,

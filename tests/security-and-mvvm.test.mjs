@@ -7994,3 +7994,21 @@ test('Tick-by-Tick Realistic Backtest (Zero-Order Fix, Capital/Leverage/Margin &
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Atomic In-Place Stop Order Trailing & Live MT5 Pending Auto-Link (v2.195.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(19[5-9]|[2-9]\d\d)\./);
+
+  const pySrc = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.py'), 'utf8');
+  assert.match(pySrc, /if action == "modify_pending_order":/);
+  assert.match(pySrc, /mt5\.TRADE_ACTION_MODIFY/);
+
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'electron/mt5Bridge.cjs'), 'utf8');
+  assert.match(bridgeSrc, /async function modifyMt5PendingOrder\(/);
+  assert.match(bridgeSrc, /action:\s*'modify_pending_order'/);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /liveMt5PendingOrders = \[\]/);
+  assert.match(engSrc, /modifyMt5PendingOrder\(/);
+  assert.match(engSrc, /matchedLivePend/);
+});

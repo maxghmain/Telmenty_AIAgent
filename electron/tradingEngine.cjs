@@ -16,7 +16,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
-const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
+const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
 const {
   DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
   normalizeSlSettings: normalizeOrderManagerSlSettings,
@@ -5753,7 +5753,7 @@ class AutoTradingEngine {
    * - ปิด Order ด้วยการเลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
    *   (ทอง: Trail $2 / ล็อก ≥ $1 / กันทุน +10 pip และสัดส่วนคู่อื่น, keepBetterSl = true)
    */
-  async runM1EngulfBounceCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
+  async runM1EngulfBounceCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], liveMt5PendingOrders = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
     const nowMs = Date.now();
     const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
     if (!(price > 0) || !spec) return;
@@ -5854,10 +5854,38 @@ class AutoTradingEngine {
       }
 
       // ซิงค์ Stop Order สวนทาง (SELL_STOP / BUY_STOP) ทุก Scan สำหรับทุกไม้ของทุกคู่เงิน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-      // - ทำงานทั้งกรณี SL ขยับใหม่ และกรณีไม้ที่ Auto-Adopt / Resume มาแล้วยังไม่มี Stop Order
-      // - หาก SL ยังขาดทุนอยู่ หรือกันทุนนิดหน่อยที่ยังไม่พ้น Slippage Buffer → สร้าง/เลื่อน Stop Order ตาม SL
+      // - Auto-Link Pending จริงบน MT5 (liveMt5PendingOrders) เข้ากับ pos.slReversePending เพื่อให้ไม้ที่ Adopt/Restart เลื่อน Stop Order เดิมได้ทันที
+      // - ใช้ modifyMt5PendingOrder (TRADE_ACTION_MODIFY) เลื่อนราคาแบบ In-Place ก่อนเสมอ ลดโอกาสลบแล้วสร้างใหม่ไม่ผ่าน
       // - หาก SL ล็อกกำไรสุทธิพ้นระยะ Slippage Buffer แล้ว → ยกเลิก Stop Order ทันที ไม่ให้เปิดไม้สวนเมื่อปิดกำไร
       if (!this.m1RevSyncErrAt) this.m1RevSyncErrAt = {};
+      if (isMt5 && mt5PositionsSynced) {
+        const expectedType = pos.side === 'BUY' ? 'SELL_STOP' : 'BUY_STOP';
+        const mappedBrokerSym = String(this.ledger.mt5Status?.symbols?.[marketId] || '').toUpperCase();
+        const curTicket = Number(pos.slReversePending?.ticket || 0);
+        let matchedLivePend = curTicket > 0
+          ? liveMt5PendingOrders.find((mo) => Number(mo.ticket) === curTicket)
+          : null;
+        if (!matchedLivePend) {
+          matchedLivePend = liveMt5PendingOrders.find((mo) => {
+            const moSym = String(mo.symbol || '').toUpperCase();
+            const symMatch = moSym.startsWith(marketId) || (mappedBrokerSym && moSym === mappedBrokerSym);
+            return symMatch && String(mo.orderType || '').toUpperCase() === expectedType;
+          }) || null;
+        }
+        if (matchedLivePend) {
+          pos.slReversePending = {
+            ticket: Number(matchedLivePend.ticket),
+            pendingType: expectedType,
+            side: pos.side === 'BUY' ? 'SELL' : 'BUY',
+            triggerPrice: Number(matchedLivePend.priceOpen || pos.slReversePending?.triggerPrice || 0),
+            sl: Number(matchedLivePend.sl || pos.slReversePending?.sl || 0),
+            lot: Number(matchedLivePend.volume || pos.lot || 0.01)
+          };
+        } else if (curTicket > 0) {
+          // Ticket เดิมหายไปจาก MT5 แล้ว (อาจถูก Trigger หรือยกเลิกไปแล้ว) → เคลียร์เพื่อสร้างใหม่ได้หากจำเป็น
+          pos.slReversePending = null;
+        }
+      }
       const recStatusTrail = this.ledger.recoveryLedger?.[marketId];
       const lastRevErr = Number(this.m1RevSyncErrAt[pos.id] || 0);
       if (SL_RECOVERY_CONFIG.enabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
@@ -5885,35 +5913,55 @@ class AutoTradingEngine {
           const oldTrigger = pos.slReversePending?.triggerPrice || 0;
           if (isMt5) {
             const oldTicket = pos.slReversePending?.ticket || null;
+            let finalRes = null;
             if (oldTicket) {
-              await cancelMt5PendingOrder(oldTicket, mt5Auth || {}).catch(() => {});
+              // เลื่อนราคา In-Place บน Ticket เดิมก่อน (Atomic) เพื่อไม่ให้ Stop Order หายกลางทาง
+              finalRes = await modifyMt5PendingOrder(
+                oldTicket,
+                {
+                  price: revSync.revSetup.triggerPrice,
+                  sl: revSync.revSetup.reverseSl,
+                  tp: 0
+                },
+                mt5Auth || {}
+              ).catch(() => ({ ok: false }));
             }
-            const pRes = await sendMt5PendingOrder({
-              symbol: marketId,
-              side: revSync.revSetup.reverseSide,
-              orderType: revSync.revSetup.pendingType,
-              price: revSync.revSetup.triggerPrice,
-              lot: revSync.revSetup.lot,
-              sl: revSync.revSetup.reverseSl,
-              tp: 0,
-              comment: 'Telmenty SL-Reverse Trail',
-              ...(mt5Auth || {})
-            }).catch(() => ({ ok: false }));
-            if (pRes?.ok) {
+            if (!finalRes?.ok) {
+              // Fallback: หาก Modify ไม่ผ่านหรือยังไม่มี Ticket ให้ลบของเดิม (ถ้ามี) แล้วสร้างใหม่
+              if (oldTicket) {
+                await cancelMt5PendingOrder(oldTicket, mt5Auth || {}).catch(() => {});
+              }
+              finalRes = await sendMt5PendingOrder({
+                symbol: marketId,
+                side: revSync.revSetup.reverseSide,
+                orderType: revSync.revSetup.pendingType,
+                price: revSync.revSetup.triggerPrice,
+                lot: revSync.revSetup.lot,
+                sl: revSync.revSetup.reverseSl,
+                tp: 0,
+                comment: 'Telmenty SL-Reverse Trail',
+                ...(mt5Auth || {})
+              }).catch(() => ({ ok: false }));
+            }
+            if (finalRes?.ok) {
+              const appliedTrigger = Number(finalRes.price || revSync.revSetup.triggerPrice);
+              const appliedSl = Number(finalRes.sl || revSync.revSetup.reverseSl);
               pos.slReversePending = {
-                ticket: pRes.ticket || null,
+                ticket: finalRes.ticket || oldTicket || null,
                 pendingType: revSync.revSetup.pendingType,
                 side: revSync.revSetup.reverseSide,
-                triggerPrice: revSync.revSetup.triggerPrice,
-                sl: revSync.revSetup.reverseSl,
+                triggerPrice: appliedTrigger,
+                sl: appliedSl,
                 lot: revSync.revSetup.lot
               };
               this.pushActivity(
                 'SL_REVERSE_MOVE',
                 marketId,
-                `${oldTrigger > 0 ? 'เลื่อน' : 'สร้าง'} ${revSync.revSetup.pendingType} ตาม SL (${revSync.reason}): ${oldTrigger > 0 ? `${oldTrigger} → ` : ''}${revSync.revSetup.triggerPrice} (Buffer ${revSync.slippageBuffer})`
+                `${oldTrigger > 0 ? 'เลื่อน' : 'สร้าง'} ${revSync.revSetup.pendingType} ตาม SL (${revSync.reason}): ${oldTrigger > 0 ? `${oldTrigger} → ` : ''}${appliedTrigger} (Buffer ${revSync.slippageBuffer})`
               );
             } else {
+              // หากลบของเก่าไปแล้วและสร้างใหม่ไม่ผ่าน ให้เคลียร์ state ไม่ให้ค้าง triggerPrice เก่า
+              if (oldTicket) pos.slReversePending = null;
               this.m1RevSyncErrAt[pos.id] = nowMs;
             }
           } else {
@@ -7151,6 +7199,7 @@ class AutoTradingEngine {
             brokerCap,
             mt5Auth,
             liveMt5Positions,
+            liveMt5PendingOrders,
             mt5PositionsSynced,
             isMarketEnabled
           });
