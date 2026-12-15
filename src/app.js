@@ -2907,10 +2907,12 @@ async function init() {
       const btn = $('btn-trading-backtest-7d');
       const box = $('trading-backtest-result');
       const days = Number($('trading-backtest-days')?.value || 7);
+      const rawBtLot = Number($('trading-backtest-lot')?.value || 0.01);
+      const backtestLot = Number.isFinite(rawBtLot) && rawBtLot > 0 ? Math.max(0.01, Math.min(100, rawBtLot)) : 0.01;
       if (btn) btn.disabled = true;
-      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน (MT5 Strategy Tester • M1_ENGULF_BOUNCE)...`);
+      showToast(`กำลังทดสอบย้อนหลัง ${days} วัน • Lot ${backtestLot.toFixed(2)} (MT5 Strategy Tester • M1_ENGULF_BOUNCE)...`);
       try {
-        const res = await api.runTradingBacktest7d?.({ days });
+        const res = await api.runTradingBacktest7d?.({ days, backtestLot });
         latestBacktestReport = res?.ok ? res : null;
         if (box && res?.ok) {
           backtestPlayer.renderPanel(box, res);

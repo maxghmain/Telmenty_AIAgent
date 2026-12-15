@@ -4057,7 +4057,10 @@ ipcMain.handle('trading:scanChartVision', async (_event, { marketId = 'XAUUSD' }
 ipcMain.handle('trading:runBacktest7d', async (_event, payload = {}) => {
   const engine = ensureTradingEngine();
   const days = Math.max(7, Math.min(365, Math.round(Number(payload?.days || 7))));
-  const report = await engine.runSevenDayBacktest({ ...payload, days });
+  // รองรับกำหนด Lot เฉพาะ Backtest โดยไม่แตะ minLot/maxLot ของการเทรดจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const rawBtLot = Number(payload?.backtestLot || 0);
+  const backtestLot = Number.isFinite(rawBtLot) && rawBtLot > 0 ? Math.max(0.01, Math.min(100, rawBtLot)) : null;
+  const report = await engine.runSevenDayBacktest({ ...payload, days, backtestLot });
   let aiReview = '';
   try {
     const entries = await readKeyVault().catch(() => []);
@@ -4068,7 +4071,7 @@ ipcMain.handle('trading:runBacktest7d', async (_event, payload = {}) => {
       const apiKey = decryptSecret(record);
       if (apiKey) {
         const prompt = [
-          `สรุปผล Backtest ${report.days} วัน (${report.timeframe} • Adaptive AI Scalping, Lot ${report.minLot}-${report.maxLot})`,
+          `สรุปผล Backtest ${report.days} วัน (${report.timeframe} • Adaptive AI Scalping, BT Lot ${report.backtestLot || report.minLot})`,
           `จำนวนไม้: ${report.totalTrades} | Winrate: ${report.winRate}% (${report.wins}W/${report.losses}L)`,
           `Net P&L: ${report.netPnlUsd} | Profit Factor: ${report.profitFactor} | Max Drawdown: ${report.maxDrawdownPct}%`,
           `แผนที่ใช้: ${JSON.stringify(report.planUsage || {})}`,

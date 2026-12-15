@@ -7730,3 +7730,45 @@ test('v2.187.0 AI Direction Veto Gate, Closed-Position Auto-Reconcile & HTML AI 
   const html = formatBacktestToHtml({ aiVetoBlocked: 7, htfFiltered: 5, recoveryCloses: 2 });
   assert.ok(html.includes('AI Veto Blocked'));
 });
+
+test('v2.188.0 Backtest-Only Lot, Real Ask/Bid Entry & Dynamic USDJPY PnL', async () => {
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const osMod = require('node:os');
+  const engine = new AutoTradingEngine({ dataDir: osMod.tmpdir(), executionMode: 'SIM' });
+  engine.ledger.minLot = 0.01;
+  engine.ledger.maxLot = 1.0;
+
+  // สร้างแท่งเทียนสังเคราะห์ M1 ที่มีจังหวะ Engulf + Bounce สำหรับ USDJPY
+  const baseMs = Date.UTC(2026, 11, 14, 1, 0, 0);
+  const candles = [];
+  let price = 161.50;
+  for (let i = 0; i < 60; i += 1) {
+    const o = price;
+    const isEven = i % 2 === 0;
+    const c = isEven ? o - 0.04 : o + 0.06;
+    const h = Math.max(o, c) + 0.03;
+    const l = Math.min(o, c) - 0.03;
+    candles.push({
+      openTime: new Date(baseMs + i * 60_000).toISOString(),
+      open: Number(o.toFixed(3)),
+      high: Number(h.toFixed(3)),
+      low: Number(l.toFixed(3)),
+      close: Number(c.toFixed(3))
+    });
+    price = c;
+  }
+
+  const res = await engine.runSevenDayBacktest({
+    days: 7,
+    marketId: 'USDJPY',
+    backtestLot: 0.25,
+    candlesByMarket: { USDJPY: candles }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.backtestLot, 0.25);
+  // minLot ของการเทรดจริงต้องไม่ถูกแก้ไขตาม Backtest Lot
+  assert.equal(engine.ledger.minLot, 0.01);
+  // ตรวจโค้ด UI มีช่อง trading-backtest-lot
+  const indexHtml = fs.readFileSync(path.resolve('src', 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('id="trading-backtest-lot"'));
+});

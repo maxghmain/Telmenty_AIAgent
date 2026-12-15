@@ -462,10 +462,10 @@ const TRADING_PLANS = {
 /**
  * คำนวณมูลค่าต่อ 1 จุดราคา (Pip/Point Value Units) ให้ตรงกับตลาดจริงทุกคู่เงิน (2 ธ.ค. ผู้ใช้สั่ง)
  */
-function computePositionUnits(marketId = 'XAUUSD', lot = 0.01, isCent = false) {
+function computePositionUnits(marketId = 'XAUUSD', lot = 0.01, isCent = false, refPrice = 0) {
   const safeLot = Math.max(0.01, Number(lot || 0.01));
-  // ใช้ getValuePerLotPerPoint() กลางเพื่อให้ทุกคู่เงินรวมถึง AUDUSD (100,000) คำนวณ PnL ตรงกับตลาดจริง (15 ธ.ค. 2026 max-nakorn)
-  const usdPerPointPerLot = getValuePerLotPerPoint(marketId);
+  // ใช้ getValuePerLotPerPoint() กลาง และสำหรับ USDJPY ใช้สูตรเรตจริง 100,000 / refPrice เมื่อมีราคาจริง เพื่อให้ PnL ตรงกับ MT5 เป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const usdPerPointPerLot = getValuePerLotPerPoint(marketId, refPrice);
   // บัญชี Cent (Exness USC): 1 Cent Lot = 0.01 Standard Lot, ผลลัพธ์เป็นหน่วย USC (100 USC = 1 USD)
   const units = isCent ? safeLot * (usdPerPointPerLot * 0.1) : safeLot * usdPerPointPerLot;
   return Number(units.toFixed(4));
@@ -483,8 +483,11 @@ const PER_TRADE_MAX_RISK_PCT = {
   AUDUSD: 1.50
 };
 
-function getValuePerLotPerPoint(marketId) {
-  if (marketId === 'USDJPY') return 650;
+function getValuePerLotPerPoint(marketId, refPrice = 0) {
+  if (marketId === 'USDJPY') {
+    const px = Number(refPrice || 0);
+    return (Number.isFinite(px) && px > 20) ? (100_000 / px) : 650;
+  }
   if (marketId === 'EURUSD' || marketId === 'GBPUSD' || marketId === 'AUDUSD') return 100_000;
   if (marketId === 'BTCUSD') return 1;
   return 100;
@@ -8468,11 +8471,17 @@ class AutoTradingEngine {
   /**
    * ทดสอบย้อนหลังหลายช่วงเวลา (7 / 30 / 60 / 90 / 180 / 365 วัน) ด้วย Dynamic Unfixed Scalping (ให้ AI คำนวณเลือกแผน) (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, candlesByMarket = null, aiPreferredPlans = null } = {}) {
+  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, backtestLot = null, candlesByMarket = null, aiPreferredPlans = null } = {}) {
     const cleanDays = Math.max(7, Math.min(365, Math.round(Number(days || 7))));
     const cleanPeriod = Math.max(1, Math.min(5, Math.round(Number(fractalPeriod ?? this.ledger.fractalPeriod ?? 2))));
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
     const cleanMaxLot = Math.max(cleanMinLot, Math.min(100, Number(maxLot ?? this.ledger.maxLot ?? 1.0)));
+    // กำหนด Lot เฉพาะการทดสอบ Backtest โดยไม่กระทบ minLot/maxLot ของการเทรดจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const rawBtLot = (backtestLot !== null && backtestLot !== undefined && Number(backtestLot) > 0)
+      ? Number(backtestLot)
+      : Number(this.ledger.backtestLot || cleanMinLot);
+    const cleanBacktestLot = Number(Math.max(0.01, Math.min(100, rawBtLot)).toFixed(2));
+    this.ledger.backtestLot = cleanBacktestLot;
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
     const startBal = this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
       ? Number(this.ledger.mt5Status.balance)
@@ -8666,7 +8675,7 @@ class AutoTradingEngine {
           const h4C = aggregateM1ToTimeframeCandles(histSlice, 14_400_000);
           const h1C = aggregateM1ToTimeframeCandles(histSlice, 3_600_000);
           const d1C = aggregateM1ToTimeframeCandles(histSlice, 86_400_000);
-          cachedHtfBias = evaluateHtfTrendAlignment({ h4Candles: h4C, h1Candles: h1C, d1Candles: d1C });
+          cachedHtfBias = evaluateM1HtfTrendBias({ h4Candles: h4C, h1Candles: h1C, d1Candles: d1C });
           cachedHtfIdx = idx;
         }
         // ใช้ Real Broker Ticks ภายในแท่ง (bid/ask จริง) หากมี; หากไม่มีให้สังเคราะห์ Sub-Bar Ticks 8 จุด/แท่ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -8791,8 +8800,8 @@ class AutoTradingEngine {
                   decimals: spec.decimals
                 });
                 if (revInitSl) {
-                  const revLot = cleanMinLot;
-                  const revUnits = computePositionUnits(mId, revLot, isCent);
+                  const revLot = cleanBacktestLot;
+                  const revUnits = computePositionUnits(mId, revLot, isCent, revEntry);
                   openPos = {
                     marketId: mId,
                     side: revOrder.reverseSide,
@@ -8870,17 +8879,19 @@ class AutoTradingEngine {
               mAiVetoBlocked += 1;
               continue;
             }
+            // ราคาเปิดไม้จริงตาม MT5: BUY เข้าที่ Ask (โดนหัก Spread จริง), SELL เข้าที่ Bid (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const realEntryPx = m1Eval.signal === 'BUY' ? curCap.ask : curCap.bid;
             const initSl = resolveM1InitialSl({
               marketId: mId,
               side: m1Eval.signal,
-              entryPrice: px,
+              entryPrice: realEntryPx,
               brokerCap: curCap,
               slSettings,
               decimals: spec.decimals
             });
             if (initSl) {
-              const lot = cleanMinLot;
-              const units = computePositionUnits(mId, lot, isCent);
+              const lot = cleanBacktestLot;
+              const units = computePositionUnits(mId, lot, isCent, realEntryPx);
               lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
               pendingSetup = null;
               openPos = {
@@ -8888,7 +8899,7 @@ class AutoTradingEngine {
                 side: m1Eval.signal,
                 lot,
                 units,
-                entryPrice: Number(px.toFixed(spec.decimals)),
+                entryPrice: Number(realEntryPx.toFixed(spec.decimals)),
                 initialStopLoss: initSl.stopLoss,
                 stopLoss: initSl.stopLoss,
                 takeProfit: 0,
@@ -8949,7 +8960,7 @@ class AutoTradingEngine {
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.187.0 (HTF H4/H1/D1 + AI Veto + SL-Zone Recovery)',
+      strategyVersion: 'v2.188.0 (HTF H4/H1/D1 + AI Veto + SL-Zone Recovery + Real Ask/Bid + BT Lot)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -8959,6 +8970,7 @@ class AutoTradingEngine {
       tickSourceByMarket,
       dateRange: earliestBarTime && latestBarTime ? `${earliestBarTime.slice(0, 10)} → ${latestBarTime.slice(0, 10)}` : `${cleanDays}D`,
       fractalPeriod: cleanPeriod,
+      backtestLot: cleanBacktestLot,
       minLot: Number(cleanMinLot.toFixed(2)),
       maxLot: Number(cleanMaxLot.toFixed(2)),
       startBalance: Number(startBal.toFixed(2)),

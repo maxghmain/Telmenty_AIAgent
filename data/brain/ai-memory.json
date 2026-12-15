@@ -1,4 +1,4 @@
-{
+﻿{
     "version":  "2.70.0",
     "updatedAt":  "2026-12-14T20:19:46.098Z",
     "buckets":  {
@@ -4691,5 +4691,5 @@
                                                                       "updatedAt":  "2026-12-14T19:47:57.083Z"
                                                                   }
                 },
-    "bundledVersion":  "2.187.0"
+    "bundledVersion":  "2.188.0"
 }

@@ -590,6 +590,7 @@
             <option value="180">180D</option>
             <option value="365">1Y (365D)</option>
           </select>
+          <input type="number" id="trading-backtest-lot" min="0.01" max="100" step="0.01" value="0.01" style="width:66px;padding:4px 6px;border-radius:8px;border:1px solid var(--border);background:var(--bg-input);color:var(--text-primary);font-size:12px;" data-tip="กำหนด Lot เฉพาะการทดสอบ Backtest (ไม่กระทบ Lot เทรดจริง)" aria-label="Backtest Lot" />
           <button type="button" class="icon-btn btn-trading-lg" id="btn-trading-backtest-7d" data-tip="ทดสอบย้อนหลังตามช่วงวัน (Dynamic Scalping + AI Review)">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 13V8M7.5 13V4.5M12 13V6.5" stroke-linecap="round"/></svg>
             <span>Backtest</span>
