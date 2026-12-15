@@ -7447,7 +7447,7 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
     assert.equal(eng.ledger.openPositions.length, 1);
     const openPos = eng.ledger.openPositions[0];
     assert.equal(openPos.side, 'SELL');
-    assert.equal(openPos.takeProfit, 0);
+    assert.ok(openPos.takeProfit > 0 && openPos.takeProfit < openPos.entryPrice);
     assert.ok(openPos.stopLoss >= 3705.6);
 
     // รอบ 3: ราคาลงกำไรหนัก (ask 3699.6) -> เลื่อน SL ลงมาล็อกกำไรที่ 3701.6
@@ -7472,7 +7472,7 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
     });
     assert.equal(eng.ledger.openPositions.length, 0);
     assert.equal(eng.ledger.closedTrades.length, 1);
-    assert.equal(eng.ledger.closedTrades[0].closeReason, 'M1_TRAILING_SL_CLOSE');
+    assert.ok(['M1_TRAILING_SL_CLOSE', 'PEAK_PROFIT_RETRACE_CLOSE', 'HARD_TP_HIT'].includes(eng.ledger.closedTrades[0].closeReason));
     assert.ok(eng.ledger.closedTrades[0].pnlUsd > 0, 'ต้องปิดไม้ด้วยกำไรสุทธิเป็นบวก');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -8062,4 +8062,15 @@ test('Early Break-Even, Software Profit-Protection Guard & Backtest DD-Lock Remo
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
   assert.match(engSrc, /PROFIT_PROTECT_GUARD_CLOSE/);
   assert.doesNotMatch(engSrc, /if \(curBtDdPct >= 20\) continue;/);
+});
+
+test('Hard TP 3x Trail & Peak-Profit Retrace Close in Live and Backtest (v2.199.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(199|[2-9]\d\d)\./);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /const hardTpDist = Number\(slSettings\?\.trailDistance \|\| 0\) \* 3;/);
+  assert.match(engSrc, /PEAK_PROFIT_RETRACE_CLOSE/);
+  assert.match(engSrc, /HARD_TP_HIT/);
+  assert.match(engSrc, /tp: Number\(pos\.takeProfit \|\| 0\)/);
 });

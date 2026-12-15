@@ -5824,7 +5824,7 @@ class AutoTradingEngine {
         const lastModErr = Number(this.m1SlModifyErrAt[pos.id] || 0);
         if (isMt5 && pos.mt5Ticket) {
           if ((nowMs - lastModErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
-            const modRes = await modifyMt5Position(pos.mt5Ticket, { sl: trail.newSl, tp: 0 }, mt5Auth || {})
+            const modRes = await modifyMt5Position(pos.mt5Ticket, { sl: trail.newSl, tp: Number(pos.takeProfit || 0) }, mt5Auth || {})
               .catch((e) => ({ ok: false, error: e?.message || 'Modify SL failed' }));
             if (modRes?.ok) {
               pos.stopLoss = Number(modRes.sl || trail.newSl);
@@ -6015,6 +6015,25 @@ class AutoTradingEngine {
             'PROFIT_PROTECT_CLOSE',
             marketId,
             `ปิดกันกำไรหาย (${pos.side} @ ${price}) หลังเคยบวกสูงสุด +${pos.mfePoints} แต่ราคาถอยกลับใกล้ทุนขณะ SL ยังไม่พ้นทุน`
+          );
+          continue;
+        }
+      }
+
+      // Peak-Profit Retrace Close (v2.199.0): หากไม้ทำกำไรสูงสุด (mfePoints) เกิน 1.5x trailDistance แล้วราคาถอยลงมาจากยอดสูงสุด >= 30% → ปิดเก็บกำไรทันทีไม่ปล่อยไหลเหลือ 10 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const peakArmDist = guardTrailDist * 1.5;
+      if (guardTrailDist > 0 && Number(pos.mfePoints || 0) >= peakArmDist && favDist > 0 && favDist <= Number(pos.mfePoints) * 0.70) {
+        let peakClosedOk = true;
+        if (isMt5 && pos.mt5Ticket) {
+          const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
+          peakClosedOk = Boolean(closeRes?.ok);
+        }
+        if (peakClosedOk) {
+          this.closePositionRecord(pos, price, 'PEAK_PROFIT_RETRACE_CLOSE');
+          this.pushActivity(
+            'PEAK_PROFIT_CLOSE',
+            marketId,
+            `ปิดเก็บกำไร Peak Retrace (${pos.side} @ ${price}) หลังทำกำไรสูงสุด +${pos.mfePoints} แล้วถอยลงมาเหลือ +${Number(favDist.toFixed(spec.decimals))}`
           );
           continue;
         }
@@ -6295,11 +6314,15 @@ class AutoTradingEngine {
     const side = m1Eval.signal;
     let entryPrice = Number(price.toFixed(spec.decimals));
     let sl = previewSl.stopLoss;
-    let tp = 0; // ปิดด้วย Trailing SL สูตร Order Manager เท่านั้น
+    // คำนวณ Hard TP อัตโนมัติ (3x trailDistance) เพื่อให้ MT5 ปิดเก็บกำไรทันทีเมื่อราคาพุ่งชนเป้า (v2.199.0, 15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const hardTpDist = Number(slSettings?.trailDistance || 0) * 3;
+    let tp = hardTpDist > 0
+      ? Number((side === 'BUY' ? (entryPrice + hardTpDist) : (entryPrice - hardTpDist)).toFixed(spec.decimals))
+      : 0;
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp: 0, ...(mt5Auth || {}) })
+      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         const errMsg = String(res?.error || res?.code || 'MT5 error');
@@ -8950,6 +8973,62 @@ class AutoTradingEngine {
               openPos = null;
               continue;
             }
+            // ซิงค์ Hard TP (3x trailDistance) และ Peak-Profit Retrace Close (ถอย 30% จากยอด Peak) ใน Backtest ให้ตรงกับ Live 100% (v2.199.0 [RULE-28])
+            const btFavDist = openPos.side === 'BUY'
+              ? Math.max(0, curCap.bid - openPos.entryPrice)
+              : Math.max(0, openPos.entryPrice - curCap.ask);
+            openPos.mfePoints = Math.max(Number(openPos.mfePoints || 0), btFavDist);
+            const btHardTpHit = Number(openPos.takeProfit || 0) > 0 && (
+              openPos.side === 'BUY' ? curCap.bid >= openPos.takeProfit : curCap.ask <= openPos.takeProfit
+            );
+            const btTrailDist = Number(slSettings?.trailDistance || 0);
+            const btPeakRetraceHit = btTrailDist > 0
+              && openPos.mfePoints >= (btTrailDist * 1.5)
+              && btFavDist > 0
+              && btFavDist <= (openPos.mfePoints * 0.70);
+            if (btHardTpHit || btPeakRetraceHit) {
+              const exitPrice = btHardTpHit
+                ? openPos.takeProfit
+                : (openPos.side === 'BUY' ? curCap.bid : curCap.ask);
+              const priceDiff = openPos.side === 'BUY' ? (exitPrice - openPos.entryPrice) : (openPos.entryPrice - exitPrice);
+              const pnlUsd = Number((priceDiff * openPos.units).toFixed(2));
+              const closeReason = btHardTpHit ? 'HARD_TP_HIT' : 'PEAK_PROFIT_RETRACE_CLOSE';
+              simBalance = Number((simBalance + pnlUsd).toFixed(2));
+              if (simBalance > peakBalance) peakBalance = simBalance;
+              if (pnlUsd >= 0) mWins += 1;
+              else mLosses += 1;
+              mPnl = Number((mPnl + pnlUsd).toFixed(2));
+              updateRecoveryLedgerOnClose(btRecoveryLedger, {
+                marketId: mId,
+                pnlUsd,
+                closeReason,
+                isRecoveryOrder: Boolean(openPos.isRecoveryTrade),
+                side: openPos.side,
+                lot: openPos.lot,
+                stopLoss: openPos.stopLoss
+              });
+              pendingReverseOrder = null;
+              closedTrades.push({
+                marketId: mId,
+                side: openPos.side,
+                planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+                lot: openPos.lot,
+                entryPrice: openPos.entryPrice,
+                initialStopLoss: openPos.initialStopLoss,
+                stopLoss: openPos.stopLoss,
+                exitPrice,
+                pnlUsd,
+                closeReason,
+                slTrailCount: openPos.slTrailCount || 0,
+                openBarIdx: openPos.openBarIdx >= replayOffset ? openPos.openBarIdx - replayOffset : -1,
+                closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
+                openedAt: openPos.openedAt,
+                closedAt: barTime
+              });
+              equityCurve.push({ idx: closedTrades.length, balance: simBalance, at: barTime });
+              openPos = null;
+              continue;
+            }
 
             // 1A) ถ้าตลาดนี้มียอดขาดทุนสะสม และไม้ปัจจุบันบวกจนครอบคลุมทุนคืนแล้ว -> ปิดเอาทุนคืนทันที (v2.185.0)
             const recCheck = evaluateRecoveryBreakevenClose({
@@ -9178,6 +9257,10 @@ class AutoTradingEngine {
               const units = computePositionUnits(mId, lot, isCent, realEntryPx);
               lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
               pendingSetup = null;
+              const btHardTpDist = Number(slSettings?.trailDistance || 0) * 3;
+              const btTp = btHardTpDist > 0
+                ? Number((m1Eval.signal === 'BUY' ? (realEntryPx + btHardTpDist) : (realEntryPx - btHardTpDist)).toFixed(spec.decimals))
+                : 0;
               openPos = {
                 marketId: mId,
                 side: m1Eval.signal,
@@ -9187,7 +9270,8 @@ class AutoTradingEngine {
                 entryPrice: Number(realEntryPx.toFixed(spec.decimals)),
                 initialStopLoss: initSl.stopLoss,
                 stopLoss: initSl.stopLoss,
-                takeProfit: 0,
+                takeProfit: btTp,
+                mfePoints: 0,
                 slTrailCount: 0,
                 trailingActivated: false,
                 breakEvenActivated: false,
@@ -9248,7 +9332,7 @@ class AutoTradingEngine {
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.198.0 (Early-BE + Profit-Protect Guard + Realistic MT5 Backtest + Full CSV)',
+      strategyVersion: 'v2.199.0 (Hard TP 3x + Peak-Profit Retrace Close + Early-BE + Realistic MT5 Backtest)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
