@@ -7877,3 +7877,49 @@ test('Stop Order Dynamic Trail & Slippage Buffer Sync (v2.190.0): moves Stop Ord
   });
   assert.equal(sellSafe.action, 'CANCEL_STOP');
 });
+
+
+test('Multi-Pair Break-Even, Trailing SL & Stop Order Sync (v2.191.0): works consistently across all 6 pairs including EURUSD, GBPUSD and adopted positions', () => {
+  const { normalizeSlSettings, computeRuleSl } = require('../electron/orderManager.cjs');
+  const { evaluateSlZoneReverseSync } = require('../electron/tradingEngine.cjs');
+
+  const pairs = [
+    { id: 'XAUUSD', entry: 3000.00, digits: 2, spread: 0.20, beGain: 1.50, lockGain: 3.50 },
+    { id: 'BTCUSD', entry: 95000.00, digits: 2, spread: 15.0, beGain: 50.0, lockGain: 350.0 },
+    { id: 'USDJPY', entry: 155.000, digits: 3, spread: 0.015, beGain: 0.050, lockGain: 0.140 },
+    { id: 'EURUSD', entry: 1.08000, digits: 5, spread: 0.00012, beGain: 0.00050, lockGain: 0.00140 },
+    { id: 'GBPUSD', entry: 1.27000, digits: 5, spread: 0.00015, beGain: 0.00050, lockGain: 0.00170 },
+    { id: 'AUDUSD', entry: 0.65000, digits: 5, spread: 0.00012, beGain: 0.00050, lockGain: 0.00140 }
+  ];
+
+  for (const p of pairs) {
+    const cfg = normalizeSlSettings({}, p.id);
+    // 1) Break-Even ต้องติดได้จริงในระยะกำไร M1 ของทุกคู่ (รวม EURUSD / GBPUSD)
+    const beRes = computeRuleSl(
+      { side: 'BUY', priceOpen: p.entry, sl: p.entry - cfg.trailDistance },
+      { bid: p.entry + p.beGain, ask: p.entry + p.beGain + p.spread, digits: p.digits, minStopDist: 0 },
+      cfg
+    );
+    assert.equal(beRes.reason, 'BREAK_EVEN', `${p.id} should reach BREAK_EVEN`);
+
+    // 2) Lock-Profit Trailing SL ต้องติดได้จริงในระยะวิ่งของทุกคู่
+    const lockRes = computeRuleSl(
+      { side: 'BUY', priceOpen: p.entry, sl: beRes.newSl },
+      { bid: p.entry + p.lockGain, ask: p.entry + p.lockGain + p.spread, digits: p.digits, minStopDist: 0 },
+      cfg
+    );
+    assert.equal(lockRes.reason, 'LOCK_PROFIT', `${p.id} should reach LOCK_PROFIT`);
+
+    // 3) ไม้ที่ Auto-Adopt มา (slReversePending === null) ถ้า SL ยังติดลบ ต้องสร้าง Stop Order ได้ (MOVE_STOP)
+    const adoptSync = evaluateSlZoneReverseSync({
+      pos: { side: 'BUY', entryPrice: p.entry, lot: 0.01, slReversePending: null },
+      newSl: p.entry - cfg.trailDistance,
+      marketId: p.id,
+      brokerCap: { spread: p.spread, digits: p.digits },
+      slSettings: cfg,
+      decimals: p.digits
+    });
+    assert.equal(adoptSync.action, 'MOVE_STOP', `${p.id} adopted pos in loss must create Stop Order`);
+    assert.equal(adoptSync.revSetup.pendingType, 'SELL_STOP');
+  }
+});
