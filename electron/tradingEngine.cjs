@@ -5995,6 +5995,31 @@ class AutoTradingEngine {
         }
       }
 
+      // Software Profit-Protection Guard (v2.198.0): หากไม้เคยทำกำไร (mfePoints) พ้นระยะ Early BE แล้ว แต่ราคาสวิงลดลงกลับมาใกล้ทุนขณะที่ SL ยังอยู่ฝั่งขาดทุน → ปิดทันทีเพื่อกันขาดทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const guardTrailDist = Number(slSettings?.trailDistance || 0);
+      const guardPipSize = Number(slSettings?.pipSize || Math.pow(10, -spec.decimals));
+      const guardTrigger = Math.max(guardTrailDist * 0.25, guardPipSize * 2);
+      const guardFloor = Math.max(guardPipSize, guardTrailDist * 0.05);
+      const curSlInLoss = pos.side === 'BUY'
+        ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
+        : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
+      if (guardTrailDist > 0 && curSlInLoss && Number(pos.mfePoints || 0) >= guardTrigger && favDist <= guardFloor && favDist >= 0) {
+        let closedOk = true;
+        if (isMt5 && pos.mt5Ticket) {
+          const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
+          closedOk = Boolean(closeRes?.ok);
+        }
+        if (closedOk) {
+          this.closePositionRecord(pos, price, 'PROFIT_PROTECT_GUARD_CLOSE');
+          this.pushActivity(
+            'PROFIT_PROTECT_CLOSE',
+            marketId,
+            `ปิดกันกำไรหาย (${pos.side} @ ${price}) หลังเคยบวกสูงสุด +${pos.mfePoints} แต่ราคาถอยกลับใกล้ทุนขณะ SL ยังไม่พ้นทุน`
+          );
+          continue;
+        }
+      }
+
       // ตรวจสอบเป้าปิดกันทุนของระบบ Recovery: หากมีขาดทุนสะสมของตลาดนี้ และกำไรลอยตัวถึงยอดคืนทุนแล้ว ให้ปิดทันทีเพื่อกันทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       const recState = this.ledger.recoveryLedger?.[marketId] || null;
       const valPerLotPt = getValuePerLotPerPoint(marketId);
@@ -9101,9 +9126,7 @@ class AutoTradingEngine {
             continue;
           }
 
-          // 2) ประเมินจังหวะเปิดไม้ M1_ENGULF_BOUNCE บนชุดแท่งล่าสุดถึงแท่ง idx
-          const curBtDdPct = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 0;
-          if (curBtDdPct >= 20) continue;
+          // 2) ประเมินจังหวะเปิดไม้ M1_ENGULF_BOUNCE บนชุดแท่งล่าสุดถึงแท่ง idx (ปลด Hard DD Lock 20% เพื่อให้ Backtest จำลอง MT5 จริงครบทุกคู่เงินและครบ 7 วัน — หยุดเฉพาะ Free Margin ไม่พอหรือ Stop-Out) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
           const winSlice = valid.slice(Math.max(0, idx - 5), idx + 1);
           const m1Eval = evaluateM1EngulfBounceSignal({
             candles: winSlice,
@@ -9225,7 +9248,7 @@ class AutoTradingEngine {
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.197.0 (Tick-by-Tick + Capital/Leverage/Margin/Stop-Out + HTF H4/H1/D1 + SL-Zone Recovery + Full CSV)',
+      strategyVersion: 'v2.198.0 (Early-BE + Profit-Protect Guard + Realistic MT5 Backtest + Full CSV)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,

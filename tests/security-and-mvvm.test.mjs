@@ -7137,10 +7137,14 @@ test('v2.172.0 Order Manager: price-line SL rule (loss trail / lock profit / bre
   const be = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2002.5, 2002.7), cfg);
   assert.equal(be.reason, 'BREAK_EVEN');
   assert.equal(Number(be.newSl.toFixed(2)), 2001);
-  // ใกล้เกินจนกันทุนไม่ได้ (Bid 2001.2, ระยะ Broker 0.5) → ถอยไปใช้ห่างเส้นราคา $2
-  const fb = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2001.2, 2001.4, 0.5), cfg);
+  // กำไรปานกลาง (Bid 2001.2, ระยะ Broker 0.5) → ใช้ EARLY_BREAK_EVEN กันทุนเหนือราคาเปิด (v2.198.0)
+  const ebe = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2001.2, 2001.4, 0.5), cfg);
+  assert.equal(ebe.reason, 'EARLY_BREAK_EVEN');
+  assert.ok(ebe.newSl > 2000);
+  // ใกล้เกินจนกันทุนไม่ได้ (Bid 2000.3, ระยะ Broker 0.5) → ถอยไปใช้ห่างเส้นราคา $2
+  const fb = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2000.3, 2000.5, 0.5), cfg);
   assert.equal(fb.reason, 'BREAK_EVEN_TOO_CLOSE_FALLBACK');
-  assert.equal(Number(fb.newSl.toFixed(2)), 1999.2);
+  assert.equal(Number(fb.newSl.toFixed(2)), 1998.3);
   // SELL สลับฝั่ง: Ask 1995 → SL 1997 (ล็อก $3)
   assert.deepEqual(om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(1994.8, 1995), cfg), { newSl: 1997, reason: 'LOCK_PROFIT' });
   // SELL ขาดทุน: Ask 2003 → SL 2005
@@ -8038,4 +8042,24 @@ test('USDJPY/EURUSD SL Tuning, Full Backtest CSV Export, Capped Pending Cancel &
 
   const chartSrc = fs.readFileSync(path.join(ROOT, 'src/services/tradingChart.js'), 'utf8');
   assert.match(chartSrc, /leftW \+ fullRightW \+ 16 <= availW/);
+});
+
+test('Early Break-Even, Software Profit-Protection Guard & Backtest DD-Lock Removal (v2.198.0)', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^2\.(19[8-9]|[2-9]\d\d)\./);
+
+  const { normalizeSlSettings, computeRuleSl } = require('../electron/orderManager.cjs');
+  const xauCfg = normalizeSlSettings({}, 'XAUUSD');
+  // ทองกำไร +$0.60 (ยังไม่ถึง +$1.00 full BE) ต้องได้ EARLY_BREAK_EVEN เหนือราคาเปิดทันที ไม่ใช่ถอย SL ไปขาดทุน
+  const earlyRes = computeRuleSl(
+    { side: 'BUY', priceOpen: 3700.00, sl: 3698.00 },
+    { bid: 3700.60, ask: 3700.80, digits: 2, minStopDist: 0.10 },
+    xauCfg
+  );
+  assert.equal(earlyRes.reason, 'EARLY_BREAK_EVEN');
+  assert.ok(earlyRes.newSl > 3700.00, `Expected EARLY_BREAK_EVEN SL > 3700.00, got ${earlyRes.newSl}`);
+
+  const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+  assert.match(engSrc, /PROFIT_PROTECT_GUARD_CLOSE/);
+  assert.doesNotMatch(engSrc, /if \(curBtDdPct >= 20\) continue;/);
 });

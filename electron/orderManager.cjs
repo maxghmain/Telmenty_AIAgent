@@ -116,6 +116,14 @@ function computeRuleSl(pos, meta, settings) {
   // กันทุนได้เมื่อ SL ยังอยู่ฝั่งปลอดภัยของราคาตามระยะขั้นต่ำ Broker
   const beValid = isBuy ? breakEven <= ref - minStop : breakEven >= ref + minStop;
   if (beValid) return { newSl: breakEven, reason: 'BREAK_EVEN' };
+
+  // ขั้น Early Break-Even (กันทุนไว v2.198.0): หากกำไรพ้น 25% ของ trailDistance (เช่น ทอง $0.50) ให้รีบเลื่อน SL มากันทุนเหนือราคาเปิดทันที ไม่ปล่อยไหลกลับไปขาดทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const earlyBeTrigger = Math.max(settings.trailDistance * 0.25, minStop + settings.pipSize);
+  if (profitDist >= earlyBeTrigger) {
+    const earlyBeSl = open + dir * Math.max(settings.pipSize, settings.trailDistance * 0.05);
+    const earlyBeValid = isBuy ? earlyBeSl <= ref - minStop : earlyBeSl >= ref + minStop;
+    if (earlyBeValid) return { newSl: earlyBeSl, reason: 'EARLY_BREAK_EVEN' };
+  }
   return { newSl: candidate, reason: 'BREAK_EVEN_TOO_CLOSE_FALLBACK' };
 }
 
