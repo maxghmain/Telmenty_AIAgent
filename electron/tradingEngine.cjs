@@ -4933,11 +4933,12 @@ class AutoTradingEngine {
       return cached;
     }
     // Fallback เมื่อยังไม่มี MT5 HTF Cache: รวมจากแท่ง M1 ที่มี (ต้องมีอย่างน้อย 60 แท่งจึงจะเชื่อถือได้)
+    // แก้บัค v2.185.0: ใช้ aggregateM1ToTimeframeCandles(m1Candles, tfMs) แทนชื่อฟังก์ชันที่ไม่มีอยู่จริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (Array.isArray(m1Candles) && m1Candles.length >= 60) {
       return {
-        h4Candles: aggregateM1ToTimeframe(m1Candles, 240),
-        h1Candles: aggregateM1ToTimeframe(m1Candles, 60),
-        d1Candles: aggregateM1ToTimeframe(m1Candles, 1440),
+        h4Candles: aggregateM1ToTimeframeCandles(m1Candles, 14_400_000),
+        h1Candles: aggregateM1ToTimeframeCandles(m1Candles, 3_600_000),
+        d1Candles: aggregateM1ToTimeframeCandles(m1Candles, 86_400_000),
         source: 'M1_AGG'
       };
     }
@@ -5152,10 +5153,48 @@ class AutoTradingEngine {
       this.m1SlCooldownUntil[marketId] = Date.now() + 180_000;
     }
 
+    // อัปเดต Per-Market Recovery Loss Ledger (สะสมขาดทุนเฉพาะตลาด + ล้างเมื่อได้เงินคืนครบ) และบันทึกลง ~/.telmenty (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19][RULE-25]
+    if (!this.ledger.recoveryLedger || typeof this.ledger.recoveryLedger !== 'object') {
+      this.ledger.recoveryLedger = {};
+    }
+    updateRecoveryLedgerOnClose(this.ledger.recoveryLedger, {
+      marketId,
+      pnlUsd,
+      closeReason: closed.closeReason || '',
+      isRecoveryOrder: Boolean(closed.isRecoveryOrder),
+      side: closed.side || 'BUY',
+      lot: Number(closed.lot || 0.01),
+      stopLoss: Number(closed.stopLoss || 0)
+    });
+    this.saveRecoveryLedgerFile();
+
+    // หากไม้หลักปิดกำไร (ไม่โดน SL) และมี Pending Stop-Reverse ค้างบน MT5 ให้ยกเลิกทันทีเพื่อไม่ให้เปิดไม้สวนซ้ำ
+    if (pnlUsd >= 0 && closed.slReversePending?.ticket && this.ledger?.executionMode === 'MT5_LOCAL') {
+      const pendingTicket = closed.slReversePending.ticket;
+      Promise.resolve(cancelMt5PendingOrder(pendingTicket, this.getMt5AuthConfig?.() || {})).catch(() => {});
+    }
+
     if (typeof this.pushCloudTradeOrder === 'function') {
       Promise.resolve(this.pushCloudTradeOrder(entry)).catch(() => {});
     }
     return entry;
+  }
+
+  /**
+   * บันทึก Per-Market Recovery Loss Ledger ลง ~/.telmenty/recovery-ledger.json เพื่อคงยอดขาดทุนรอแก้ข้ามการรีสตาร์ท (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+   */
+  saveRecoveryLedgerFile() {
+    try {
+      const dir = path.join(os.homedir(), '.telmenty');
+      if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
+      const filePath = path.join(dir, 'recovery-ledger.json');
+      fsSync.writeFileSync(filePath, JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        markets: this.ledger?.recoveryLedger || {}
+      }, null, 2), 'utf8');
+    } catch {
+      // ไม่ให้การเขียนไฟล์สำรองขัดจังหวะลูปเทรด
+    }
   }
 
   /**
@@ -5787,7 +5826,28 @@ class AutoTradingEngine {
         }
       }
 
-      // โหมด Paper: ปิดไม้เมื่อราคาชน SL (หรือ TP หากมีค่า > 0)
+      // ตรวจสอบเป้าปิดกันทุนของระบบ Recovery: หากมีขาดทุนสะสมของตลาดนี้ และกำไรลอยตัวถึงยอดคืนทุนแล้ว ให้ปิดทันทีเพื่อกันทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const recState = this.ledger.recoveryLedger?.[marketId] || null;
+      const valPerLotPt = getValuePerLotPerPoint(marketId);
+      const livePnlEst = Number(((pos.side === 'BUY' ? (price - Number(pos.entryPrice || price)) : (Number(pos.entryPrice || price) - price)) * Number(pos.lot || 0.01) * valPerLotPt).toFixed(2));
+      const recCheck = evaluateRecoveryBreakevenClose({ pos, floatingPnlUsd: livePnlEst, recoveryState: recState });
+      if (recCheck.shouldClose) {
+        if (isMt5 && pos.mt5Ticket) {
+          const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {})
+            .catch((e) => ({ ok: false, error: e?.message || 'Close recovery failed' }));
+          if (closeRes?.ok) {
+            this.closePositionRecord(pos, Number(closeRes.price || price), 'RECOVERY_BREAKEVEN_CLOSE');
+            this.pushActivity('RECOVERY_CLOSE', marketId, `ปิดกันทุน Recovery สำเร็จ (${pos.side} +$${livePnlEst.toFixed(2)} >= เป้า $${recCheck.targetUsd.toFixed(2)}) — ล้างยอดขาดทุนสะสมแล้ว`);
+            continue;
+          }
+        } else {
+          this.closePositionRecord(pos, price, 'RECOVERY_BREAKEVEN_CLOSE');
+          this.pushActivity('RECOVERY_CLOSE', marketId, `ปิดกันทุน Recovery สำเร็จ (${pos.side} +$${livePnlEst.toFixed(2)} >= เป้า $${recCheck.targetUsd.toFixed(2)}) — ล้างยอดขาดทุนสะสมแล้ว`);
+          continue;
+        }
+      }
+
+      // โหมด Paper: ปิดไม้เมื่อราคาชน SL (หรือ TP หากมีค่า > 0) และเปิดไม้สวนทันทีหากมี SL-Zone Stop-Reverse
       if (!isMt5 || !pos.mt5Ticket) {
         const refClosePx = pos.side === 'BUY'
           ? (Number(brokerCap?.bid) > 0 ? Number(brokerCap.bid) : price)
@@ -5799,6 +5859,63 @@ class AutoTradingEngine {
             ? ((pos.trailingActivated || pos.breakEvenActivated) ? 'M1_TRAILING_SL_CLOSE' : 'STOP_LOSS')
             : 'TAKE_PROFIT_CAP';
           this.closePositionRecord(pos, hitSL ? Number(pos.stopLoss) : Number(pos.takeProfit), reason);
+          // หากโดน SL ขาดทุนและมี Pending Stop-Reverse ที่วางไว้ตรงโซน SL + ยังไม่เกิน Safety Cap -> เปิดไม้สวนทันที
+          const afterRec = this.ledger.recoveryLedger?.[marketId];
+          if (hitSL && pos.slReversePending && afterRec?.active && !afterRec?.capped) {
+            const rev = pos.slReversePending;
+            const nextRevSetup = computeSlZoneReverseSetup({
+              side: rev.side,
+              stopLoss: rev.sl,
+              lot: rev.lot,
+              marketId,
+              brokerCap,
+              slSettings,
+              decimals: spec.decimals,
+              atrM1: Number(pos.atrM1AtEntry || 0)
+            });
+            kept.push({
+              id: `pos_${marketId}_rec_${nowMs}`,
+              marketId,
+              brokerSymbol: pos.brokerSymbol || marketId,
+              mt5Ticket: null,
+              executionMode: this.ledger.executionMode,
+              timeframe: M5_ONLY_TIMEFRAME,
+              planUsed: M1_ENGULF_BOUNCE_PLAN_ID,
+              side: rev.side,
+              lot: rev.lot,
+              entryPrice: rev.triggerPrice,
+              initialStopLoss: rev.sl,
+              stopLoss: rev.sl,
+              takeProfit: 0,
+              units: computePositionUnits(marketId, rev.lot, isCent),
+              riskUsd: Number((Math.abs(rev.triggerPrice - rev.sl) * rev.lot * valPerLotPt).toFixed(2)),
+              score: 60,
+              probability: 60,
+              atr14: Number(pos.atr14 || 0),
+              atrM1AtEntry: Number(pos.atrM1AtEntry || 0),
+              spreadAtEntry: Number(brokerCap?.spread || 0),
+              htfTrendM5: pos.htfTrendM5 || 'SIDEWAY',
+              mfePoints: 0,
+              maePoints: 0,
+              slTrailCount: 0,
+              zoneStatus: 'SL_ZONE_RECOVERY',
+              strategyPrinciple: `SL_ZONE_RECOVERY (${rev.pendingType}) • เป้าคืนทุน $${afterRec.accumulatedLossUsd.toFixed(2)}`,
+              reasons: [`เปิดไม้สวนอัตโนมัติที่โซน SL (${rev.pendingType} @ ${rev.triggerPrice}) เพื่อเก็บยอดขาดทุนสะสม $${afterRec.accumulatedLossUsd.toFixed(2)}`],
+              trailingActivated: false,
+              breakEvenActivated: false,
+              isRecoveryOrder: true,
+              slReversePending: nextRevSetup.ok ? {
+                ticket: null,
+                pendingType: nextRevSetup.pendingType,
+                side: nextRevSetup.reverseSide,
+                triggerPrice: nextRevSetup.triggerPrice,
+                sl: nextRevSetup.reverseSl,
+                lot: nextRevSetup.lot
+              } : null,
+              openedAt: new Date(nowMs).toISOString()
+            });
+            this.pushActivity('RECOVERY_OPEN', marketId, `เปิดไม้สวน ${rev.pendingType} ${rev.lot} lot @ ${rev.triggerPrice} (เป้าคืนทุน $${afterRec.accumulatedLossUsd.toFixed(2)}, รอบ ${afterRec.attempts + 1}/${SL_RECOVERY_CONFIG.maxAttempts})`);
+          }
           continue;
         }
       }
@@ -5883,6 +6000,7 @@ class AutoTradingEngine {
       sessionContext,
       marketNews,
       htfTrend,
+      recovery: this.ledger.recoveryLedger?.[marketId] || null,
       aiAnalysis: aiData,
       aiTtlSec,
       reasons,
@@ -5998,6 +6116,56 @@ class AutoTradingEngine {
       brokerSymbol = res.symbol || marketId;
     }
 
+    // วาง Pending Order สวนทางตรงโซน SL (SELL_STOP สำหรับ BUY / BUY_STOP สำหรับ SELL) เพื่อเก็บยอดคืนทุนทันทีหากโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    let slReversePending = null;
+    const recStatusNow = this.ledger.recoveryLedger?.[marketId];
+    if (SL_RECOVERY_CONFIG.enabled && sl > 0 && !recStatusNow?.capped) {
+      const revSetup = computeSlZoneReverseSetup({
+        side,
+        stopLoss: sl,
+        lot,
+        marketId,
+        brokerCap,
+        slSettings,
+        decimals: spec.decimals,
+        atrM1: atr14
+      });
+      if (revSetup.ok) {
+        if (isMt5) {
+          const pRes = await sendMt5PendingOrder({
+            symbol: marketId,
+            side: revSetup.reverseSide,
+            orderType: revSetup.pendingType,
+            price: revSetup.triggerPrice,
+            lot: revSetup.lot,
+            sl: revSetup.reverseSl,
+            tp: 0,
+            comment: 'Telmenty SL-Reverse',
+            ...(mt5Auth || {})
+          }).catch(() => ({ ok: false }));
+          if (pRes?.ok) {
+            slReversePending = {
+              ticket: pRes.ticket || null,
+              pendingType: revSetup.pendingType,
+              side: revSetup.reverseSide,
+              triggerPrice: revSetup.triggerPrice,
+              sl: revSetup.reverseSl,
+              lot: revSetup.lot
+            };
+          }
+        } else {
+          slReversePending = {
+            ticket: null,
+            pendingType: revSetup.pendingType,
+            side: revSetup.reverseSide,
+            triggerPrice: revSetup.triggerPrice,
+            sl: revSetup.reverseSl,
+            lot: revSetup.lot
+          };
+        }
+      }
+    }
+
     const valuePerLotPerPoint = getValuePerLotPerPoint(marketId);
     this.ledger.openPositions.push({
       id: `pos_${marketId}_m1eb_${nowMs}`,
@@ -6029,6 +6197,8 @@ class AutoTradingEngine {
       reasons,
       trailingActivated: false,
       breakEvenActivated: false,
+      isRecoveryOrder: false,
+      slReversePending,
       openedAt: new Date(nowMs).toISOString()
     });
     // มาร์ก Setup นี้ว่าเทรดไปแล้ว เพื่อไม่ยิงซ้ำบนชุด 2 แท่งเดิม
@@ -8794,7 +8964,110 @@ function formatBacktestToCsv(report = {}) {
   return '\uFEFF' + lines.join('\r\n');
 }
 
+/**
+ * ระบบ SL-Zone Stop-Reverse & Per-Market Loss Recovery Ledger (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-19]
+ * - วาง SELL_STOP ที่โซน SL ของไม้ BUY (และ BUY_STOP ที่โซน SL ของไม้ SELL) เพื่อเปิดไม้สวนทันทีเมื่อโดน SL
+ * - สะสมยอดขาดทุนเฉพาะตลาดนั้นๆ จนกว่าไม้สวนจะได้เงินคืนครบ (รวม spreadBufferUsd) แล้วปิดทันทีเพื่อกันทุน
+ * - Safety Cap: จำกัดสูงสุด 3 รอบต่อรอบขาดทุน และใช้ Lot 1.0x เพื่อป้องกันพอร์ตแตก
+ */
+const SL_RECOVERY_CONFIG = Object.freeze({
+  enabled: true,
+  maxAttempts: 3,
+  lotMultiplier: 1.0,
+  spreadBufferUsd: 0.20
+});
+
+function computeSlZoneReverseSetup({ side, stopLoss, lot = 0.01, marketId = 'XAUUSD', brokerCap = null, slSettings = null, decimals = 2, atrM1 = 0 } = {}) {
+  const slPx = Number(stopLoss || 0);
+  if (!(slPx > 0)) return { ok: false, reason: 'INVALID_SL' };
+  const isBuy = String(side || '').toUpperCase() === 'BUY';
+  const reverseSide = isBuy ? 'SELL' : 'BUY';
+  const pendingType = isBuy ? 'SELL_STOP' : 'BUY_STOP';
+  const revLot = Number(Math.max(0.01, Number(lot || 0.01) * SL_RECOVERY_CONFIG.lotMultiplier).toFixed(2));
+  const revSlObj = resolveM1InitialSl({
+    marketId,
+    side: reverseSide,
+    entryPrice: slPx,
+    brokerCap,
+    slSettings,
+    decimals,
+    atrM1
+  });
+  return {
+    ok: true,
+    reverseSide,
+    pendingType,
+    triggerPrice: Number(slPx.toFixed(decimals)),
+    reverseSl: Number(revSlObj?.stopLoss || 0),
+    lot: revLot
+  };
+}
+
+function updateRecoveryLedgerOnClose(ledgerMap, { marketId, pnlUsd = 0, closeReason = '', isRecoveryOrder = false, side = 'BUY', lot = 0.01, stopLoss = 0 } = {}) {
+  if (!ledgerMap || typeof ledgerMap !== 'object' || !marketId) return null;
+  const prev = ledgerMap[marketId] || {
+    accumulatedLossUsd: 0,
+    attempts: 0,
+    active: false,
+    capped: false,
+    lastSide: side,
+    lastLot: lot,
+    lastSl: stopLoss,
+    updatedAt: null
+  };
+  const pnl = Number(pnlUsd || 0);
+  const nowIso = new Date().toISOString();
+  if (pnl < 0) {
+    const acc = Number((Number(prev.accumulatedLossUsd || 0) + Math.abs(pnl)).toFixed(2));
+    const attempts = isRecoveryOrder ? (Number(prev.attempts || 0) + 1) : Number(prev.attempts || 0);
+    const capped = attempts >= SL_RECOVERY_CONFIG.maxAttempts;
+    ledgerMap[marketId] = {
+      accumulatedLossUsd: acc,
+      attempts,
+      active: acc > 0 && !capped,
+      capped,
+      lastSide: side,
+      lastLot: Number(lot || 0.01),
+      lastSl: Number(stopLoss || 0),
+      updatedAt: nowIso
+    };
+  } else {
+    const prevAcc = Number(prev.accumulatedLossUsd || 0);
+    const remaining = closeReason === 'RECOVERY_BREAKEVEN_CLOSE'
+      ? 0
+      : Math.max(0, Number((prevAcc - pnl).toFixed(2)));
+    ledgerMap[marketId] = {
+      accumulatedLossUsd: remaining,
+      attempts: remaining <= 0 ? 0 : Number(prev.attempts || 0),
+      active: remaining > 0 && !prev.capped,
+      capped: remaining <= 0 ? false : Boolean(prev.capped),
+      lastSide: side,
+      lastLot: Number(lot || 0.01),
+      lastSl: Number(stopLoss || 0),
+      updatedAt: nowIso
+    };
+  }
+  return ledgerMap[marketId];
+}
+
+function evaluateRecoveryBreakevenClose({ pos, floatingPnlUsd = 0, recoveryState = null } = {}) {
+  const acc = Number(recoveryState?.accumulatedLossUsd || 0);
+  if (!(acc > 0)) return { shouldClose: false, targetUsd: 0, floatingPnlUsd: Number(floatingPnlUsd || 0) };
+  const targetUsd = Number((acc + SL_RECOVERY_CONFIG.spreadBufferUsd).toFixed(2));
+  const curPnl = Number(floatingPnlUsd || 0);
+  return {
+    shouldClose: curPnl >= targetUsd,
+    targetUsd,
+    floatingPnlUsd: curPnl,
+    reason: curPnl >= targetUsd ? 'RECOVERY_BREAKEVEN_CLOSE' : 'HOLD_RECOVERY'
+  };
+}
+
 module.exports = {
+  SL_RECOVERY_CONFIG,
+  computeSlZoneReverseSetup,
+  updateRecoveryLedgerOnClose,
+  evaluateRecoveryBreakevenClose,
   M5_ONLY_TIMEFRAME,
   TRADING_PLANS,
   TRADING_MARKETS,

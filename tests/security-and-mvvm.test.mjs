@@ -7544,3 +7544,79 @@ test('Anti-Auto-Logout Hardening & M1 HTF 4H/1H/1D Trend Alignment (v2.184.0)', 
   assert.doesNotMatch(cloudSrc, /\(st === 401 \|\| st === 403\) && !code/);
   assert.match(mainSrc, /powerMonitor\.on\('resume'/);
 });
+
+test('v2.185.0 HTF fallback uses aggregateM1ToTimeframeCandles and SL-Zone Stop-Reverse Recovery Ledger works per market', async () => {
+  const te = require(path.join(ROOT, 'electron', 'tradingEngine.cjs'));
+  const {
+    AutoTradingEngine,
+    SL_RECOVERY_CONFIG,
+    computeSlZoneReverseSetup,
+    updateRecoveryLedgerOnClose,
+    evaluateRecoveryBreakevenClose
+  } = te;
+
+  // 1) getOrRefreshHtfCandles fallback ต้องไม่ crash (แก้ ReferenceError: aggregateM1ToTimeframe is not defined)
+  const osMod = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'telmenty-v2185-'));
+  try {
+    const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    const baseTs = Date.now() - 100 * 60_000;
+    const m1Candles = Array.from({ length: 70 }, (_, i) => ({
+      time: baseTs + i * 60_000,
+      open: 3700 + i * 0.1,
+      high: 3701 + i * 0.1,
+      low: 3699.5 + i * 0.1,
+      close: 3700.5 + i * 0.1
+    }));
+    const htf = engine.getOrRefreshHtfCandles('XAUUSD', m1Candles, false, null);
+    assert.equal(htf.source, 'M1_AGG');
+    assert.ok(Array.isArray(htf.h4Candles) && htf.h4Candles.length >= 1);
+    assert.ok(Array.isArray(htf.h1Candles) && htf.h1Candles.length >= 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2) computeSlZoneReverseSetup: BUY -> SELL_STOP @ SL, SELL -> BUY_STOP @ SL
+  const revForBuy = computeSlZoneReverseSetup({ side: 'BUY', stopLoss: 3695.0, lot: 0.02, marketId: 'XAUUSD', decimals: 2, atrM1: 1.5 });
+  assert.equal(revForBuy.ok, true);
+  assert.equal(revForBuy.reverseSide, 'SELL');
+  assert.equal(revForBuy.pendingType, 'SELL_STOP');
+  assert.equal(revForBuy.triggerPrice, 3695.0);
+  assert.equal(revForBuy.lot, 0.02);
+
+  const revForSell = computeSlZoneReverseSetup({ side: 'SELL', stopLoss: 3705.0, lot: 0.01, marketId: 'XAUUSD', decimals: 2, atrM1: 1.5 });
+  assert.equal(revForSell.ok, true);
+  assert.equal(revForSell.reverseSide, 'BUY');
+  assert.equal(revForSell.pendingType, 'BUY_STOP');
+  assert.equal(revForSell.triggerPrice, 3705.0);
+
+  // 3) Per-Market Loss Recovery Ledger accumulation + Safety Cap + Breakeven reset
+  const ledgerMap = {};
+  updateRecoveryLedgerOnClose(ledgerMap, { marketId: 'XAUUSD', pnlUsd: -25.0, closeReason: 'MT5_SL_HIT', isRecoveryOrder: false, side: 'BUY', lot: 0.01 });
+  assert.equal(ledgerMap.XAUUSD.accumulatedLossUsd, 25.0);
+  assert.equal(ledgerMap.XAUUSD.active, true);
+  assert.equal(ledgerMap.XAUUSD.capped, false);
+
+  // ตลาดอื่นต้องแยกขาดไม่ปนกัน
+  assert.equal(ledgerMap.AUDUSD, undefined);
+
+  // ไม้สวนยังไม่ถึงเป้า -> ยังไม่ปิด; พอถึงเป้า (25.0 + 0.20 = 25.20) -> ปิดทันที
+  const holdChk = evaluateRecoveryBreakevenClose({ pos: {}, floatingPnlUsd: 20.0, recoveryState: ledgerMap.XAUUSD });
+  assert.equal(holdChk.shouldClose, false);
+  const closeChk = evaluateRecoveryBreakevenClose({ pos: {}, floatingPnlUsd: 25.25, recoveryState: ledgerMap.XAUUSD });
+  assert.equal(closeChk.shouldClose, true);
+  assert.equal(closeChk.reason, 'RECOVERY_BREAKEVEN_CLOSE');
+
+  // หากไม้สวนโดน SL ซ้ำจนครบ maxAttempts -> ติด Safety Cap
+  for (let i = 0; i < SL_RECOVERY_CONFIG.maxAttempts; i++) {
+    updateRecoveryLedgerOnClose(ledgerMap, { marketId: 'XAUUSD', pnlUsd: -10.0, closeReason: 'MT5_SL_HIT', isRecoveryOrder: true, side: 'SELL', lot: 0.01 });
+  }
+  assert.equal(ledgerMap.XAUUSD.capped, true);
+  assert.equal(ledgerMap.XAUUSD.active, false);
+
+  // เมื่อปิด Recovery Breakeven สำเร็จ -> ล้างยอดสะสมเป็น 0
+  updateRecoveryLedgerOnClose(ledgerMap, { marketId: 'XAUUSD', pnlUsd: 55.5, closeReason: 'RECOVERY_BREAKEVEN_CLOSE', isRecoveryOrder: true, side: 'BUY', lot: 0.01 });
+  assert.equal(ledgerMap.XAUUSD.accumulatedLossUsd, 0);
+  assert.equal(ledgerMap.XAUUSD.attempts, 0);
+  assert.equal(ledgerMap.XAUUSD.capped, false);
+});
