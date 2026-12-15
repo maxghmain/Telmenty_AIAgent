@@ -5745,6 +5745,8 @@ class AutoTradingEngine {
     }
 
     const slSettings = await this.loadOrderManagerSlSettings(marketId);
+    // คำนวณ ATR14 ล่วงหน้าก่อนลูปดูแลไม้เปิด เพื่อป้องกัน ReferenceError (TDZ) ตอนซิงค์ Stop Order สวนทาง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const atr14 = calcATR(candles.slice(-30), 14);
 
     // 0) ไม่ใช้ Pending Orders → ล้าง Pending ค้างของคู่นี้
     const pendHere = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId);
@@ -6023,7 +6025,6 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
-    const atr14 = calcATR(candles.slice(-30), 14);
     const closes = candles.slice(-60).map((c) => Number(c.close));
     const rsi14 = calcRSI(closes.slice(-30), 14);
     const ema20Now = closes.length >= 20 ? closes.slice(-20).reduce((a, b) => a + b, 0) / 20 : price;
