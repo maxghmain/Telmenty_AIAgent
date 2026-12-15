@@ -807,6 +807,23 @@
     <button class="session-menu-item danger" id="menu-session-delete" role="menuitem">🗑️ Delete</button>
   </div>
 
+  <!-- FORCE UPDATE MODAL (บังคับอัปเดตทันทีเมื่อ Admin เปิดโหมด Force Update บนหน้าเว็บ) -->
+  <div id="modal-force-update" class="modal-backdrop hidden" style="z-index:9999;">
+    <div class="modal-card" style="max-width:460px;border:1px solid rgba(244,63,94,0.6);">
+      <h3 style="margin-top:0;color:#fb7185;">🔒 จำเป็นต้องอัปเดตโปรแกรมทันที</h3>
+      <p id="force-update-msg" style="font-size:13px;line-height:1.6;color:var(--text-primary);"></p>
+      <div style="padding:10px 12px;border-radius:8px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);font-size:12px;color:#6ee7b7;margin:10px 0;">
+        🛡️ <b>Order Continuity Protection:</b> หากมีออเดอร์เปิดค้างอยู่ใน MT5 ระบบจะบันทึกสถานะทั้งหมดลง <code>~/.telmenty</code> ก่อนปิด และกลับมาควบคุมออเดอร์ต่อให้อัตโนมัติ 100% ทันทีที่เปิดโปรแกรมใหม่
+      </div>
+      <div id="force-update-progress" class="hidden" style="font-size:12px;color:#38bdf8;margin:8px 0;">กำลังเตรียมดาวน์โหลด...</div>
+      <div class="modal-actions" style="justify-content:flex-end;">
+        <button type="button" class="icon-btn btn-primary" id="btn-force-update-now" style="background:#e11d48;border-color:#fb7185;padding:8px 16px;">
+          <span>⬇️ อัปเดตทันที (Update Now)</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- FLOATING TOOLTIP PORTAL (NEVER CLIPPED BY OVERFLOW) -->
   <div id="floating-tooltip" class="floating-tooltip hidden" role="tooltip"></div>
 

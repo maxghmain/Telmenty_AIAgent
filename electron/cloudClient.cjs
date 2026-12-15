@@ -649,7 +649,8 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     const rel = res.release || null;
     if (!rel?.version) return { ok: true, hasUpdate: false, release: null };
     const hasUpdate = compareSemver(rel.version, currentVersion) > 0;
-    return { ok: true, hasUpdate, currentVersion, release: rel };
+    const forceUpdate = Boolean(rel.forceUpdate);
+    return { ok: true, hasUpdate, forceUpdate, currentVersion, release: rel };
   }
 
   /**

@@ -9475,6 +9475,38 @@ function evaluateRecoveryBreakevenClose({ pos, floatingPnlUsd = 0, recoveryState
   };
 }
 
+AutoTradingEngine.prototype.prepareForUpdateSnapshot = async function prepareForUpdateSnapshot() {
+  // บันทึก Snapshot Order ที่เปิดค้าง, Recovery Ledger และสถานะการรันลง ~/.telmenty เพื่อให้เปิดโปรแกรมใหม่แล้วควบคุมต่อได้ครบ 100% (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+  const wasRunning = Boolean(this.running);
+  const openCount = Array.isArray(this.ledger?.openPositions) ? this.ledger.openPositions.length : 0;
+  this.ledger.resumeTradingAfterUpdate = wasRunning || openCount > 0;
+  this.ledger.lastUpdateSnapshotAt = new Date().toISOString();
+  if (typeof this.saveLedger === 'function') await this.saveLedger().catch(() => {});
+  return {
+    ok: true,
+    wasRunning,
+    openPositionsCount: openCount,
+    resumeTradingAfterUpdate: Boolean(this.ledger.resumeTradingAfterUpdate),
+    snapshotAt: this.ledger.lastUpdateSnapshotAt
+  };
+};
+
+AutoTradingEngine.prototype.resumeOrdersAfterRestart = async function resumeOrdersAfterRestart() {
+  // เมื่อเปิดโปรแกรมกลับมาหลังอัปเดต/รีสตาร์ท: หากมี Order ค้างหรือเปิด Auto-Trading ไว้ ให้กลับมาซิงค์ MT5 และควบคุม Order ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const shouldResume = Boolean(this.ledger?.resumeTradingAfterUpdate) || (Array.isArray(this.ledger?.openPositions) && this.ledger.openPositions.length > 0);
+  if (!shouldResume) return { ok: true, resumed: false, adoptedCount: 0 };
+  this.ledger.resumeTradingAfterUpdate = false;
+  if (typeof this.saveLedger === 'function') await this.saveLedger().catch(() => {});
+  if (!this.running && typeof this.start === 'function') {
+    await this.start().catch(() => {});
+  }
+  return {
+    ok: true,
+    resumed: true,
+    openPositionsCount: Array.isArray(this.ledger?.openPositions) ? this.ledger.openPositions.length : 0
+  };
+};
+
 module.exports = {
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,

@@ -3522,6 +3522,34 @@ function initCloudAuthUi() {
           fileName: chk.release.fileName
         }).catch(() => null);
         if (!ins?.ok) showToast(ins?.error || 'อัปเดตไม่สำเร็จ');
+      } else if (chk.forceUpdate) {
+        // โหมดบังคับอัปเดตทันทีจากหน้าเว็บ Admin: แสดง Popup ล็อกหน้าจอและบันทึกสถานะ Order ก่อนอัปเดต (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+        const fModal = $('modal-force-update');
+        const fMsg = $('force-update-msg');
+        const fProg = $('force-update-progress');
+        const fBtn = $('btn-force-update-now');
+        if (fMsg) {
+          fMsg.textContent = `พบเวอร์ชันใหม่ v${chk.release.version} (ปัจจุบัน v${chk.currentVersion || '?'}) ซึ่งผู้ดูแลระบบกำหนดให้บังคับอัปเดตทันทีเพื่อความปลอดภัยและความถูกต้องของระบบเทรด`;
+        }
+        if (fBtn) {
+          fBtn.disabled = false;
+          fBtn.onclick = async () => {
+            fBtn.disabled = true;
+            if (fProg) {
+              fProg.classList.remove('hidden');
+              fProg.textContent = 'กำลังบันทึกสถานะออเดอร์และดาวน์โหลดแพทช์...';
+            }
+            const ins = await api.installAppUpdate?.({
+              downloadUrl: chk.release.downloadUrl,
+              fileName: chk.release.fileName
+            });
+            if (!ins?.ok) {
+              fBtn.disabled = false;
+              if (fProg) fProg.textContent = `ดาวน์โหลดไม่สำเร็จ: ${ins?.error || 'กรุณาลองใหม่'}`;
+            }
+          };
+        }
+        fModal?.classList.remove('hidden');
       } else {
         showToast(`🚀 มีแพทช์ใหม่ v${chk.release.version} พร้อมอัปเดต (คลิกไอคอน 🔄 มุมขวาบน)`);
       }
@@ -3531,9 +3559,20 @@ function initCloudAuthUi() {
   };
   api.onAppUpdateProgress?.((p) => {
     if (updateBtn && p?.pct) updateBtn.dataset.tip = `กำลังดาวน์โหลดอัปเดต ${p.pct}%`;
+    const fProg = $('force-update-progress');
+    if (fProg && p?.pct) {
+      fProg.classList.remove('hidden');
+      fProg.textContent = `กำลังดาวน์โหลดอัปเดต ${p.pct}% ...`;
+    }
   });
   updateBtn?.addEventListener('click', () => runAppUpdateCheck(true));
   setTimeout(() => runAppUpdateCheck(false), 3000);
+  // ตรวจเช็คโหมดบังคับอัปเดตระหว่างใช้งานโปรแกรมทุก 3 นาที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!window.__telmentyForceUpdatePoller) {
+    window.__telmentyForceUpdatePoller = setInterval(() => {
+      runAppUpdateCheck(false).catch(() => {});
+    }, 180_000);
+  }
 
   // Popup ยืนยันก่อนออกจากโปรแกรม + ตัวเลือกปิดไม้ทั้งหมด (9 ธ.ค. 2026 ผู้ใช้สั่ง)
   const exitModal = $('modal-confirm-exit');

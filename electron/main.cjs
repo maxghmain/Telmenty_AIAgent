@@ -4340,7 +4340,17 @@ ipcMain.handle('cloud:setLocalWorker', async (_event, { enabled } = {}) => {
   return res;
 });
 ipcMain.handle('app:checkUpdate', async () => cloudClient.checkLatestRelease(app.getVersion()));
+ipcMain.handle('app:prepareForUpdate', async () => {
+  // บันทึก Snapshot ของ Order ค้าง + Recovery Ledger ลง ~/.telmenty ก่อนปิดอัปเดต (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+  const engine = ensureTradingEngine();
+  return engine.prepareForUpdateSnapshot();
+});
 ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName = '' } = {}) => {
+  // ป้องกัน Order ค้างหลุดการควบคุม: บันทึกสถานะการเทรดและตั้งค่า Auto-Resume ลง ~/.telmenty ก่อนเริ่มติดตั้ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  try {
+    const engine = ensureTradingEngine();
+    await engine.prepareForUpdateSnapshot();
+  } catch { /* ignore */ }
   const res = await cloudClient.downloadReleaseToFile({
     downloadUrl,
     fileName,

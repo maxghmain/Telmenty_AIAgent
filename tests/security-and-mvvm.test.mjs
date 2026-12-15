@@ -7772,3 +7772,21 @@ test('v2.188.0 Backtest-Only Lot, Real Ask/Bid Entry & Dynamic USDJPY PnL', asyn
   const indexHtml = fs.readFileSync(path.resolve('src', 'index.html'), 'utf8');
   assert.ok(indexHtml.includes('id="trading-backtest-lot"'));
 });
+
+test('v2.189.0 Force Update Modal & Order Continuity Snapshot/Resume', async () => {
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const osMod = require('node:os');
+  const engine = new AutoTradingEngine({ dataDir: osMod.tmpdir(), executionMode: 'SIM' });
+  engine.ledger.openPositions = [
+    { id: 'MT5_777', mt5Ticket: 777, marketId: 'XAUUSD', side: 'BUY', lot: 0.05, entryPrice: 3670, stopLoss: 3668 }
+  ];
+  const snap = await engine.prepareForUpdateSnapshot();
+  assert.equal(snap.ok, true);
+  assert.equal(snap.openPositionsCount, 1);
+  assert.equal(snap.resumeTradingAfterUpdate, true);
+  assert.equal(engine.ledger.resumeTradingAfterUpdate, true);
+
+  const indexHtml = fs.readFileSync(path.resolve('src', 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('id="modal-force-update"'));
+  assert.ok(indexHtml.includes('id="btn-force-update-now"'));
+});
