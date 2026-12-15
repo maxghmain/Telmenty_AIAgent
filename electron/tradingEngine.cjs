@@ -6024,6 +6024,7 @@ class AutoTradingEngine {
         if (aiRes && aiRes.ok) {
           const doneAt = Date.now();
           this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + aiRefreshMs, ttlSec: Math.round(aiRefreshMs / 1000), data: aiRes };
+          this.saveSharedAiAnalysisCacheFile();
           if (this.ledger.latestAnalyses?.[marketId]) {
             this.ledger.latestAnalyses[marketId].aiAnalysis = aiRes;
             this.ledger.latestAnalyses[marketId].aiTtlSec = Math.round(aiRefreshMs / 1000);
@@ -6040,6 +6041,16 @@ class AutoTradingEngine {
     // 3) เข้า 1 ไม้ต่อคู่เงินเมื่อราคาเด้งผ่าน High (SELL) หรือ Low (BUY) ของแท่งก่อนหน้า
     const hasOwnPos = kept.some((p) => p.marketId === marketId);
     if (!isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
+    // ตรวจ AI Direction Veto Gate: หาก AI มั่นใจ >= 70% ว่าสวนทางกับสัญญาณ M1 ให้บล็อกไม้เพื่อลดโอกาสโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const aiVeto = evaluateAiDirectionVeto({ signal: m1Eval.signal, aiData, minConfidence: 70 });
+    if (aiVeto.blocked) {
+      analysisSnapshot.zoneStatus = 'M1_AI_VETO_BLOCK';
+      analysisSnapshot.signal = 'HOLD';
+      analysisSnapshot.confirmedSignal = 'HOLD';
+      analysisSnapshot.reasons = [...(analysisSnapshot.reasons || []), aiVeto.reasonTh];
+      this.ledger.latestAnalyses[marketId] = analysisSnapshot;
+      return;
+    }
     if (nowMs < Number(this.m1NoMoneyUntil[marketId] || 0)) return;
     if ((nowMs - Number(this.m1ErrAt[marketId] || 0)) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
 
@@ -6943,7 +6954,7 @@ class AutoTradingEngine {
         }
       }
 
-      // Sync + Auto-Adopt ออเดอร์จริงจาก MT5 เข้ามาใน this.ledger.openPositions เพื่อให้แสดงบน UI และให้ Trailing SL / Recovery คุมต่อได้ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // Sync + Auto-Adopt + Auto-Reconcile ออเดอร์จริงจาก MT5 เข้ามาใน this.ledger.openPositions เพื่อให้แสดงบน UI ตรงความจริง 100% (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       if (mt5PositionsSynced && Array.isArray(liveMt5Positions)) {
         const isCentAcc = this.ledger.accountCurrency === 'USC';
         const syncRes = syncLiveMt5PositionsToLedger({
@@ -6952,8 +6963,8 @@ class AutoTradingEngine {
           isCent: isCentAcc
         });
         this.ledger.openPositions = syncRes.openPositions;
-        if (syncRes.adoptedCount > 0) {
-          this.ledger.lastScanSummary = `Sync ออเดอร์จริงจาก MT5 เข้าพอร์ตแล้ว +${syncRes.adoptedCount} ไม้`;
+        if (syncRes.adoptedCount > 0 || syncRes.removedPositions.length > 0) {
+          this.ledger.lastScanSummary = `Sync MT5 พอร์ตจริง: +${syncRes.adoptedCount} เข้าพอร์ต / -${syncRes.removedPositions.length} ปิดแล้ว`;
           this.emitState();
         }
       }
@@ -8638,6 +8649,7 @@ class AutoTradingEngine {
       let mPnl = 0;
       let mRecoveryCloses = 0;
       let mHtfFiltered = 0;
+      let mAiVetoBlocked = 0;
       let cachedHtfBias = null;
       let cachedHtfIdx = -999;
       const startIdx = 3;
@@ -8846,6 +8858,18 @@ class AutoTradingEngine {
               mHtfFiltered += 1;
               continue;
             }
+            // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (จำลองความมั่นใจ AI จาก HTF Consensus + RSI) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const simAiSignal = cachedHtfBias?.allowedDirection === 'BUY' ? 'BUY' : (cachedHtfBias?.allowedDirection === 'SELL' ? 'SELL' : 'HOLD');
+            const simAiConf = cachedHtfBias?.aligned ? 78 : 50;
+            const btAiVeto = evaluateAiDirectionVeto({
+              signal: m1Eval.signal,
+              aiData: { aiSignal: simAiSignal, aiConfidence: simAiConf },
+              minConfidence: 70
+            });
+            if (btAiVeto.blocked) {
+              mAiVetoBlocked += 1;
+              continue;
+            }
             const initSl = resolveM1InitialSl({
               marketId: mId,
               side: m1Eval.signal,
@@ -8891,7 +8915,7 @@ class AutoTradingEngine {
         tickSourceInfo.tickCount = valid.length * 8;
       }
       tickSourceByMarket[mId] = tickSourceInfo;
-      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
     }
 
     const wins = closedTrades.filter((t) => t.pnlUsd >= 0).length;
@@ -8920,11 +8944,12 @@ class AutoTradingEngine {
 
     const totalRecoveryCloses = Object.values(perMarketStats).reduce((s, m) => s + Number(m.recoveryCloses || 0), 0);
     const totalHtfFiltered = Object.values(perMarketStats).reduce((s, m) => s + Number(m.htfFiltered || 0), 0);
+    const totalAiVetoBlocked = Object.values(perMarketStats).reduce((s, m) => s + Number(m.aiVetoBlocked || 0), 0);
 
     const summary = {
       ok: true,
       strategyMode: STRATEGY_MODE_M1_ENGULF_BOUNCE,
-      strategyVersion: 'v2.186.0 (HTF H4/H1/D1 + SL-Zone Recovery)',
+      strategyVersion: 'v2.187.0 (HTF H4/H1/D1 + AI Veto + SL-Zone Recovery)',
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
@@ -8947,6 +8972,7 @@ class AutoTradingEngine {
       maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
       recoveryCloses: totalRecoveryCloses,
       htfFiltered: totalHtfFiltered,
+      aiVetoBlocked: totalAiVetoBlocked,
       planUsage,
       perMarketStats,
       equityCurve: equityCurve.slice(-500),
@@ -8981,25 +9007,73 @@ function normalizeMt5SymbolToMarketId(symbol = '') {
 }
 
 /**
- * Sync และ Auto-Adopt ออเดอร์จริงจาก MT5 เข้าสู่ Local Ledger เพื่อให้ออเดอร์จริงขึ้นบน UI และให้ Trailing SL / Recovery คุมต่อได้ทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * ประเมิน AI Direction Veto Gate: หาก AI มั่นใจ >= minConfidence ว่าสวนทางกับสัญญาณ M1 ให้บล็อกไม้เพื่อลดโอกาสโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function evaluateAiDirectionVeto({ signal = 'HOLD', aiData = null, minConfidence = 70 } = {}) {
+  const sig = String(signal || 'HOLD').toUpperCase();
+  if (sig !== 'BUY' && sig !== 'SELL') return { blocked: false, aiAligned: false, reasonTh: '' };
+  const aiSig = String(aiData?.aiSignal || 'HOLD').toUpperCase();
+  const aiConf = Number(aiData?.aiConfidence || 0);
+  if ((aiSig === 'BUY' || aiSig === 'SELL') && aiConf >= minConfidence) {
+    if (aiSig !== sig) {
+      return {
+        blocked: true,
+        aiAligned: false,
+        reasonTh: `🤖 AI Veto บล็อกไม้ ${sig}: AI มั่นใจ ${aiConf}% ว่าควร ${aiSig}`
+      };
+    }
+    return { blocked: false, aiAligned: true, reasonTh: `🤖 AI เห็นตรงกัน (${aiSig} ${aiConf}%)` };
+  }
+  return { blocked: false, aiAligned: false, reasonTh: '' };
+}
+
+/**
+ * บันทึก Shared AI Analysis Cache ลงไฟล์ ~/.telmenty/ai-analysis-cache.json เพื่อใช้ร่วมกันและประหยัด Token [RULE-19] (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+AutoTradingEngine.prototype.saveSharedAiAnalysisCacheFile = function saveSharedAiAnalysisCacheFile() {
+  try {
+    const cacheDir = path.join(os.homedir(), '.telmenty');
+    if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+    const cachePath = path.join(cacheDir, 'ai-analysis-cache.json');
+    const payload = {
+      updatedAt: new Date().toISOString(),
+      ttlMs: 300_000,
+      entries: this.aiCache || {}
+    };
+    fs.writeFileSync(cachePath, JSON.stringify(payload, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Sync + Auto-Adopt + Closed-Position Auto-Reconcile ออเดอร์จริงจาก MT5 เข้าสู่ Local Ledger เพื่อให้ออเดอร์จริงตรงกับ UI 100% (15 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
 function syncLiveMt5PositionsToLedger({ openPositions = [], liveMt5Positions = [], isCent = false } = {}) {
-  const current = Array.isArray(openPositions) ? openPositions.map((p) => ({ ...p })) : [];
   const liveList = Array.isArray(liveMt5Positions) ? liveMt5Positions : [];
   const liveByTicket = new Map(liveList.map((mp) => [Number(mp.ticket), mp]));
   const existingTickets = new Set();
+  const kept = [];
+  const removedPositions = [];
   let adoptedCount = 0;
 
-  for (const pos of current) {
-    if (!pos?.mt5Ticket) continue;
-    const t = Number(pos.mt5Ticket);
-    existingTickets.add(t);
-    const mp = liveByTicket.get(t);
-    if (mp) {
+  for (const rawPos of (Array.isArray(openPositions) ? openPositions : [])) {
+    const pos = { ...rawPos };
+    if (pos?.mt5Ticket) {
+      const t = Number(pos.mt5Ticket);
+      const mp = liveByTicket.get(t);
+      if (!mp) {
+        // ออเดอร์นี้ถูกปิดไปแล้วใน MT5 (ปิดมือหรือโดน SL/TP) -> ตัดออกจาก openPositions อัตโนมัติไม่ให้ค้างบน UI
+        removedPositions.push(pos);
+        continue;
+      }
+      existingTickets.add(t);
       if (Number.isFinite(Number(mp.profit))) pos.mt5Profit = Number(mp.profit);
       if (Number(mp.sl) > 0) pos.stopLoss = Number(mp.sl);
       if (Number(mp.tp) > 0) pos.takeProfit = Number(mp.tp);
     }
+    kept.push(pos);
   }
 
   for (const mp of liveList) {
@@ -9011,7 +9085,7 @@ function syncLiveMt5PositionsToLedger({ openPositions = [], liveMt5Positions = [
     const entryPrice = Number(mp.priceOpen || 0);
     const sl = Number(mp.sl || 0);
     const tp = Number(mp.tp || 0);
-    current.push({
+    kept.push({
       id: `MT5_${ticket}`,
       mt5Ticket: ticket,
       mt5Symbol: String(mp.symbol || marketId),
@@ -9035,7 +9109,7 @@ function syncLiveMt5PositionsToLedger({ openPositions = [], liveMt5Positions = [
     adoptedCount += 1;
   }
 
-  return { openPositions: current, adoptedCount };
+  return { openPositions: kept, adoptedCount, removedPositions };
 }
 
 function escapeBtHtml(str) {
@@ -9224,6 +9298,7 @@ function formatBacktestToHtml(report = {}) {
       <div class="kpi"><div class="l"><span class="lang-th">จำนวนไม้ทั้งหมด</span><span class="lang-en">Total Trades</span></div><div class="v">${Number(report.totalTrades || 0)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">ปิดเอาทุนคืน (Recovery)</span><span class="lang-en">Recovery Closes</span></div><div class="v" style="color:#c084fc;">${Number(report.recoveryCloses || 0)}</div></div>
       <div class="kpi"><div class="l"><span class="lang-th">กรองสวนเทรนด์ (HTF)</span><span class="lang-en">HTF Filtered</span></div><div class="v">${Number(report.htfFiltered || 0)}</div></div>
+      <div class="kpi"><div class="l"><span class="lang-th">AI Veto บล็อกสวนทาง</span><span class="lang-en">AI Veto Blocked</span></div><div class="v" style="color:#fb923c;">${Number(report.aiVetoBlocked || 0)}</div></div>
     </div>
     <section>
       <h3 style="margin-top:0;">Equity Curve ($${minB.toFixed(2)} – $${maxB.toFixed(2)})</h3>
@@ -9493,5 +9568,6 @@ module.exports = {
   formatBacktestToHtml,
   normalizeMt5SymbolToMarketId,
   syncLiveMt5PositionsToLedger,
+  evaluateAiDirectionVeto,
   buildBacktestMarketChartSvg
 };

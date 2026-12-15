@@ -7694,3 +7694,39 @@ test('v2.186.0 MT5 Live Position Auto-Adopt Sync & HTML Backtest SVG Chart Repor
   assert.ok(html.includes('HTF Filtered'));
   assert.ok(!html.includes('https://cdn'));
 });
+
+test('v2.187.0 AI Direction Veto Gate, Closed-Position Auto-Reconcile & HTML AI Veto KPI', () => {
+  const {
+    evaluateAiDirectionVeto,
+    syncLiveMt5PositionsToLedger,
+    formatBacktestToHtml
+  } = require('../electron/tradingEngine.cjs');
+
+  // 1) AI Veto บล็อกเมื่อ AI มั่นใจ >= 70% ว่าสวนทาง และปล่อยผ่านเมื่อเห็นตรงกันหรือความมั่นใจ < 70%
+  const vetoBlock = evaluateAiDirectionVeto({ signal: 'BUY', aiData: { aiSignal: 'SELL', aiConfidence: 78 }, minConfidence: 70 });
+  assert.equal(vetoBlock.blocked, true);
+  const vetoAlign = evaluateAiDirectionVeto({ signal: 'BUY', aiData: { aiSignal: 'BUY', aiConfidence: 82 }, minConfidence: 70 });
+  assert.equal(vetoAlign.blocked, false);
+  assert.equal(vetoAlign.aiAligned, true);
+  const vetoLow = evaluateAiDirectionVeto({ signal: 'SELL', aiData: { aiSignal: 'BUY', aiConfidence: 55 }, minConfidence: 70 });
+  assert.equal(vetoLow.blocked, false);
+
+  // 2) Closed-Position Auto-Reconcile: ออเดอร์ที่ปิดไปแล้วใน MT5 ต้องถูกตัดออกจาก openPositions ทันที
+  const res = syncLiveMt5PositionsToLedger({
+    openPositions: [
+      { id: 'MT5_9001', mt5Ticket: 9001, marketId: 'XAUUSD', side: 'BUY', lot: 0.01 },
+      { id: 'MT5_9002', mt5Ticket: 9002, marketId: 'USDJPY', side: 'SELL', lot: 0.01 }
+    ],
+    liveMt5Positions: [
+      { ticket: 9001, symbol: 'XAUUSDm', side: 'BUY', volume: 0.01, priceOpen: 3670, sl: 3668, tp: 0, profit: 3.5 }
+    ],
+    isCent: false
+  });
+  assert.equal(res.openPositions.length, 1);
+  assert.equal(res.removedPositions.length, 1);
+  assert.equal(res.removedPositions[0].mt5Ticket, 9002);
+
+  // 3) HTML Report แสดง AI Veto Blocked KPI
+  const html = formatBacktestToHtml({ aiVetoBlocked: 7, htfFiltered: 5, recoveryCloses: 2 });
+  assert.ok(html.includes('AI Veto Blocked'));
+});

@@ -2956,6 +2956,19 @@ async function init() {
   }
   api.onTradingStateUpdated?.((st) => scheduleTradingRender(st));
   api.getTradingState?.().then((st) => { if (st) renderTradingMonitor(st); }).catch(() => {});
+  // Live Auto-Refresh Heartbeat ทุก 2 วินาทีขณะเปิดหน้า Trading Studio เพื่อให้ราคา/ออเดอร์/AI อัปเดตตลอดเวลาโดยไม่ต้องกดรีโหลด (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!window.__telmentyLiveUiHeartbeat) {
+    let hbInFlight = false;
+    window.__telmentyLiveUiHeartbeat = setInterval(() => {
+      const modal = $('modal-trading');
+      if (!modal || modal.classList.contains('hidden') || hbInFlight) return;
+      hbInFlight = true;
+      Promise.resolve(api.getTradingState?.())
+        .then((st) => { if (st) scheduleTradingRender(st); })
+        .catch(() => {})
+        .finally(() => { hbInFlight = false; });
+    }, 2000);
+  }
   initCloudAuthUi();
 }
 
