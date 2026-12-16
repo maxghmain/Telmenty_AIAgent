@@ -1832,9 +1832,9 @@ function computeM1OrderManagerTrailingSl({ pos, marketId, livePrice = 0, brokerC
     shouldMove: true,
     newSl: roundedNewSl,
     oldSl,
-    ruleReason: ruleRes.reason, // 'BREAK_EVEN' | 'LOCK_PROFIT' | 'LOSS_TRAIL' | 'BREAK_EVEN_TOO_CLOSE_FALLBACK'
-    isBreakEven: ruleRes.reason === 'BREAK_EVEN' || ruleRes.reason === 'LOCK_PROFIT',
-    isLockProfit: ruleRes.reason === 'LOCK_PROFIT',
+    ruleReason: ruleRes.reason, // 'EARLY_BREAK_EVEN' | 'BREAK_EVEN' | 'PROGRESSIVE_LOCK' | 'LOCK_PROFIT' | 'LOSS_TRAIL' | 'BREAK_EVEN_TOO_CLOSE_FALLBACK'
+    isBreakEven: ruleRes.reason === 'EARLY_BREAK_EVEN' || ruleRes.reason === 'BREAK_EVEN' || ruleRes.reason === 'PROGRESSIVE_LOCK' || ruleRes.reason === 'LOCK_PROFIT',
+    isLockProfit: ruleRes.reason === 'PROGRESSIVE_LOCK' || ruleRes.reason === 'LOCK_PROFIT',
     refPrice: pos.side === 'BUY' ? bid : ask,
     settings: cfg
   };
@@ -6089,9 +6089,21 @@ class AutoTradingEngine {
         }
       }
 
-      // Peak-Profit Retrace Close (v2.199.0): หากไม้ทำกำไรสูงสุด (mfePoints) เกิน 1.5x trailDistance แล้วราคาถอยลงมาจากยอดสูงสุด >= 30% → ปิดเก็บกำไรทันทีไม่ปล่อยไหลเหลือ 10 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-      const peakArmDist = guardTrailDist * 1.5;
-      if (guardTrailDist > 0 && Number(pos.mfePoints || 0) >= peakArmDist && favDist > 0 && favDist <= Number(pos.mfePoints) * 0.70) {
+      // Peak-Profit Retrace Close (v2.199.0 / v2.207.0): ป้องกันกำไรหดหายครอบคลุมทั้ง 6 คู่เงินและทุกขนาด Lot (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // 1) เกณฑ์สัดส่วนคู่เงิน: mfePoints >= 0.80x trailDistance แล้วถอยลงมาเหลือ <= 65% ของยอด Peak
+      // 2) เกณฑ์ยอดเงิน USD: กำไรสูงสุดเคยแตะ >= $6.00 แล้วถอยลงมาเหลือ <= 60% ของยอด Peak (เช่น ขึ้น $12 ถอยแตะ $7.20 ปิดเก็บทันที)
+      const valPerLotPtPeak = getValuePerLotPerPoint(marketId);
+      const peakPnlUsd = Number((Number(pos.mfePoints || 0) * Number(pos.lot || 0.01) * valPerLotPtPeak).toFixed(2));
+      const curFavPnlUsd = Number((favDist * Number(pos.lot || 0.01) * valPerLotPtPeak).toFixed(2));
+      const peakArmDist = guardTrailDist * 0.80;
+      const hitDistPeakRetrace = guardTrailDist > 0
+        && Number(pos.mfePoints || 0) >= peakArmDist
+        && favDist > 0
+        && favDist <= Number(pos.mfePoints) * 0.65;
+      const hitUsdPeakRetrace = peakPnlUsd >= 6.0
+        && curFavPnlUsd > 0
+        && curFavPnlUsd <= peakPnlUsd * 0.60;
+      if (hitDistPeakRetrace || hitUsdPeakRetrace) {
         let peakClosedOk = true;
         if (isMt5 && pos.mt5Ticket) {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -6103,7 +6115,7 @@ class AutoTradingEngine {
           this.pushActivity(
             'PEAK_PROFIT_CLOSE',
             marketId,
-            `ปิดเก็บกำไร Peak Retrace (${pos.side} @ ${price}) หลังทำกำไรสูงสุด +${pos.mfePoints} แล้วถอยลงมาเหลือ +${Number(favDist.toFixed(spec.decimals))}`
+            `ปิดเก็บกำไร Peak Retrace (${pos.side} @ ${price}) หลังทำกำไรสูงสุด +${pos.mfePoints} (+$${peakPnlUsd}) แล้วถอยลงมาเหลือ +${Number(favDist.toFixed(spec.decimals))} (+$${curFavPnlUsd})`
           );
           continue;
         }
@@ -9087,10 +9099,17 @@ class AutoTradingEngine {
               && openPos.mfePoints >= btGuardTrigger
               && btFavDist <= btGuardFloor
               && btFavDist >= 0;
-            const btPeakRetraceHit = btTrailDist > 0
-              && openPos.mfePoints >= (btTrailDist * 1.5)
+            // Sync Peak-Profit Retrace Close ให้ตรง Live 100% (v2.207.0 [RULE-28]): ทั้งสัดส่วน 0.80x trailDistance (ถอยเหลือ 65%) และยอด USD >= $6 (ถอยเหลือ 60%)
+            const btPeakPnlUsd = Number((Number(openPos.mfePoints || 0) * Number(openPos.units || 0)).toFixed(2));
+            const btCurFavPnlUsd = Number((btFavDist * Number(openPos.units || 0)).toFixed(2));
+            const btDistPeakHit = btTrailDist > 0
+              && openPos.mfePoints >= (btTrailDist * 0.80)
               && btFavDist > 0
-              && btFavDist <= (openPos.mfePoints * 0.70);
+              && btFavDist <= (openPos.mfePoints * 0.65);
+            const btUsdPeakHit = btPeakPnlUsd >= 6.0
+              && btCurFavPnlUsd > 0
+              && btCurFavPnlUsd <= (btPeakPnlUsd * 0.60);
+            const btPeakRetraceHit = btDistPeakHit || btUsdPeakHit;
             if (btHardTpHit || btProfitProtectHit || btPeakRetraceHit) {
               // จำลอง Realistic Slippage (12%-48% ของ Spread จริง) เพื่อให้ยอดกำไร/ขาดทุนสะท้อนตลาดจริงไม่เป็นเลขกลมเป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
               const btSlip = calcBacktestSlippage(btSpread, idx + closedTrades.length);
@@ -10069,21 +10088,29 @@ function computeSlZoneReverseSetup({ side, stopLoss, lot = 0.01, marketId = 'XAU
   const isBuy = String(side || '').toUpperCase() === 'BUY';
   const reverseSide = isBuy ? 'SELL' : 'BUY';
   const pendingType = isBuy ? 'SELL_STOP' : 'BUY_STOP';
+  const cfg = normalizeOrderManagerSlSettings(slSettings || {}, marketId);
+  const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const spread = Math.max(0, Number(brokerCap?.spread || 0));
+  const pipSize = Math.max(Math.pow(10, -digits), Number(cfg.pipSize || Math.pow(10, -digits)));
+  // Breakout Confirmation Buffer (v2.207.0): ขยับ Stop Order ออกไปพ้นแนวรับ/แนวต้านของ SL เพื่อกันไส้เทียนกวาด SL แล้วกลับตัว (Fakeout/Sweep) ทั้ง 6 คู่เงิน (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const breakoutBuffer = Number(Math.max(Number(atrM1 || 0) * 0.35, spread * 2.5, pipSize * 5).toFixed(digits + 1));
+  const triggerPrice = Number((isBuy ? (slPx - breakoutBuffer) : (slPx + breakoutBuffer)).toFixed(digits));
   const revLot = Number(Math.max(0.01, Number(lot || 0.01) * SL_RECOVERY_CONFIG.lotMultiplier).toFixed(2));
   const revSlObj = resolveM1InitialSl({
     marketId,
     side: reverseSide,
-    entryPrice: slPx,
+    entryPrice: triggerPrice,
     brokerCap,
     slSettings,
-    decimals,
+    decimals: digits,
     atrM1
   });
   return {
     ok: true,
     reverseSide,
     pendingType,
-    triggerPrice: Number(slPx.toFixed(decimals)),
+    triggerPrice,
+    breakoutBuffer,
     reverseSl: Number(revSlObj?.stopLoss || 0),
     lot: revLot
   };
@@ -10129,16 +10156,6 @@ function evaluateSlZoneReverseSync({
     };
   }
 
-  const curPendingTrigger = Number(pos?.slReversePending?.triggerPrice || 0);
-  const minMoveStep = Math.max(Math.pow(10, -digits), pipSize * 0.5);
-  if (curPendingTrigger > 0 && Math.abs(slPx - curPendingTrigger) < minMoveStep) {
-    return {
-      action: 'KEEP_STOP',
-      reason: 'BELOW_MIN_STEP',
-      slippageBuffer
-    };
-  }
-
   const revSetup = computeSlZoneReverseSetup({
     side: pos.side,
     stopLoss: slPx,
@@ -10151,6 +10168,16 @@ function evaluateSlZoneReverseSync({
   });
   if (!revSetup.ok) {
     return { action: 'NONE', reason: revSetup.reason || 'REV_SETUP_FAILED', slippageBuffer };
+  }
+
+  const curPendingTrigger = Number(pos?.slReversePending?.triggerPrice || 0);
+  const minMoveStep = Math.max(Math.pow(10, -digits), pipSize * 0.5);
+  if (curPendingTrigger > 0 && Math.abs(revSetup.triggerPrice - curPendingTrigger) < minMoveStep) {
+    return {
+      action: 'KEEP_STOP',
+      reason: 'BELOW_MIN_STEP',
+      slippageBuffer
+    };
   }
   return {
     action: 'MOVE_STOP',

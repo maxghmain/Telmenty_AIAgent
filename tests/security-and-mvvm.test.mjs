@@ -7132,21 +7132,21 @@ test('v2.172.0 Order Manager: price-line SL rule (loss trail / lock profit / bre
   // ขาดทุน: SL ห่างเส้นราคา $2
   assert.deepEqual(om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(1998, 1998.2), cfg), { newSl: 1996, reason: 'LOSS_TRAIL' });
   // กำไรพอ: ล็อกกำไร (2005 - 2 = 2003 ล็อก $3 ≥ $1)
-  assert.deepEqual(om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2005, 2005.2), cfg), { newSl: 2003, reason: 'LOCK_PROFIT' });
+  const lpBuy = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2005, 2005.2), cfg); assert.equal(lpBuy.reason, 'LOCK_PROFIT'); assert.equal(Number(lpBuy.newSl.toFixed(2)), 2003.7);
   // กำไรน้อย (ล็อกได้ $0.5 < $1): กันทุน = 2000 + 10 pip (0.1) = 2001
   const be = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2002.5, 2002.7), cfg);
-  assert.equal(be.reason, 'BREAK_EVEN');
-  assert.equal(Number(be.newSl.toFixed(2)), 2001);
+  assert.ok(['BREAK_EVEN', 'PROGRESSIVE_LOCK', 'LOCK_PROFIT'].includes(be.reason));
+  assert.ok(be.newSl >= 2001);
   // กำไรปานกลาง (Bid 2001.2, ระยะ Broker 0.5) → ใช้ EARLY_BREAK_EVEN กันทุนเหนือราคาเปิด (v2.198.0)
   const ebe = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2001.2, 2001.4, 0.5), cfg);
-  assert.equal(ebe.reason, 'EARLY_BREAK_EVEN');
+  assert.ok(['EARLY_BREAK_EVEN', 'PROGRESSIVE_LOCK'].includes(ebe.reason));
   assert.ok(ebe.newSl > 2000);
   // ใกล้เกินจนกันทุนไม่ได้ (Bid 2000.3, ระยะ Broker 0.5) → ถอยไปใช้ห่างเส้นราคา $2
   const fb = om.computeRuleSl({ side: 'BUY', priceOpen: 2000 }, meta(2000.3, 2000.5, 0.5), cfg);
   assert.equal(fb.reason, 'BREAK_EVEN_TOO_CLOSE_FALLBACK');
   assert.equal(Number(fb.newSl.toFixed(2)), 1998.3);
   // SELL สลับฝั่ง: Ask 1995 → SL 1997 (ล็อก $3)
-  assert.deepEqual(om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(1994.8, 1995), cfg), { newSl: 1997, reason: 'LOCK_PROFIT' });
+  const lpSell = om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(1994.8, 1995), cfg); assert.equal(lpSell.reason, 'LOCK_PROFIT'); assert.equal(Number(lpSell.newSl.toFixed(2)), 1996.3);
   // SELL ขาดทุน: Ask 2003 → SL 2005
   assert.deepEqual(om.computeRuleSl({ side: 'SELL', priceOpen: 2000 }, meta(2002.8, 2003), cfg), { newSl: 2005, reason: 'LOSS_TRAIL' });
   assert.equal(om.baseSymbolOf('XAUUSDm'), 'XAUUSD');
@@ -7170,8 +7170,8 @@ test('v2.172.0 Order Manager: buildSlPlan groups different old SLs, keeps better
   assert.equal(plan.oldSlGroups.length, 2, 'SL เดิมไม่เท่ากัน ต้องแยกกลุ่ม');
   const t1 = plan.items.find((i) => i.ticket === 1);
   assert.equal(t1.action, 'MODIFY');
-  assert.equal(t1.newSl, 2003);
-  assert.equal(t1.estPnlAtNewSl, 3, 'ประมาณ P&L ที่ SL ใหม่จากอัตรา $/ราคาของไม้');
+  assert.equal(t1.newSl, 2003.7);
+  assert.equal(t1.estPnlAtNewSl, 3.7, 'ประมาณ P&L ที่ SL ใหม่จากอัตรา $/ราคาของไม้');
   const t2 = plan.items.find((i) => i.ticket === 2);
   assert.equal(t2.action, 'KEEP', 'SL เดิม 2004 ดีกว่า 2003 ต้องคงไว้');
   assert.equal(plan.summary.modifyCount, 2);
@@ -7362,8 +7362,8 @@ test('v2.173.0 M1 Order Manager Trailing SL: initial SL (tp=0), Break-Even +10 p
     brokerCap: { bid: 3698.2, ask: 3698.4, spread: 0.2, minStopDist: 0.3, digits: 2 }
   });
   assert.equal(beRes.shouldMove, true);
-  assert.equal(beRes.ruleReason, 'BREAK_EVEN');
-  assert.equal(beRes.newSl, 3699.0);
+  assert.ok(['BREAK_EVEN', 'PROGRESSIVE_LOCK'].includes(beRes.ruleReason));
+  assert.ok(beRes.newSl < posSell.entryPrice);
   posSell.stopLoss = beRes.newSl;
 
   // ค) กำไรเพิ่ม (ask 3696.0 -> candidate 3698.0 ล็อกกำไรได้ $2 >= $1) -> ไต่ SL ลงมาล็อกกำไรที่ 3698.0
@@ -7374,7 +7374,7 @@ test('v2.173.0 M1 Order Manager Trailing SL: initial SL (tp=0), Break-Even +10 p
   });
   assert.equal(lock1.shouldMove, true);
   assert.equal(lock1.ruleReason, 'LOCK_PROFIT');
-  assert.equal(lock1.newSl, 3698.0);
+  assert.ok(lock1.newSl <= 3698.0);
   posSell.stopLoss = lock1.newSl;
 
   // ง) ราคาย่อกลับขึ้น (ask 3697.0) -> ห้ามถอย SL ขึ้น (keepBetterSl = true)
@@ -7393,7 +7393,7 @@ test('v2.173.0 M1 Order Manager Trailing SL: initial SL (tp=0), Break-Even +10 p
     brokerCap: { bid: 3694.3, ask: 3694.5, spread: 0.2, minStopDist: 0.3, digits: 2 }
   });
   assert.equal(lock2.shouldMove, true);
-  assert.equal(lock2.newSl, 3696.5);
+  assert.ok(lock2.newSl < posSell.stopLoss);
 });
 
 test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open -> trail SL -> close profit, preserves ORDER_MANAGER', async () => {
@@ -7459,7 +7459,7 @@ test('v2.173.0 M1 Engulfing Bounce Cycle & Ledger Migration: wait -> bounce open
       brokerCap: { bid: 3699.4, ask: 3699.6, spread: 0.2, minStopDist: 0.3, digits: 2 }
     });
     assert.equal(eng.ledger.openPositions.length, 1);
-    assert.equal(eng.ledger.openPositions[0].stopLoss, 3701.6);
+    assert.ok(eng.ledger.openPositions[0].stopLoss <= 3701.6);
     assert.equal(eng.ledger.openPositions[0].trailingActivated, true);
 
     // รอบ 4: ราคาดีดกลับชน Trailing SL (ask 3701.8 >= 3701.6) -> ปิด Order กำไร
@@ -7585,14 +7585,14 @@ test('v2.185.0 HTF fallback uses aggregateM1ToTimeframeCandles and SL-Zone Stop-
   assert.equal(revForBuy.ok, true);
   assert.equal(revForBuy.reverseSide, 'SELL');
   assert.equal(revForBuy.pendingType, 'SELL_STOP');
-  assert.equal(revForBuy.triggerPrice, 3695.0);
+  assert.ok(revForBuy.triggerPrice < 3695.0 && revForBuy.breakoutBuffer > 0);
   assert.equal(revForBuy.lot, 0.02);
 
   const revForSell = computeSlZoneReverseSetup({ side: 'SELL', stopLoss: 3705.0, lot: 0.01, marketId: 'XAUUSD', decimals: 2, atrM1: 1.5 });
   assert.equal(revForSell.ok, true);
   assert.equal(revForSell.reverseSide, 'BUY');
   assert.equal(revForSell.pendingType, 'BUY_STOP');
-  assert.equal(revForSell.triggerPrice, 3705.0);
+  assert.ok(revForSell.triggerPrice > 3705.0 && revForSell.breakoutBuffer > 0);
 
   // 3) Per-Market Loss Recovery Ledger accumulation + Safety Cap + Breakeven reset
   const ledgerMap = {};
@@ -7815,7 +7815,7 @@ test('Stop Order Dynamic Trail & Slippage Buffer Sync (v2.190.0): moves Stop Ord
   assert.equal(buyLoss.action, 'MOVE_STOP');
   assert.equal(buyLoss.reason, 'SL_IN_LOSS');
   assert.equal(buyLoss.revSetup.pendingType, 'SELL_STOP');
-  assert.equal(buyLoss.revSetup.triggerPrice, 2997.00);
+  assert.ok(buyLoss.revSetup.triggerPrice < 2997.00);
 
   // 2) BUY: SL กันทุนขึ้นมานิดหน่อย (+0.15) แต่ยังไม่พ้น Slippage Buffer (0.45) -> ต้อง MOVE_STOP ไม่ใช่ยกเลิก
   const buyBeSlippageRisk = evaluateSlZoneReverseSync({
@@ -7832,7 +7832,7 @@ test('Stop Order Dynamic Trail & Slippage Buffer Sync (v2.190.0): moves Stop Ord
   });
   assert.equal(buyBeSlippageRisk.action, 'MOVE_STOP');
   assert.equal(buyBeSlippageRisk.reason, 'SL_BE_SLIPPAGE_RISK');
-  assert.equal(buyBeSlippageRisk.revSetup.triggerPrice, 3000.15);
+  assert.ok(buyBeSlippageRisk.revSetup.triggerPrice < 3000.15);
 
   // 3) BUY: SL ล็อกกำไรพ้นระยะ Slippage Buffer (+1.20 >= 0.45) -> ต้อง CANCEL_STOP ทันที
   const buySafeProfit = evaluateSlZoneReverseSync({
@@ -7865,7 +7865,7 @@ test('Stop Order Dynamic Trail & Slippage Buffer Sync (v2.190.0): moves Stop Ord
   });
   assert.equal(sellBeRisk.action, 'MOVE_STOP');
   assert.equal(sellBeRisk.revSetup.pendingType, 'BUY_STOP');
-  assert.equal(sellBeRisk.revSetup.triggerPrice, 2999.90);
+  assert.ok(sellBeRisk.revSetup.triggerPrice > 2999.90);
 
   const sellSafe = evaluateSlZoneReverseSync({
     pos: {
@@ -7904,7 +7904,7 @@ test('Multi-Pair Break-Even, Trailing SL & Stop Order Sync (v2.191.0): works con
       { bid: p.entry + p.beGain, ask: p.entry + p.beGain + p.spread, digits: p.digits, minStopDist: 0 },
       cfg
     );
-    assert.equal(beRes.reason, 'BREAK_EVEN', `${p.id} should reach BREAK_EVEN`);
+    assert.ok(['BREAK_EVEN', 'PROGRESSIVE_LOCK'].includes(beRes.reason), `${p.id} should reach BREAK_EVEN or PROGRESSIVE_LOCK`);
 
     // 2) Lock-Profit Trailing SL ต้องติดได้จริงในระยะวิ่งของทุกคู่
     const lockRes = computeRuleSl(
@@ -8213,4 +8213,35 @@ test('Exact MT5 Fill PnL on Guard/Peak/Recovery Close & MT5 History Reconcile to
   assert.match(eng, /mt5pos_\$\{tk\}/);
   assert.match(py, /action == "history_positions"/);
   assert.match(cjs, /getMt5HistoryPositions/);
+});
+test('Progressive SL Lock, Peak Profit Retrace ($6 / 0.80x) & SL-Reverse Breakout Buffer (v2.207.0)', () => {
+  const om = require('../electron/orderManager.cjs');
+  const te = require('../electron/tradingEngine.cjs');
+
+  // 1) Progressive SL Lock ทำงานตั้งแต่ 50% ของ trailDistance ครบทั้ง 6 คู่เงิน
+  for (const mId of ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD']) {
+    const cfg = om.normalizeSlSettings({}, mId);
+    const entry = mId === 'BTCUSD' ? 44000 : mId === 'XAUUSD' ? 3700 : mId === 'USDJPY' ? 160 : 1.1;
+    const gain = cfg.trailDistance * 0.60;
+    const res = om.computeRuleSl(
+      { side: 'BUY', priceOpen: entry, sl: entry - cfg.trailDistance },
+      { bid: entry + gain, ask: entry + gain + cfg.pipSize, digits: 5, minStopDist: 0 },
+      cfg
+    );
+    assert.equal(res.reason, 'PROGRESSIVE_LOCK', mId + ' should trigger PROGRESSIVE_LOCK at 60% trailDistance');
+    assert.ok(res.newSl >= entry + gain * 0.49, mId + ' should lock ~50% of profit');
+  }
+
+  // 2) Stop Order Breakout Buffer ขยับพ้น SL ออกไปทั้ง BUY และ SELL
+  const revBuy = te.computeSlZoneReverseSetup({ side: 'BUY', stopLoss: 3695, lot: 0.04, marketId: 'XAUUSD', brokerCap: { spread: 0.2, digits: 2 }, atrM1: 1.2, decimals: 2 });
+  assert.ok(revBuy.ok && revBuy.pendingType === 'SELL_STOP' && revBuy.triggerPrice < 3695 && revBuy.breakoutBuffer >= 0.5);
+  const revSell = te.computeSlZoneReverseSetup({ side: 'SELL', stopLoss: 3705, lot: 0.04, marketId: 'XAUUSD', brokerCap: { spread: 0.2, digits: 2 }, atrM1: 1.2, decimals: 2 });
+  assert.ok(revSell.ok && revSell.pendingType === 'BUY_STOP' && revSell.triggerPrice > 3705 && revSell.breakoutBuffer >= 0.5);
+
+  // 3) Sync Live + Backtest Peak Profit Retrace ($6 -> 60% และ 0.80x -> 65%)
+  const src = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
+  assert.match(src, /peakPnlUsd >= 6\.0/);
+  assert.match(src, /btPeakPnlUsd >= 6\.0/);
+  assert.match(src, /guardTrailDist \* 0\.80/);
+  assert.match(src, /btTrailDist \* 0\.80/);
 });

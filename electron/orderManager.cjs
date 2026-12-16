@@ -99,28 +99,47 @@ function computeRuleSl(pos, meta, settings) {
   const ref = Number(isBuy ? meta.bid : meta.ask);
   const open = Number(pos.priceOpen);
   const minStop = Math.max(0, Number(meta.minStopDist || 0));
+  const spread = Math.max(0, Number(meta.ask || 0) - Number(meta.bid || 0));
   if (!(ref > 0) || !(open > 0)) return { error: 'ไม่มีราคาตลาดล่าสุด (NO_TICK)' };
 
   const dir = isBuy ? 1 : -1;
   const profitDist = (ref - open) * dir; // ระยะกำไร (+) / ขาดทุน (-) ของไม้
-  const candidate = ref - dir * settings.trailDistance; // SL ห่างเส้นราคา $2
+  const candidate = ref - dir * settings.trailDistance; // SL ห่างเส้นราคาตาม trailDistance
 
   if (profitDist <= 0) {
     return { newSl: candidate, reason: 'LOSS_TRAIL' };
   }
+
+  // ขั้น Tight Trailing Lock (v2.207.0): เมื่อกำไร >= 125% ของ trailDistance ให้ไล่ตามกระชับขึ้นที่ 0.65x trailDistance หรืออย่างน้อยล็อก 50% ของกำไร (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (profitDist >= settings.trailDistance * 1.25) {
+    const tightLockDist = Math.max(profitDist * 0.50, profitDist - settings.trailDistance * 0.65);
+    const tightSl = open + dir * tightLockDist;
+    const tightValid = isBuy ? tightSl <= ref - minStop : tightSl >= ref + minStop;
+    if (tightValid) return { newSl: tightSl, reason: 'LOCK_PROFIT' };
+  }
+
   const lockDist = (candidate - open) * dir; // กำไรที่ล็อกได้ถ้าใช้ candidate
   if (lockDist >= settings.minLockProfit) {
     return { newSl: candidate, reason: 'LOCK_PROFIT' };
   }
+
+  // ขั้น Progressive Step-Lock (v2.207.0): รองรับทั้ง 6 คู่เงิน — เมื่อกำไร >= 50% ของ trailDistance ให้รีบขยับ SL ล็อก 50% ของกำไรปัจจุบันทันที ไม่ต้องรอถึง 150% (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (profitDist >= settings.trailDistance * 0.50) {
+    const progLockDist = Math.max(profitDist * 0.50, settings.pipSize, spread * 1.2);
+    const progSl = open + dir * progLockDist;
+    const progValid = isBuy ? progSl <= ref - minStop : progSl >= ref + minStop;
+    if (progValid) return { newSl: progSl, reason: 'PROGRESSIVE_LOCK' };
+  }
+
   const breakEven = open + dir * settings.breakEvenPips * settings.pipSize;
   // กันทุนได้เมื่อ SL ยังอยู่ฝั่งปลอดภัยของราคาตามระยะขั้นต่ำ Broker
   const beValid = isBuy ? breakEven <= ref - minStop : breakEven >= ref + minStop;
   if (beValid) return { newSl: breakEven, reason: 'BREAK_EVEN' };
 
-  // ขั้น Early Break-Even (กันทุนไว v2.198.0): หากกำไรพ้น 25% ของ trailDistance (เช่น ทอง $0.50) ให้รีบเลื่อน SL มากันทุนเหนือราคาเปิดทันที ไม่ปล่อยไหลกลับไปขาดทุน (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // ขั้น Early Break-Even (กันทุนไว v2.198.0 / v2.207.0): หากกำไรพ้น 25% ของ trailDistance ให้รีบเลื่อน SL มากันทุนเหนือราคาเปิด + เผื่อ Spread 1.2x ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const earlyBeTrigger = Math.max(settings.trailDistance * 0.25, minStop + settings.pipSize);
   if (profitDist >= earlyBeTrigger) {
-    const earlyBeSl = open + dir * Math.max(settings.pipSize, settings.trailDistance * 0.05);
+    const earlyBeSl = open + dir * Math.max(settings.pipSize, spread * 1.2, settings.trailDistance * 0.05);
     const earlyBeValid = isBuy ? earlyBeSl <= ref - minStop : earlyBeSl >= ref + minStop;
     if (earlyBeValid) return { newSl: earlyBeSl, reason: 'EARLY_BREAK_EVEN' };
   }
