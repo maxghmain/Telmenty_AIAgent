@@ -43,6 +43,20 @@ const BROKER_MT5_CATALOG = {
     installerFile: 'fbs5setup.exe',
     folderKeywords: ['fbs']
   },
+  iux: {
+    id: 'iux',
+    label: 'IUX Markets (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/iux.markets.limited/mt5/iuxmarkets5setup.exe',
+    installerFile: 'iuxmarkets5setup.exe',
+    folderKeywords: ['iux']
+  },
+  cxm: {
+    id: 'cxm',
+    label: 'CXM (Direct / Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['cxm', 'metatrader 5']
+  },
   global: {
     id: 'global',
     label: 'Global MT5 (Other Brokers)',
