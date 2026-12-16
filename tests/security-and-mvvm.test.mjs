@@ -8270,3 +8270,32 @@ test('Portable Python 3.12, Auto-Repair pip & 1-Click MT5 Setup Wizard Popup (v2
   assert.match(appSrc, /runMt5SetupWizard/);
   assert.match(appSrc, /checkMt5Prerequisites/);
 });
+
+test('Global Multi-Broker Normalizer (pipSize/tickSize/volumeStep), Official MT5 & High-Yield Default Markets (v2.209.0)', async () => {
+  const om = require('../electron/orderManager.cjs');
+  const te = require('../electron/tradingEngine.cjs');
+  const mt5Bridge = require('../electron/mt5Bridge.cjs');
+
+  // 1) Forex 5-digit vs 4-digit & JPY 3-digit vs 2-digit
+  assert.equal(om.resolveBrokerPipSize('EURUSD', { digits: 5, point: 0.00001 }), 0.0001);
+  assert.equal(om.resolveBrokerPipSize('EURUSD', { digits: 4, point: 0.0001 }), 0.0001);
+  assert.equal(om.resolveBrokerPipSize('USDJPY', { digits: 3, point: 0.001 }), 0.01);
+  assert.equal(om.resolveBrokerPipSize('USDJPY', { digits: 2, point: 0.01 }), 0.01);
+  assert.equal(om.resolveBrokerPipSize('XAUUSD', { digits: 3, point: 0.001 }), 0.1);
+  assert.equal(om.resolveBrokerPipSize('XAUUSD', { digits: 2, point: 0.01 }), 0.1);
+
+  // 2) alignPriceToTickSize (เช่น โบรกที่ tickSize = 0.05 หรือ 0.25)
+  assert.equal(om.alignPriceToTickSize(3700.13, 0.05, 2), 3700.15);
+  assert.equal(om.alignPriceToTickSize(84123.38, 0.25, 2), 84123.5);
+
+  // 3) alignLotToBrokerStep (รองรับ Standard/Micro/Cent ทุกโบรก)
+  assert.equal(om.alignLotToBrokerStep(0.17, { volumeMin: 0.1, volumeMax: 50, volumeStep: 0.1 }), 0.1);
+  assert.equal(om.alignLotToBrokerStep(0.003, { volumeMin: 0.01, volumeMax: 100, volumeStep: 0.01 }), 0.01);
+
+  // 4) Global Official MT5 Installer (ไม่ Fix Exness)
+  assert.match(mt5Bridge.GLOBAL_MT5_INSTALLER_URL, /metaquotes\.software\.corp\/mt5\/mt5setup\.exe/i);
+
+  // 5) Default enabledMarkets เฉพาะคู่เงินที่ทำกำไรคุ้มค่า (XAUUSD, BTCUSD)
+  assert.deepEqual([...te.DEFAULT_ENABLED_MARKETS], ['XAUUSD', 'BTCUSD']);
+  assert.deepEqual(te.normalizeEnabledMarkets(undefined), ['XAUUSD', 'BTCUSD']);
+});

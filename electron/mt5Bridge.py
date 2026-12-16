@@ -234,9 +234,13 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
 
 
 def _extract_broker_cap(sym_info: Any, tick: Any) -> Dict[str, Any]:
-    """คำนวณ Broker Cap (Stops Level, Freeze Level, Spread, Volume Step) เพื่อกัน Invalid Stops / ติด Cap (2 ธ.ค. ผู้ใช้สั่ง)"""
+    """คำนวณ Broker Cap (Stops Level, Freeze Level, Spread, Tick Size, Contract Size, Volume Step) รองรับทุก Broker ทั่วโลก (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     digits = int(getattr(sym_info, "digits", 2) or 2)
     point = float(getattr(sym_info, "point", 0.01) or 0.01)
+    tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
+    if tick_size <= 0:
+        tick_size = point
+    contract_size = float(getattr(sym_info, "trade_contract_size", 0.0) or 0.0)
     stops_pts = int(getattr(sym_info, "trade_stops_level", 0) or 0)
     freeze_pts = int(getattr(sym_info, "trade_freeze_level", 0) or 0)
     spread = max(0.0, float(tick.ask) - float(tick.bid)) if tick else 0.0
@@ -245,6 +249,8 @@ def _extract_broker_cap(sym_info: Any, tick: Any) -> Dict[str, Any]:
     return {
         "digits": digits,
         "point": point,
+        "tickSize": tick_size,
+        "contractSize": contract_size,
         "stopsLevelPts": stops_pts,
         "freezeLevelPts": freeze_pts,
         "bid": round(float(tick.bid), digits) if tick and float(tick.bid) > 0 else 0.0,

@@ -528,11 +528,11 @@
         <div class="inline-row" style="align-items:center; gap:10px; flex-wrap:wrap;">
           <h3 style="margin:0;">Auto-Trading Studio &amp; P&amp;L Monitor</h3>
           <span class="badge" id="badge-trading-engine-status">RUNNING</span>
-          <select id="trading-exec-mode-select" data-tip="เลือกโหมดส่งคำสั่ง: Paper (จำลอง) หรือ Exness MT5 Local (Python Bridge ไม่ต้องเปิด UI MT5)">
+          <select id="trading-exec-mode-select" data-tip="เลือกโหมดส่งคำสั่ง: Paper (จำลอง) หรือ MetaTrader 5 (รองรับทุก Broker ทั่วโลก)">
             <option value="PAPER">Paper Simulation</option>
-            <option value="MT5_LOCAL">Exness MT5 (Local Python)</option>
+            <option value="MT5_LOCAL">MetaTrader 5 (Global Multi-Broker)</option>
           </select>
-          <select id="trading-currency-select" data-tip="สกุลเงินบัญชี: USD หรือ USC (บัญชี Cent ของ Exness)">
+          <select id="trading-currency-select" data-tip="สกุลเงินบัญชี: USD หรือ USC (บัญชี Cent)">
             <option value="USD">USD</option>
             <option value="USC">USC (Cent)</option>
           </select>
@@ -606,7 +606,7 @@
           <button type="button" class="icon-btn btn-trading-lg" id="btn-trading-backtest-export" data-tip="Export ผล Backtest เป็นไฟล์ CSV (Excel)">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2.5v7.5M5 7l3 3 3-3M3 12.5h10" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <button type="button" class="icon-btn btn-trading-lg" id="btn-trading-mt5-check" data-tip="ทดสอบเชื่อมต่อ Exness MT5 (Python Bridge)">
+          <button type="button" class="icon-btn btn-trading-lg" id="btn-trading-mt5-check" data-tip="ทดสอบเชื่อมต่อ MetaTrader 5 (Global Python Bridge)">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 3v4M11 3v4M3.5 7h9v2.2a4.5 4.5 0 0 1-9 0V7ZM8 13.7V15" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <button type="button" class="icon-btn btn-trading-lg btn-danger" id="btn-trading-reset" data-tip="รีเซ็ตพอร์ตจำลองเป็น $10,000">
@@ -645,7 +645,7 @@
           <div class="trading-kpi-grid" id="trading-kpi-grid"></div>
 
           <details id="mt5-login-panel" class="mt5-login-panel" open>
-            <summary>Exness MT5 Auto-Launch &amp; Login (ซ่อน MT5 เบื้องหลัง • เก็บเข้ารหัสใน .telmenty)</summary>
+            <summary>MetaTrader 5 Auto-Launch &amp; Login (รองรับทุก Broker • เก็บเข้ารหัสใน .telmenty)</summary>
             <div class="inline-row" style="gap:6px; margin-top:8px; flex-wrap:wrap;">
               <span class="badge" id="badge-mt5-app-installed">MT5 App: Checking...</span>
               <span class="badge" id="badge-mt5-pkg-installed">Python Pkg: Checking...</span>
@@ -660,14 +660,14 @@
               </div>
               <input type="text" id="input-mt5-login" placeholder="MT5 Login ID (e.g. 12345678)" />
               <input type="password" id="input-mt5-password" placeholder="MT5 Password (Leave blank to keep)" />
-              <input type="text" id="input-mt5-server" placeholder="Server (e.g. Exness-MT5Trial8)" />
+              <input type="text" id="input-mt5-server" placeholder="Broker Server (e.g. ICMarkets-Demo, XMGlobal-MT5)" />
               <label class="inline-row" style="font-size:12px; gap:6px; align-items:center;">
                 <input type="checkbox" id="chk-mt5-autolaunch" checked />
                 <span>เปิด MT5 อัตโนมัติเมื่อเปิด Telmenty</span>
               </label>
             </div>
             <div class="inline-row" style="justify-content:flex-end; gap:6px; margin-top:8px;">
-              <button type="button" class="icon-btn btn-xs" id="btn-mt5-auto-setup" data-tip="ติดตั้ง Python 3.12 + แพ็กเกจ MetaTrader5 + โปรแกรม Exness MT5 ครบจบในปุ่มเดียว">ติดตั้ง MT5 + Python อัตโนมัติ</button>
+              <button type="button" class="icon-btn btn-xs" id="btn-mt5-auto-setup" data-tip="ติดตั้ง Python 3.12 + แพ็กเกจ MetaTrader5 + โปรแกรม MetaTrader 5 (Global) ครบจบในปุ่มเดียว">ติดตั้ง MT5 + Python อัตโนมัติ</button>
               <button type="button" class="icon-btn btn-xs btn-primary" id="btn-mt5-save-connect" data-tip="บันทึกเข้ารหัส &amp; เชื่อมต่อ MT5 ทันที">Save &amp; Connect</button>
             </div>
             <div id="mt5-connect-feedback" class="muted" style="font-size:12px; margin-top:6px; min-height:16px;"></div>

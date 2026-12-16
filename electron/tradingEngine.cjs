@@ -20,6 +20,9 @@ const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder
 const {
   DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
   normalizeSlSettings: normalizeOrderManagerSlSettings,
+  resolveBrokerPipSize,
+  alignPriceToTickSize,
+  alignLotToBrokerStep,
   computeRuleSl: computeOrderManagerRuleSl,
   validateSlSide: validateOrderManagerSlSide,
   isSlImprovement: isOrderManagerSlImprovement
@@ -1766,32 +1769,36 @@ function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSe
   const px = Number(entryPrice || 0);
   if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return null;
   const cfg = normalizeOrderManagerSlSettings(slSettings, marketId);
+  const dynamicPipSize = resolveBrokerPipSize(marketId, brokerCap);
+  const effectiveCfg = { ...cfg, pipSize: dynamicPipSize };
   const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const tickSize = Number(brokerCap?.tickSize || brokerCap?.point || 0);
   const spread = Math.max(0, Number(brokerCap?.spread || 0));
   const minStop = Math.max(0, Number(brokerCap?.minStopDist || 0));
-  // Dynamic ATR SL (15 ธ.ค. 2026 ผู้ใช้สั่ง): ขยาย SL อัตโนมัติตาม 2.2x ATR_M1 เมื่อตลาดผันผวนแรง (กันไส้เทียนกวาด SL ใน 9-30 วิ)
+  // Dynamic ATR SL (15 ธ.ค. 2026 ผู้ใช้สั่ง): ขยาย SL อัตโนมัติตาม 2.2x ATR_M1 เมื่อตลาดผันผวนแรง + ปัดลงล็อก tickSize ของแต่ละ Broker (16 ธ.ค. 2026)
   const atrFloor = Number(atrM1) > 0 ? Number(atrM1) * 2.2 : 0;
-  const slDist = Math.max(cfg.trailDistance, atrFloor, minStop + spread, Math.pow(10, -digits) * 10);
-  const stopLoss = side === 'BUY'
-    ? Number((px - slDist).toFixed(digits))
-    : Number((px + slDist).toFixed(digits));
+  const slDist = Math.max(effectiveCfg.trailDistance, atrFloor, minStop + spread, Math.pow(10, -digits) * 10);
+  const rawSl = side === 'BUY' ? (px - slDist) : (px + slDist);
+  const stopLoss = alignPriceToTickSize(rawSl, tickSize, digits);
   return {
     stopLoss,
     takeProfit: 0, // ปิด Order ด้วยการเลื่อน SL กันทุน/ตามกำไรเรื่อยๆ เท่านั้น (14 ธ.ค. 2026 ผู้ใช้สั่ง)
     stopDist: Number(slDist.toFixed(digits + 2)),
-    settings: cfg
+    settings: effectiveCfg
   };
 }
 
 /**
  * คำนวณการเลื่อน SL อัตโนมัติทุก Scan ด้วยสูตร Order Manager อิงเส้นราคา (computeRuleSl)
- * - กันทุนอัตโนมัติ (+breakEvenPips) และขยับล็อกกำไรตามเส้นราคาต่อเนื่องเมื่อกำไรเพิ่ม
+ * - รองรับทุก Broker ทั่วโลก: คำนวณ pipSize จาก digits/point จริง และปัดราคาลงล็อก trade_tick_size (16 ธ.ค. 2026 ผู้ใช้สั่ง)
  * - บังคับ keepBetterSl = true เสมอ (ห้ามถอย SL ให้เสี่ยงขึ้น) และเช็คระยะขั้นต่ำ Broker ก่อนส่ง
  */
 function computeM1OrderManagerTrailingSl({ pos, marketId, livePrice = 0, brokerCap = null, slSettings = null, decimals = 2 } = {}) {
   if (!pos || (pos.side !== 'BUY' && pos.side !== 'SELL')) return { shouldMove: false, reason: 'INVALID_POS' };
-  const cfg = normalizeOrderManagerSlSettings({ ...(slSettings || {}), keepBetterSl: true }, marketId);
+  const dynamicPipSize = resolveBrokerPipSize(marketId, brokerCap);
+  const cfg = normalizeOrderManagerSlSettings({ ...(slSettings || {}), pipSize: dynamicPipSize, keepBetterSl: true }, marketId);
   const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const tickSize = Number(brokerCap?.tickSize || brokerCap?.point || 0);
   const spread = Math.max(0, Number(brokerCap?.spread || 0));
   const minStopDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
   const bid = Number(brokerCap?.bid) > 0 ? Number(brokerCap.bid) : Number(livePrice || 0);
@@ -1808,7 +1815,7 @@ function computeM1OrderManagerTrailingSl({ pos, marketId, livePrice = 0, brokerC
   if (ruleRes.error || !(Number(ruleRes.newSl) > 0)) {
     return { shouldMove: false, reason: ruleRes.error || 'NO_RULE_SL' };
   }
-  const roundedNewSl = Number(Number(ruleRes.newSl).toFixed(digits));
+  const roundedNewSl = alignPriceToTickSize(ruleRes.newSl, tickSize, digits);
   const oldSl = Number(pos.stopLoss || 0);
 
   // กฎเหล็ก keepBetterSl: เลื่อนเฉพาะเมื่อ SL ใหม่ดีกว่า SL เดิมเท่านั้น (ห้ามถอย SL ออก)
@@ -4492,9 +4499,12 @@ function evaluateEconomicCalendarLock(events = [], nowMs = Date.now(), marketId 
   };
 }
 
+// คู่เงินเริ่มต้นที่ทำกำไรคุ้มค่าที่สุดจากผล Backtest (XAUUSD + BTCUSD) — คู่อื่นที่ขาดทุน/กำไรต่ำปิดเป็นค่าเริ่มต้น (ผู้ใช้เปิดเองได้) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+const DEFAULT_ENABLED_MARKETS = Object.freeze(['XAUUSD', 'BTCUSD']);
+
 function normalizeEnabledMarkets(raw) {
   const allKeys = Object.keys(TRADING_MARKETS);
-  if (!Array.isArray(raw)) return allKeys;
+  if (!Array.isArray(raw)) return [...DEFAULT_ENABLED_MARKETS];
   const validSet = new Set(allKeys);
   const out = [];
   for (const item of raw) {
@@ -4524,7 +4534,7 @@ function createDefaultLedger() {
     // หมวดหน้าเทรด: 'AUTO' = บอทเทรดอัตโนมัติ / 'ORDER_MANAGER' = หน้าจัดการ Order อย่างเดียว บอทหยุดทุกการเปิด-แก้-ปิดไม้
     // (11 ธ.ค. 2026 ผู้ใช้สั่ง: เลือกหมวดนี้แล้วโหมด Auto ต้องไม่ทำงาน, เว็บสลับได้) [RULE-17, RULE-19]
     tradingCategory: 'AUTO',
-    enabledMarkets: Object.keys(TRADING_MARKETS),
+    enabledMarkets: [...DEFAULT_ENABLED_MARKETS],
     lastFractalSignalKeys: {},
     mt5Status: { ok: false, code: 'UNCHECKED', error: '' },
     autoEnabled: true,
@@ -10635,7 +10645,11 @@ module.exports = {
   calcADX,
   calcSuperTrend,
   AutoTradingEngine,
+  DEFAULT_ENABLED_MARKETS,
   normalizeEnabledMarkets,
+  resolveBrokerPipSize,
+  alignPriceToTickSize,
+  alignLotToBrokerStep,
   fetchYahooCandles,
   formatBacktestToCsv,
   formatBacktestToHtml,

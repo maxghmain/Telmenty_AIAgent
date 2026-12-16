@@ -18,7 +18,9 @@ const path = require('node:path');
 
 // แปลง app.asar -> app.asar.unpacked เพื่อให้ python.exe ภายนอกอ่าน mt5Bridge.py ได้เมื่อ Build เป็น .exe (1 ธ.ค. ผู้ใช้สั่ง)
 const BRIDGE_SCRIPT = path.join(__dirname, 'mt5Bridge.py').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
-const EXNESS_MT5_INSTALLER_URL = 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe';
+// ตัวติดตั้ง MetaTrader 5 Official (Global Multi-Broker ใช้ได้กับทุกโบรกเกอร์ทั่วโลก ไม่ Fix Exness) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+const GLOBAL_MT5_INSTALLER_URL = 'https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe';
+const EXNESS_MT5_INSTALLER_URL = GLOBAL_MT5_INSTALLER_URL;
 const OFFICIAL_PYTHON_INSTALLER_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe';
 const PORTABLE_PYTHON_EMBED_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip';
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
@@ -942,14 +944,14 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
       };
     }
 
-    emitSetupProgress(onProgress, { step: 'mt5', percent: 78, message: 'กำลังดาวน์โหลดตัวติดตั้ง Exness MetaTrader 5...' });
+    emitSetupProgress(onProgress, { step: 'mt5', percent: 78, message: 'กำลังดาวน์โหลดตัวติดตั้ง MetaTrader 5 (Global Multi-Broker)...' });
     await fsp.mkdir(downloadDir, { recursive: true });
-    const installerPath = path.join(downloadDir, 'exness5setup.exe');
+    const installerPath = path.join(downloadDir, 'mt5setup.exe');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     try {
-      const res = await fetch(EXNESS_MT5_INSTALLER_URL, { signal: controller.signal });
-      if (!res.ok) throw new Error(`ดาวน์โหลดตัวติดตั้ง Exness MT5 ไม่สำเร็จ (${res.status})`);
+      const res = await fetch(GLOBAL_MT5_INSTALLER_URL, { signal: controller.signal });
+      if (!res.ok) throw new Error(`ดาวน์โหลดตัวติดตั้ง MetaTrader 5 ไม่สำเร็จ (${res.status})`);
       const buf = Buffer.from(await res.arrayBuffer());
       // ตรวจ Magic Bytes ไฟล์ .exe (MZ Header) ตาม RULE-2
       if (buf.length < 1024 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
@@ -957,7 +959,7 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
       }
       await fsp.writeFile(installerPath, buf);
     } catch (err) {
-      const msg = err?.message || 'ดาวน์โหลด Exness MT5 ไม่สำเร็จ';
+      const msg = err?.message || 'ดาวน์โหลด MetaTrader 5 ไม่สำเร็จ';
       emitSetupProgress(onProgress, { step: 'error', percent: 100, message: msg, error: msg });
       return {
         ok: false,
@@ -972,7 +974,7 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
       clearTimeout(timer);
     }
 
-    emitSetupProgress(onProgress, { step: 'mt5', percent: 88, message: 'กำลังติดตั้งโปรแกรม Exness MetaTrader 5...' });
+    emitSetupProgress(onProgress, { step: 'mt5', percent: 88, message: 'กำลังติดตั้งโปรแกรม MetaTrader 5...' });
     const installExit = await new Promise((resolve) => {
       const child = spawn(installerPath, ['/auto'], { windowsHide: false, stdio: 'ignore' });
       const t = setTimeout(() => { try { child.kill(); } catch {} resolve(-2); }, 180_000);
@@ -1013,6 +1015,7 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
 }
 
 module.exports = {
+  GLOBAL_MT5_INSTALLER_URL,
   EXNESS_MT5_INSTALLER_URL,
   OFFICIAL_PYTHON_INSTALLER_URL,
   PORTABLE_PYTHON_EMBED_URL,

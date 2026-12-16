@@ -77,6 +77,55 @@ function roundTo(value, digits) {
   return Number(Number(value).toFixed(d));
 }
 
+/**
+ * คำนวณขนาด 1 Pip อัตโนมัติตามหลักทศนิยม (digits) และ point จริงของแต่ละ Broker (Global Multi-Broker)
+ * - Forex 5 ตำแหน่ง (point=0.00001) -> 1 pip = 0.0001 (10 * point) | 4 ตำแหน่ง (point=0.0001) -> 1 pip = 0.0001
+ * - JPY 3 ตำแหน่ง (point=0.001) -> 1 pip = 0.01 (10 * point) | 2 ตำแหน่ง (point=0.01) -> 1 pip = 0.01
+ * - ทอง XAUUSD -> 0.10 (ไม่ว่าโบรกจะ 2 หรือ 3 ตำแหน่ง) | BTCUSD -> 1.0 (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function resolveBrokerPipSize(market = 'XAUUSD', brokerCap = null) {
+  const m = baseSymbolOf(market);
+  const base = DEFAULT_SL_SETTINGS[m] || DEFAULT_SL_SETTINGS.XAUUSD;
+  const digits = Number(brokerCap?.digits);
+  const point = Number(brokerCap?.point);
+  if (!(point > 0) || !Number.isFinite(digits)) return base.pipSize;
+  if (m === 'XAUUSD') return Math.max(0.1, point * (digits >= 3 ? 100 : 10));
+  if (m === 'BTCUSD') return Math.max(1.0, point);
+  if (m.endsWith('JPY')) return digits >= 3 ? roundTo(point * 10, digits) : roundTo(point, digits);
+  return digits >= 5 ? roundTo(point * 10, digits) : roundTo(point, digits);
+}
+
+/**
+ * ปัดราคา SL/TP/Pending ให้ลงล็อก trade_tick_size จริงของ Broker (แก้ INVALID_PRICE บนโบรกที่ tick_size = 0.05 / 0.25 / 0.50) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function alignPriceToTickSize(price, tickSize = 0, digits = 2) {
+  const px = Number(price);
+  if (!Number.isFinite(px) || !(px > 0)) return 0;
+  const d = Math.max(0, Math.min(10, Math.round(Number(digits) || 2)));
+  const ts = Number(tickSize);
+  if (Number.isFinite(ts) && ts > 0) {
+    const snapped = Math.round(px / ts) * ts;
+    return Number(snapped.toFixed(d));
+  }
+  return Number(px.toFixed(d));
+}
+
+/**
+ * ปัด Lot ให้ตรง volumeMin / volumeMax / volumeStep จริงของ Broker (รองรับ Standard / Raw / Cent / Micro ทุกโบรก) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function alignLotToBrokerStep(lot, brokerCap = null) {
+  const raw = Number(lot);
+  const vMin = Math.max(0.001, Number(brokerCap?.volumeMin || 0.01));
+  const vMax = Math.max(vMin, Number(brokerCap?.volumeMax || 100));
+  const vStep = Math.max(0.001, Number(brokerCap?.volumeStep || 0.01));
+  if (!Number.isFinite(raw) || raw <= 0) return vMin;
+  const clamped = Math.min(vMax, Math.max(vMin, raw));
+  const steps = Math.floor((clamped - vMin) / vStep + 1e-9);
+  const aligned = vMin + steps * vStep;
+  const stepDecimals = (String(vStep).split('.')[1] || '').length;
+  return Number(Math.min(vMax, Math.max(vMin, aligned)).toFixed(Math.min(4, Math.max(2, stepDecimals))));
+}
+
 /** ดึงค่าตั้ง SL ของคู่เงิน (รวมค่า Default + ค่าที่ผู้ใช้บันทึก) */
 function normalizeSlSettings(raw = {}, market = 'XAUUSD') {
   const base = DEFAULT_SL_SETTINGS[market] || DEFAULT_SL_SETTINGS.XAUUSD;
@@ -587,6 +636,9 @@ module.exports = {
   DEFAULT_SL_SETTINGS,
   baseSymbolOf,
   normalizeSlSettings,
+  resolveBrokerPipSize,
+  alignPriceToTickSize,
+  alignLotToBrokerStep,
   computeRuleSl,
   validateSlSide,
   isSlImprovement,
