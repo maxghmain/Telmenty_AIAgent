@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
-const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
+const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, listAvailableMt5Brokers, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const mt5Profile = require('./mt5Profile.cjs');
@@ -4333,6 +4333,10 @@ function buildProfileRuntimeSummary(profile) {
     totalProfitUsd: Number.isFinite(totalProfitUsd) ? totalProfitUsd : 0
   };
 }
+
+ipcMain.handle('trading:listBrokers', async () => {
+  return { ok: true, brokers: listAvailableMt5Brokers() };
+});
 
 ipcMain.handle('trading:getProfiles', async () => {
   const pub = cloudClient.getPublicState();

@@ -3128,13 +3128,29 @@ async function init() {
       }
     };
   }
+  // โหลดรายชื่อ Broker จาก Catalog + MT5 ในเครื่องใส่ Searchable Datalist (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  let cachedBrokerList = [];
+  const loadBrokerDatalist = async () => {
+    const dl = $('datalist-mt5-brokers');
+    if (!dl || dl.children.length > 0) return;
+    const res = await api.listTradingBrokers?.().catch(() => null);
+    cachedBrokerList = Array.isArray(res?.brokers) ? res.brokers : [];
+    dl.innerHTML = '';
+    for (const b of cachedBrokerList) {
+      const opt = document.createElement('option');
+      opt.value = b.label;
+      dl.appendChild(opt);
+    }
+  };
+
   if ($('btn-multi-broker-add')) {
     $('btn-multi-broker-add').onclick = async () => {
       const btn = $('btn-multi-broker-add');
       const name = ($('input-multi-broker-name')?.value || '').trim();
-      const sel = $('select-multi-broker-preset');
-      const brokerId = sel?.value || 'global';
-      const brokerLabel = sel?.options?.[sel.selectedIndex]?.text || brokerId;
+      const rawBroker = ($('input-multi-broker-search')?.value || '').trim();
+      const matched = cachedBrokerList.find((b) => b.label.toLowerCase() === rawBroker.toLowerCase() || b.id.toLowerCase() === rawBroker.toLowerCase());
+      const brokerId = matched?.id || (rawBroker ? rawBroker.toLowerCase().replace(/[^a-z0-9]/g, '') : 'global');
+      const brokerLabel = matched?.label || rawBroker || 'Global MT5';
       const fb = $('multi-broker-feedback');
       btn.disabled = true;
       if (fb) {
@@ -3147,6 +3163,7 @@ async function init() {
         const addRes = await api.addTradingProfile?.({ name, brokerLabel, brokerId });
         if (addRes?.ok) {
           if ($('input-multi-broker-name')) $('input-multi-broker-name').value = '';
+          if ($('input-multi-broker-search')) $('input-multi-broker-search').value = '';
           showToast(currentLang === 'th' ? `เพิ่มและติดตั้งหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ` : `Added ${addRes.profile?.name || ''} successfully`);
           await renderMultiBrokerModal();
         } else if (fb) {
@@ -3158,6 +3175,7 @@ async function init() {
       }
     };
   }
+  loadBrokerDatalist().catch(() => {});
 
   if ($('btn-toolbar-trading')) {
     $('btn-toolbar-trading').onclick = async () => {

@@ -134,6 +134,13 @@ const BROKER_MT5_CATALOG = {
     installerFile: 'mt5setup.exe',
     folderKeywords: ['interstellar']
   },
+  mhmarkets: {
+    id: 'mhmarkets',
+    label: 'MH Markets (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['mh markets', 'mhmarkets']
+  },
   global: {
     id: 'global',
     label: 'Global MT5 (Other Brokers)',
@@ -1265,10 +1272,73 @@ async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = pa
   }
 }
 
+/**
+ * รวบรวมรายชื่อ Broker จาก Catalog + โฟลเดอร์ MT5 ที่ติดตั้งในเครื่อง + โฟลเดอร์ bases/ ของ MT5 เพื่อให้ผู้ใช้พิมพ์ Search เลือกได้ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function listAvailableMt5Brokers() {
+  const byKey = new Map();
+  for (const entry of Object.values(BROKER_MT5_CATALOG)) {
+    byKey.set(entry.label.toLowerCase(), { id: entry.id, label: entry.label, source: 'catalog' });
+  }
+  const roots = [
+    process.env.ProgramFiles || 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs')
+  ].filter(Boolean);
+  for (const root of roots) {
+    try {
+      const dirs = fs.readdirSync(root, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const termExe = path.join(root, d.name, 'terminal64.exe');
+        if (!fs.existsSync(termExe)) continue;
+        const label = `${d.name} (Installed)`;
+        if (!byKey.has(label.toLowerCase())) {
+          byKey.set(label.toLowerCase(), { id: d.name.toLowerCase(), label, source: 'installed' });
+        }
+        // อ่านชื่อ Server/Broker จากโฟลเดอร์ bases/ ของ MT5 ตัวนี้
+        const basesDir = path.join(root, d.name, 'bases');
+        if (fs.existsSync(basesDir)) {
+          const bDirs = fs.readdirSync(basesDir, { withFileTypes: true });
+          for (const bd of bDirs) {
+            if (!bd.isDirectory() || bd.name.toLowerCase() === 'default') continue;
+            if (!byKey.has(bd.name.toLowerCase())) {
+              byKey.set(bd.name.toLowerCase(), { id: bd.name.toLowerCase(), label: bd.name, source: 'mt5_bases' });
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+  // สแกน bases/ ใน %APPDATA%\MetaQuotes\Terminal\* เพื่อดึงรายชื่อ Server/Broker ทั้งหมดที่ MT5 บนเครื่องเคยรู้จัก
+  const mqRoot = path.join(process.env.APPDATA || '', 'MetaQuotes', 'Terminal');
+  if (fs.existsSync(mqRoot)) {
+    try {
+      for (const td of fs.readdirSync(mqRoot, { withFileTypes: true })) {
+        if (!td.isDirectory()) continue;
+        const basesDir = path.join(mqRoot, td.name, 'bases');
+        if (!fs.existsSync(basesDir)) continue;
+        for (const bd of fs.readdirSync(basesDir, { withFileTypes: true })) {
+          if (!bd.isDirectory() || bd.name.toLowerCase() === 'default') continue;
+          if (!byKey.has(bd.name.toLowerCase())) {
+            byKey.set(bd.name.toLowerCase(), { id: bd.name.toLowerCase(), label: bd.name, source: 'mt5_bases' });
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => a.label.localeCompare(b.label));
+}
+
 module.exports = {
   BROKER_MT5_CATALOG,
   findBrokerMt5TerminalPath,
   downloadAndInstallBrokerMt5,
+  listAvailableMt5Brokers,
   GLOBAL_MT5_INSTALLER_URL,
   EXNESS_MT5_INSTALLER_URL,
   OFFICIAL_PYTHON_INSTALLER_URL,

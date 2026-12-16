@@ -771,25 +771,8 @@
           <div id="multi-broker-profiles-list" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>
           <div class="inline-row" style="gap:6px; margin-top:4px;">
             <input type="text" id="input-multi-broker-name" placeholder="ชื่อบัญชี (เช่น บัญชี #2, XM Gold)" style="flex:1;" />
-            <select id="select-multi-broker-preset" style="width:170px;">
-              <option value="exness">Exness (Official MT5)</option>
-              <option value="xm">XM Global (Official MT5)</option>
-              <option value="pepperstone">Pepperstone (Official MT5)</option>
-              <option value="fpmarkets">FP Markets (Official MT5)</option>
-              <option value="tickmill">Tickmill (Official MT5)</option>
-              <option value="axi">Axi (Official MT5)</option>
-              <option value="iux">IUX Markets (Official MT5)</option>
-              <option value="fbs">FBS (Official MT5)</option>
-              <option value="icmarkets">IC Markets (Global MT5)</option>
-              <option value="vantage">Vantage (Global MT5)</option>
-              <option value="fusion">Fusion Markets (Global MT5)</option>
-              <option value="capital">Capital.com (Global MT5)</option>
-              <option value="roboforex">RoboForex (Global MT5)</option>
-              <option value="cxm">CXM (Direct / Global MT5)</option>
-              <option value="kvb">KVB (Global MT5)</option>
-              <option value="interstellar">Interstellar (Global MT5)</option>
-              <option value="global">Global MT5 (Other)</option>
-            </select>
+            <input type="text" id="input-multi-broker-search" list="datalist-mt5-brokers" placeholder="ค้นหา Broker (เช่น XM, IUX, MH)..." style="width:195px;" autocomplete="off" />
+            <datalist id="datalist-mt5-brokers"></datalist>
             <button type="button" class="icon-btn btn-xs btn-primary" id="btn-multi-broker-add" data-tip="เพิ่มหน้าเทรดใหม่">+ เพิ่มหน้าเทรด</button>
           </div>
           <div id="multi-broker-feedback" class="muted" style="font-size:12px; min-height:16px;"></div>
