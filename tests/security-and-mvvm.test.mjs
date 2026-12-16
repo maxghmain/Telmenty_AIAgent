@@ -5670,7 +5670,7 @@ test('Fix recoveryFlipSignal TDZ Freeze, 45s Scanning Watchdog & Restore Fast Tr
   const declIdx = engSrc.indexOf("let recoveryFlipSignal = '';");
   const useIdx = engSrc.indexOf('const strongReversalSignal =');
   assert.ok(declIdx > 0 && useIdx > declIdx, 'recoveryFlipSignal must be declared BEFORE strongReversalSignal (no TDZ crash)');
-  assert.match(engSrc, /scanningStartedAt.*45_000/);
+  assert.match(engSrc, /scanningStartedAt.*600_000/); // v2.222.0: ขยายจาก 45 วิ เป็น 10 นาที กัน Scan ซ้อนระหว่างรอ MT5
   assert.match(engSrc, /lossDebtUsd:\s*0,\s*floatingProfitUsd,\s*letWinnersRun:\s*(true|false)/);
 
   // ทดสอบ Fast Trailing Stop: ที่ +0.46R ต้องขยับ Trailing SL ทันทีแม้จะมี lossDebtUsd และไม่รอ 0.90R
@@ -8415,7 +8415,8 @@ test('Multi-Broker Engine ensureInitialized Fix & Manual Scan Live Candles Sync 
 
   assert.doesNotMatch(mainCjs, /ensureTradingEngine\([^)]*\)\.init\(/, 'Must call ensureInitialized(), not non-existent init()');
   assert.doesNotMatch(mainCjs, /\b(?:newEng|eng)\.init\(/, 'Must call ensureInitialized() on trading engine instances');
-  assert.match(mainCjs, /eng\.scanAllMarkets\('MANUAL_SCAN'\)/, 'trading:scanNow must refresh live MT5 candles/positions alongside DB AI');
+  // v2.222.0: scanAllMarkets ไม่มีอยู่จริง — การดึงกราฟ/ไม้สดอยู่ใน scanAndTradeOnce (พฤติกรรมตรวจใน paused-scan-and-mvvm test ชุดใหม่)
+  assert.match(mainCjs, /eng\.scanAndTradeOnce\(\)/, 'trading:scanNow must refresh live MT5 candles/positions alongside DB AI');
 });
 
 test('Fix trading:getState Blank Screen & Stop Repeated MT5 UI Popups (v2.219.0)', () => {
@@ -8424,7 +8425,7 @@ test('Fix trading:getState Blank Screen & Stop Repeated MT5 UI Popups (v2.219.0)
 
   assert.doesNotMatch(mainCjs, /\bscanAllMarkets\(/, 'Must not call non-existent scanAllMarkets()');
   assert.match(mainCjs, /eng\.scanAndTradeOnce\(\)/, 'trading:scanNow must call real scanAndTradeOnce()');
-  assert.match(bridgePy, /if mt5_path and not _get_mt5_pids\(\) and allow_launch:/, 'mt5Bridge.py must require allow_launch before launching MT5');
+  assert.match(bridgePy, /if not mt5_running_here and allow_launch:/, 'mt5Bridge.py must require allow_launch before launching MT5');
 });
 
 test('Continuous MT5 Hider, Instant Local-Quant AI Card & Realtime Open Sync (v2.220.0)', () => {

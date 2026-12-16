@@ -4880,6 +4880,17 @@ class AutoTradingEngine {
     return list.slice(0, 12);
   }
 
+  /**
+   * ไม้ที่จะแสดงบน UI — ตอน PAUSED ใช้ภาพสดจาก MT5 (อายุไม่เกิน 15 วิ) โดยไม่เขียนกลับลง ledger.json
+   * เพื่อให้ตอนกด Start บอทยังเห็นไม้ที่ปิดไประหว่างหยุด และบันทึกผลขึ้น agent_trade_orders ได้ครบ (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+   */
+  getDisplayOpenPositions() {
+    const running = Boolean(this.loopActive || this.timer);
+    const view = this.liveViewPositions;
+    if (!running && view && (Date.now() - view.at) < 15_000) return view.positions;
+    return this.ledger.openPositions;
+  }
+
   getState() {
     const totalClosed = this.ledger.wins + this.ledger.losses;
     const winRate = totalClosed > 0 ? Number(((this.ledger.wins / totalClosed) * 100).toFixed(1)) : 0;
@@ -4903,6 +4914,7 @@ class AutoTradingEngine {
       const realUnrealized = Number((realEquity - realBalance).toFixed(2));
       return {
         ...this.ledger,
+        openPositions: this.getDisplayOpenPositions(),
         enabledMarkets: normalizeEnabledMarkets(this.ledger.enabledMarkets),
         availableMarkets: Object.keys(TRADING_MARKETS),
         latestAnalyses: hydratedAnalyses,
@@ -4925,6 +4937,7 @@ class AutoTradingEngine {
     }, 0);
     return {
       ...this.ledger,
+      openPositions: this.getDisplayOpenPositions(),
       enabledMarkets: normalizeEnabledMarkets(this.ledger.enabledMarkets),
       availableMarkets: Object.keys(TRADING_MARKETS),
       latestAnalyses: hydratedAnalyses,
@@ -4950,9 +4963,9 @@ class AutoTradingEngine {
     if (isMt5 && (!cached || (now - Number(cached.at || 0)) >= 60_000) && !this.htfCandlesInFlight[marketId]) {
       this.htfCandlesInFlight[marketId] = true;
       Promise.all([
-        getMt5Candles({ symbol: marketId, timeframe: 'H4', count: 6, ...(mt5Auth || {}) }).catch(() => null),
-        getMt5Candles({ symbol: marketId, timeframe: 'H1', count: 8, ...(mt5Auth || {}) }).catch(() => null),
-        getMt5Candles({ symbol: marketId, timeframe: 'D1', count: 4, ...(mt5Auth || {}) }).catch(() => null)
+        getMt5Candles(marketId, 'H4', 6, mt5Auth || {}).catch(() => null),
+        getMt5Candles(marketId, 'H1', 8, mt5Auth || {}).catch(() => null),
+        getMt5Candles(marketId, 'D1', 4, mt5Auth || {}).catch(() => null)
       ]).then(([r4, r1, rd]) => {
         const h4 = Array.isArray(r4?.candles) && r4.candles.length ? r4.candles : (cached?.h4Candles || []);
         const h1 = Array.isArray(r1?.candles) && r1.candles.length ? r1.candles : (cached?.h1Candles || []);
@@ -5067,6 +5080,8 @@ class AutoTradingEngine {
     if (this.loopActive) return;
     this.loopIntervalOverrideMs = Number.isFinite(intervalMs) ? Number(intervalMs) : null;
     this.loopActive = true;
+    this.scanAbortRequested = false;
+    this.liveViewPositions = null;
     this.ledger.autoEnabled = true;
     // รีเซ็ตยอดขาดทุนสะสมของ Session ปัจจุบันทุกครั้งที่เริ่ม Auto-Trade เพื่อไม่ให้ยอดเก่าค้างล็อกบอททั้งวัน (8 ธ.ค. 2026)
     this.sessionRealizedPnlUsd = 0;
@@ -5079,6 +5094,8 @@ class AutoTradingEngine {
 
   stopLoop({ preserveAutoEnabled = false } = {}) {
     this.loopActive = false;
+    // สั่งให้รอบ Scan ที่กำลังวิ่งค้างอยู่หยุดก่อนถึงจุดส่งคำสั่งเทรด (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    this.scanAbortRequested = Boolean(this.scanning);
     this.loopIntervalOverrideMs = null;
     if (this.timer) {
       clearTimeout(this.timer);
@@ -5211,7 +5228,10 @@ class AutoTradingEngine {
     // หากไม้หลักปิดกำไร (ไม่โดน SL) และมี Pending Stop-Reverse ค้างบน MT5 ให้ยกเลิกทันทีเพื่อไม่ให้เปิดไม้สวนซ้ำ
     if (pnlUsd >= 0 && closed.slReversePending?.ticket && this.ledger?.executionMode === 'MT5_LOCAL') {
       const pendingTicket = closed.slReversePending.ticket;
-      Promise.resolve(cancelMt5PendingOrder(pendingTicket, this.getMt5AuthConfig?.() || {})).catch(() => {});
+      // ต้องใช้ Auth ของโปรไฟล์นี้เอง ไม่เช่นนั้นคำสั่งยกเลิกจะวิ่งไป Daemon ของบัญชีหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      Promise.resolve(this.getMt5Auth())
+        .then((auth) => cancelMt5PendingOrder(pendingTicket, auth || {}))
+        .catch(() => {});
     }
 
     if (typeof this.pushCloudTradeOrder === 'function') {
@@ -5871,7 +5891,7 @@ class AutoTradingEngine {
     // 1) ดูแลไม้ที่เปิดอยู่: Sync ปิดไม้จาก MT5 + เลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
     const kept = [];
     for (const pos of (this.ledger.openPositions || [])) {
-      if (pos.marketId !== marketId) { kept.push(pos); continue; }
+      if (pos.marketId !== marketId || this.scanAbortRequested) { kept.push(pos); continue; }
       const liveMt5 = pos.mt5Ticket ? liveMt5Positions.find((mp) => Number(mp.ticket) === Number(pos.mt5Ticket)) : null;
 
       // กรณีไม้ถูกปิดบน MT5 แล้ว (ชน SL กันทุน / SL Trailing / ปิดมือ)
@@ -6400,7 +6420,7 @@ class AutoTradingEngine {
 
     // 3) เข้า 1 ไม้ต่อคู่เงินเมื่อราคาเด้งผ่าน High (SELL) หรือ Low (BUY) ของแท่งก่อนหน้า
     const hasOwnPos = kept.some((p) => p.marketId === marketId);
-    if (!isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
+    if (this.scanAbortRequested || !isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
     // ตรวจ AI Direction Veto Gate: หาก AI มั่นใจ >= 70% ว่าสวนทางกับสัญญาณ M1 ให้บล็อกไม้เพื่อลดโอกาสโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     const aiVeto = evaluateAiDirectionVeto({ signal: m1Eval.signal, aiData, minConfidence: 70 });
     if (aiVeto.blocked) {
@@ -7230,6 +7250,82 @@ class AutoTradingEngine {
     );
   }
 
+  /**
+   * รีเฟรชข้อมูลหน้าเทรดตอนบอทไม่ได้รัน: แท่งเทียน ยอดเงิน และไม้จาก MT5 (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17]
+   * ไม่เรียกคำสั่งเทรดใดๆ, ไม่เปิด/kill MT5 (allowLaunch=false) และไม่กดปุ่ม Algo Trading (readOnly=true)
+   */
+  refreshLiveViewReadOnly() {
+    if (this.loopActive && this.ledger.autoEnabled) return Promise.resolve(this.getState());
+    if (this.liveViewInFlight) return this.liveViewInFlight;
+    if ((Date.now() - Number(this.lastLiveViewAt || 0)) < 2500) return Promise.resolve(this.getState());
+    this.liveViewInFlight = (async () => {
+      try {
+        const enabled = new Set(normalizeEnabledMarkets(this.ledger.enabledMarkets));
+        for (const p of (this.ledger.openPositions || [])) enabled.add(p.marketId);
+        const symbols = Object.keys(TRADING_MARKETS).filter((m) => enabled.has(m));
+        const feeds = {};
+        if (this.ledger.executionMode === 'MT5_LOCAL') {
+          const auth = (await this.getMt5Auth().catch(() => ({}))) || {};
+          if (auth.profileId && auth.profileId !== 'default' && !String(auth.login || '').trim()) return this.getState();
+          const snap = await getMt5MarketSnapshot(symbols, M5_ONLY_TIMEFRAME, 120, { ...auth, allowLaunch: false, readOnly: true }).catch(() => null);
+          if (!snap?.ok || (this.loopActive && this.ledger.autoEnabled)) return this.getState();
+          this.ledger.mt5Status = {
+            ...this.ledger.mt5Status,
+            ok: true,
+            online: true,
+            connected: true,
+            tradeAllowed: snap.tradeAllowed,
+            login: snap.login,
+            server: snap.server,
+            balance: snap.balance,
+            equity: snap.equity,
+            currency: snap.currency,
+            isCent: snap.isCent,
+            checkedAt: new Date().toISOString()
+          };
+          if (Array.isArray(snap.positions)) {
+            const synced = syncLiveMt5PositionsToLedger({
+              openPositions: structuredClone(this.ledger.openPositions || []),
+              liveMt5Positions: snap.positions,
+              isCent: Boolean(snap.isCent)
+            });
+            this.liveViewPositions = { at: Date.now(), positions: synced.openPositions };
+          }
+          for (const m of symbols) {
+            const b = snap.markets?.[m];
+            if (Array.isArray(b?.candles) && b.candles.length > 0) feeds[m] = { candles: b.candles, price: Number(b.livePrice || 0) };
+          }
+        } else {
+          for (const m of symbols) {
+            const y = await fetchYahooCandles(TRADING_MARKETS[m].yahooSymbol, '1m', '2d', false).catch(() => null);
+            if (y?.candles?.length) feeds[m] = { candles: y.candles, price: Number(y.livePrice || 0) };
+          }
+        }
+        if (!this.runtimeCandles) this.runtimeCandles = {};
+        if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+        for (const [m, feed] of Object.entries(feeds)) {
+          const recent = feed.candles.slice(-120);
+          this.runtimeCandles[m] = recent;
+          const prev = this.ledger.latestAnalyses[m] || { marketId: m, signal: 'HOLD', confirmedSignal: 'HOLD' };
+          this.ledger.latestAnalyses[m] = {
+            ...prev,
+            price: feed.price || Number(recent[recent.length - 1]?.close || prev.price || 0),
+            recentCandles: recent,
+            updatedAt: new Date().toISOString()
+          };
+        }
+        this.onStateUpdate(this.getState());
+      } catch (err) {
+        this.logError('trading:liveViewRefresh', err);
+      }
+      return this.getState();
+    })().finally(() => {
+      this.lastLiveViewAt = Date.now();
+      this.liveViewInFlight = null;
+    });
+    return this.liveViewInFlight;
+  }
+
   async scanAndTradeOnce() {
     // ด่านแรกสุด: หมวดจัดการ Order = บอทไม่ทำอะไรกับไม้เลย (กันทั้ง Loop ค้าง, ปุ่ม Scan และ Timer ที่ค้างอยู่) (11 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (this.isOrderManagerCategory()) {
@@ -7247,8 +7343,12 @@ class AutoTradingEngine {
       }
       return this.getState();
     }
-    if (this.scanning && (Date.now() - Number(this.scanningStartedAt || 0)) < 45_000) return this.getState();
+    // บอท PAUSED = อ่านอย่างเดียว: ปุ่ม Scan / เปิดหน้าเทรด ได้กราฟ ยอดเงิน และไม้สด แต่ห้ามส่ง แก้ หรือปิดออเดอร์ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (!this.loopActive || !this.ledger.autoEnabled) return this.refreshLiveViewReadOnly();
+    // ห้าม Scan ซ้อนกัน: คำสั่ง MT5 หนึ่งคำสั่งรอได้ถึง 45 วิ จึงปลดล็อกเองเฉพาะเมื่อค้างเกิน 10 นาที (กันออเดอร์ซ้ำ) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (this.scanning && (Date.now() - Number(this.scanningStartedAt || 0)) < 600_000) return this.getState();
     this.scanning = true;
+    this.scanAbortRequested = false;
     this.scanningStartedAt = Date.now();
     this.onStateUpdate(this.getState());
     const prevOpenCount = (this.ledger.openPositions || []).length;
@@ -7356,6 +7456,7 @@ class AutoTradingEngine {
       const aiVisionOnly = false;
       const m5Last2mOnly = false;
       for (const marketId of Object.keys(TRADING_MARKETS)) {
+        if (this.scanAbortRequested) break;
         const isMarketEnabled = enabledMarketsSet.has(marketId);
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
           || (this.ledger.pendingOrders || []).some((p) => p.marketId === marketId);

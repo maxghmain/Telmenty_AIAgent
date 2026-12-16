@@ -4438,7 +4438,10 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
 ipcMain.handle('trading:getState', async () => {
   const eng = ensureTradingEngine();
   await eng.ensureInitialized();
-  return eng.getState();
+  const st = eng.getState();
+  // บอทหยุดอยู่: Heartbeat หน้าเทรดเป็นตัวกระตุ้นดึงกราฟ/ไม้สดแบบอ่านอย่างเดียว ผลส่งกลับทาง trading:stateUpdated (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!st.isRunning) eng.refreshLiveViewReadOnly().catch(() => {});
+  return st;
 });
 ipcMain.handle('trading:getTradeJournal', async (_event, { marketId = '', limit = 200 } = {}) => {
   const eng = ensureTradingEngine();
@@ -4515,17 +4518,16 @@ ipcMain.handle('trading:scanNow', async () => {
             dbSourceUser: row.sourceUser || ''
           };
         }
-        eng.onStateUpdate(eng.getState());
-        return eng.getState();
       }
     }
   } catch {
     // หากออฟไลน์ให้คืนสถานะล่าสุดในเครื่องโดยไม่พัง
   }
-  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // ดึงแท่งเทียนและไม้สดจาก MT5 เสมอ ไม่ว่าจะโหลดผล AI จาก DB ได้หรือไม่ — ตอน PAUSED เอนจินจะทำแบบอ่านอย่างเดียว (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   if (typeof eng.scanAndTradeOnce === 'function') {
     await eng.scanAndTradeOnce().catch(() => {});
   }
+  eng.onStateUpdate(eng.getState());
   return eng.getState();
 });
 ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {

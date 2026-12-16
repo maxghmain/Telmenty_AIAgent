@@ -575,7 +575,8 @@ function getMt5DaemonSlot(daemonKey = 'default') {
       proc: null,
       buffer: '',
       queue: [],
-      active: null
+      active: null,
+      warm: false
     };
     mt5Daemons.set(key, slot);
   }
@@ -670,11 +671,14 @@ function ensureMt5Daemon(daemonKey = 'default') {
   child.stdout?.unref?.();
   child.stderr?.unref?.();
   slot.buffer = '';
+  slot.warm = false;
   let mt5DaemonStderr = '';
   child.stderr.on('data', (chunk) => {
     mt5DaemonStderr = `${mt5DaemonStderr}${chunk.toString('utf8')}`.slice(-600);
   });
   child.stdout.on('data', (chunk) => {
+    // คำตอบที่ค้างมาจาก Daemon ตัวเก่าห้ามไปตอบคำสั่งของตัวใหม่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (slot.proc !== child) return;
     slot.buffer += chunk.toString('utf8');
     let nlIdx;
     while ((nlIdx = slot.buffer.indexOf('\n')) !== -1) {
@@ -683,6 +687,7 @@ function ensureMt5Daemon(daemonKey = 'default') {
       if (!line || !slot.active) continue;
       const item = slot.active;
       slot.active = null;
+      slot.warm = true;
       clearTimeout(item.timer);
       try {
         item.resolve(JSON.parse(line));
@@ -739,6 +744,8 @@ function pumpMt5DaemonQueue(daemonKey = 'default') {
     return;
   }
   slot.active = next;
+  // เริ่มนับเวลาใหม่เมื่อคำสั่งได้ทำจริง ไม่เอาเวลารอคิวมาคิดเป็นเหตุ kill Daemon (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  next.start();
   try {
     child.stdin.write(`${JSON.stringify(next.payload)}\n`, 'utf8');
   } catch (err) {
@@ -747,6 +754,11 @@ function pumpMt5DaemonQueue(daemonKey = 'default') {
     next.resolve({ ok: false, code: 'PYTHON_WRITE_ERROR', error: err.message });
     pumpMt5DaemonQueue(slot.key);
   }
+}
+
+/** Daemon ที่เพิ่งเกิดต้อง mt5.initialize() ก่อน (ได้ถึง ~40 วิ) จึงให้เวลาคำสั่งแรกอย่างน้อย 45 วิ */
+function resolveMt5ExecTimeoutMs(timeoutMs, warm) {
+  return warm ? timeoutMs : Math.max(timeoutMs, 45_000);
 }
 
 function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
@@ -758,7 +770,7 @@ function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
       resolve,
       timer: null
     };
-    entry.timer = setTimeout(() => {
+    const onTimeout = () => {
       if (slot.active === entry) {
         slot.active = null;
         try {
@@ -775,7 +787,13 @@ function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
       }
       resolve({ ok: false, code: 'MT5_TIMEOUT', error: 'MT5 Bridge ใช้เวลาตอบสนองเกินกำหนด' });
       pumpMt5DaemonQueue(slot.key);
-    }, timeoutMs);
+    };
+    entry.start = () => {
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(onTimeout, resolveMt5ExecTimeoutMs(timeoutMs, slot.warm));
+    };
+    // ระหว่างรอคิว: เกินเวลาให้ถอนออกจากคิวเฉยๆ (คำสั่งเทรดที่รอนานเกินจะไม่ถูกส่งย้อนหลัง)
+    entry.timer = setTimeout(onTimeout, timeoutMs);
     slot.queue.push(entry);
     pumpMt5DaemonQueue(slot.key);
   });

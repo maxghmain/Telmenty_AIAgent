@@ -77,6 +77,65 @@ def _get_mt5_pids() -> set[int]:
     return pids
 
 
+def _get_process_exe_path(pid: int) -> str:
+    """อ่าน Path เต็มของ .exe จาก PID คืนค่าว่างถ้าอ่านไม่ได้ เช่น Process รันด้วยสิทธิ์ Administrator (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value or ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _norm_win_path(p: str) -> str:
+    return os.path.normcase(os.path.normpath(str(p))) if p else ""
+
+
+def _mt5_pids_for_path(terminal_path: str, include_unknown: bool = False) -> set[int]:
+    """
+    คืนเฉพาะ PID ของ terminal64.exe ที่เป็นของโปรไฟล์นี้ (เทียบ Path เต็ม) เพื่อไม่ให้บัญชีหนึ่งไปเปิด/kill/กดปุ่ม MT5 ของอีกบัญชี (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    include_unknown=True ใช้ตอนถามว่า "รันอยู่ไหม" (กันเปิดซ้ำ), False ใช้ตอนจะ kill (ไม่แน่ใจ = ไม่แตะ)
+    """
+    pids = _get_mt5_pids()
+    if not terminal_path:
+        return pids if include_unknown else set()
+    target = _norm_win_path(terminal_path)
+    matched: set[int] = set()
+    for pid in pids:
+        exe = _get_process_exe_path(pid)
+        if not exe:
+            if include_unknown:
+                matched.add(pid)
+        elif _norm_win_path(exe) == target:
+            matched.add(pid)
+    return matched
+
+
+def _is_isolated_profile_path(terminal_path: str) -> bool:
+    low = str(terminal_path or "").lower()
+    return ".telmenty" in low and "profiles" in low
+
+
 def _start_continuous_mt5_hider(interval_sec: float = 1.5) -> None:
     """เธรดเบื้องหลังทำงานตลอดอายุของ Daemon คอยเช็คและซ่อนหน้าต่าง MT5 (SW_HIDE) ทุก 1.5 วินาที ไม่ให้ UI เด้งขึ้นมา (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     if sys.platform != "win32":
@@ -207,7 +266,16 @@ def _enable_algo_trading_via_win32(mt5: Any) -> bool:
         user32 = ctypes.windll.user32
         WM_COMMAND = 0x0111
         CMD_ALGO_TRADING = 32851
-        mt5_pids = set(_get_mt5_pids())
+        # ปุ่ม Algo Trading เป็น Toggle: ส่งให้เฉพาะ Terminal ที่ Daemon นี้เชื่อมต่ออยู่ ถ้าระบุไม่ได้ให้ไม่กดเลย (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+        own_dir = _norm_win_path(str(getattr(term_info, "path", "") or ""))
+        if not own_dir:
+            return False
+        mt5_pids = {
+            pid for pid in _get_mt5_pids()
+            if _norm_win_path(os.path.dirname(_get_process_exe_path(pid))) == own_dir
+        }
+        if not mt5_pids:
+            return False
         targets: List[int] = []
 
         @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -215,13 +283,10 @@ def _enable_algo_trading_via_win32(mt5: Any) -> bool:
             buf = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(hwnd, buf, 256)
             if "MetaQuotes::MetaTrader::5" in (buf.value or ""):
-                if not mt5_pids:
+                pid_val = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+                if int(pid_val.value) in mt5_pids:
                     targets.append(hwnd)
-                else:
-                    pid_val = wintypes.DWORD(0)
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-                    if int(pid_val.value) in mt5_pids:
-                        targets.append(hwnd)
             return True
 
         user32.EnumWindows(_collect_cb, 0)
@@ -250,8 +315,8 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
     if not terminal_path:
         return {"ok": False, "error": "ไม่พบ path ของ terminal64.exe"}
     # โปรไฟล์เสริมใต้ .telmenty/trading/profiles/ ต้องเปิดด้วย /portable เพื่อแยก Data Folder ออกจากตัวหลัก 100% (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-    is_isolated_profile = ".telmenty" in terminal_path.lower() and "profiles" in terminal_path.lower()
-    if _get_mt5_pids() and not is_isolated_profile:
+    is_isolated_profile = _is_isolated_profile_path(terminal_path)
+    if _mt5_pids_for_path(terminal_path, include_unknown=True):
         _hide_mt5_windows()
         return {"ok": True, "alreadyRunning": True, "mode": "hidden_existing"}
     if sys.platform != "win32":
@@ -420,9 +485,13 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
     mt5_password = str(payload.get("password", "") or "")
     mt5_server = str(payload.get("server", "") or "").strip()
     allow_launch = bool(payload.get("allowLaunch", True))
+    read_only = bool(payload.get("readOnly", False))
     has_credentials = bool(mt5_login and str(mt5_login).strip().isdigit() and mt5_password)
-    if mt5_path and (has_credentials or action != "ping" or allow_launch or bool(_get_mt5_pids())):
+    if mt5_path and (has_credentials or action != "ping" or allow_launch or bool(_mt5_pids_for_path(mt5_path, include_unknown=True))):
         init_kwargs["path"] = mt5_path
+        # โปรไฟล์เสริม: ถ้า mt5.initialize() เป็นฝ่ายเปิด Terminal เอง ต้องเปิดแบบ portable เหมือนกัน
+        if _is_isolated_profile_path(mt5_path):
+            init_kwargs["portable"] = True
     if mt5_login and str(mt5_login).strip().isdigit():
         init_kwargs["login"] = int(str(mt5_login).strip())
     if mt5_password:
@@ -453,7 +522,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 pass
         just_launched = False
         # เปิด terminal64.exe บน Hidden Virtual Desktop เฉพาะเมื่อ allow_launch=True เพื่อไม่ให้แอบเปิด UI MT5 รัวๆ ตอนแค่เช็กสถานะ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-        if mt5_path and not _get_mt5_pids() and allow_launch:
+        mt5_running_here = bool(_mt5_pids_for_path(mt5_path, include_unknown=True)) if mt5_path else True
+        # ห้ามเปิด MT5 = ห้ามเรียก initialize() ด้วย เพราะ initialize() เปิด Terminal เองได้ หรือไปเกาะ Terminal ของบัญชีอื่น
+        if not allow_launch and not mt5_running_here:
+            return {"ok": False, "code": "MT5_NOT_RUNNING", "error": "MT5 ของบัญชีนี้ยังไม่ได้เปิดอยู่"}
+        if not mt5_running_here and allow_launch:
             _launch_mt5_on_hidden_desktop(mt5_path)
             just_launched = True
             _hide_mt5_windows()
@@ -475,7 +548,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             except Exception:
                 pass
             # ถ้า terminal64.exe ค้างซ่อนอยู่ (PID มีแต่ Pipe ไม่ตอบ -10005/-10004/-10003 และ terminal_info เป็น None) ให้ Auto-Kill PID เก่าแล้วเปิดใหม่ 1 ครั้ง (Cooldown 60s) (15 ธ.ค. 2026 เพิ่ม -10004 No IPC connection)
-            existing_pids = _get_mt5_pids()
+            existing_pids = _mt5_pids_for_path(mt5_path)
             if (
                 attempt == 0
                 and allow_launch
@@ -526,7 +599,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                     }
 
     try:
-        trade_allowed = _enable_algo_trading_via_win32(mt5)
+        if read_only:
+            ti_ro = mt5.terminal_info()
+            trade_allowed = bool(getattr(ti_ro, "trade_allowed", False)) if ti_ro is not None else False
+        else:
+            trade_allowed = _enable_algo_trading_via_win32(mt5)
 
         if action == "ping":
             acc = mt5.account_info()
