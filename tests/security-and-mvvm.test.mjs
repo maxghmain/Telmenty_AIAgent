@@ -8426,3 +8426,14 @@ test('Fix trading:getState Blank Screen & Stop Repeated MT5 UI Popups (v2.219.0)
   assert.match(mainCjs, /eng\.scanAndTradeOnce\(\)/, 'trading:scanNow must call real scanAndTradeOnce()');
   assert.match(bridgePy, /if mt5_path and not _get_mt5_pids\(\) and allow_launch:/, 'mt5Bridge.py must require allow_launch before launching MT5');
 });
+
+test('Continuous MT5 Hider, Instant Local-Quant AI Card & Realtime Open Sync (v2.220.0)', () => {
+  const bridgePy = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.py'), 'utf8');
+  const engineCjs = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+
+  assert.match(bridgePy, /def _start_continuous_mt5_hider\(/, 'mt5Bridge.py must define always-on continuous MT5 hider thread');
+  assert.match(bridgePy, /_start_continuous_mt5_hider\(1\.5\)/, 'mt5Bridge.py daemon must start continuous MT5 hider');
+  assert.match(engineCjs, /const aiData = aiCached\?\.data \|\| \{/, 'tradingEngine must provide instant Local-Quant AI card instead of null/90s');
+  assert.match(appJs, /api\.scanTradingNow\?\.\(\)\.then\(\(fresh\)/, 'openTradingMonitorDirect must trigger immediate live candle & card sync');
+});

@@ -77,6 +77,24 @@ def _get_mt5_pids() -> set[int]:
     return pids
 
 
+def _start_continuous_mt5_hider(interval_sec: float = 1.5) -> None:
+    """เธรดเบื้องหลังทำงานตลอดอายุของ Daemon คอยเช็คและซ่อนหน้าต่าง MT5 (SW_HIDE) ทุก 1.5 วินาที ไม่ให้ UI เด้งขึ้นมา (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    if sys.platform != "win32":
+        return
+    try:
+        import threading
+
+        def _forever_loop() -> None:
+            while True:
+                _hide_mt5_windows()
+                time.sleep(max(0.5, float(interval_sec)))
+
+        t = threading.Thread(target=_forever_loop, daemon=True)
+        t.start()
+    except Exception:
+        pass
+
+
 def _start_hide_mt5_guard(duration_sec: float = 10.0, interval_sec: float = 0.15) -> None:
     """เธรดเบื้องหลังคอยซ่อนหน้าต่าง MT5 (SW_HIDE) ระหว่างที่ mt5.initialize() กำลังบูต เพื่อไม่ให้ UI เด้งบนเครื่องใหม่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     if sys.platform != "win32":
@@ -1193,6 +1211,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
 def main() -> None:
     _ensure_utf8_stdio()
     if "--daemon" in sys.argv:
+        _start_continuous_mt5_hider(1.5)
         for line in sys.stdin:
             raw_line = line.strip()
             if not raw_line:

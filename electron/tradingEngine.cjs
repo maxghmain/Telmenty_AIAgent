@@ -6290,8 +6290,16 @@ class AutoTradingEngine {
     const sessionContext = detectMarketSessionContext(candles, rsi14, m1Eval.zoneStatus || 'MID_RANGE', 'NEUTRAL', new Date(nowMs));
     const aiRefreshMs = 90_000;
     const aiCached = this.aiCache?.[marketId];
-    const aiData = aiCached?.data || null;
-    const aiTtlSec = aiCached?.nextAt ? Math.max(0, Math.round((aiCached.nextAt - nowMs) / 1000)) : Math.round(aiRefreshMs / 1000);
+    // หากยังไม่มีผลจาก Cloud AI ให้ใช้ Local-Quant แสดงบน Card ทันที เพื่อไม่ให้ค้าง "รอ ~90วิ" ตลอดไป (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const aiData = aiCached?.data || {
+      ok: true,
+      signal: m1Eval.signal || 'HOLD',
+      confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))),
+      modelUsed: 'Local-Quant',
+      reasonTh: `${htfTrend?.labelTh || 'แนวโน้มกลาง'} • RSI ${Number(rsi14 || 50).toFixed(1)} • ${m1Eval.reason || 'กำลังติดตามราคาเรียลไทม์'}`,
+      sessionSummary: sessionContext?.yesterdaySummary || ''
+    };
+    const aiTtlSec = aiCached?.nextAt ? Math.max(0, Math.round((aiCached.nextAt - nowMs) / 1000)) : 30;
     if (aiData?.reasonTh) {
       reasons.unshift(`AI (${aiData.modelUsed || 'LLM'}): ${aiData.reasonTh}`);
     }

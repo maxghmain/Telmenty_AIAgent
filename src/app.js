@@ -2798,6 +2798,10 @@ async function init() {
       api.getTradingState?.(),
       api.getMt5Config?.()
     ]);
+    // ดึงกราฟแท่งเทียนสด + Card วิเคราะห์ + ออเดอร์เปิดทันทีเมื่อเปิดหน้าเทรด (ไม่ค้างหน้าเดิมแม้ PAUSED — 16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    api.scanTradingNow?.().then((fresh) => {
+      if (fresh) scheduleTradingRender(fresh);
+    }).catch(() => {});
     if (mt5Cfg) {
       if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
       if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
