@@ -2442,6 +2442,28 @@ function renderTradingChartNow(state) {
   });
 }
 
+/**
+ * ViewModel ของบรรทัด AI บนการ์ดคู่เงิน: มีผล Cloud AI ให้แสดงผล ถ้าไม่มีให้บอกเหตุผลจริง ไม่ค้างที่ "กำลังประมวลผล" (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-14]
+ */
+function buildAiCardView(m, state) {
+  const d = m?.aiDisplay || null;
+  const nextSec = d?.nextAt ? Math.max(0, Math.round((Number(d.nextAt) - Date.now()) / 1000)) : 0;
+  if (d?.status === 'ok' && d.data) return { ai: d.data, nextSec, icon: '', text: '', tip: '' };
+  const t = (th, en, ja) => (currentLang === 'th' ? th : (currentLang === 'ja' ? ja : en));
+  const local = m?.aiAnalysis?.modelUsed === 'Local-Quant' && state?.isRunning
+    ? ` • Local-Quant: ${m.aiAnalysis.reasonTh || ''}`
+    : '';
+  const view = (icon, text, tip = '') => ({ ai: null, nextSec, icon, text: text + local, tip });
+  if (d?.status === 'error') {
+    return view('⚠️', t(`AI ไม่ตอบ • ลองใหม่ใน ${nextSec} วิ`, `AI unavailable • retry in ${nextSec}s`, `AI応答なし • ${nextSec}秒後に再試行`), d.error || '');
+  }
+  if (d?.inFlight) return view('🧠', t('AI กำลังวิเคราะห์...', 'AI analyzing...', 'AI分析中...'));
+  if (state?.executionMode === 'MT5_LOCAL' && !(state?.mt5Status?.ok || state?.mt5Status?.connected)) {
+    return view('🔌', t('รอเชื่อมต่อ MT5 ก่อน AI จึงวิเคราะห์ได้', 'Connect MT5 to get AI analysis', 'AI分析にはMT5接続が必要です'), state?.mt5Status?.error || '');
+  }
+  return view('⏳', t('รอข้อมูลราคาสำหรับ AI', 'Waiting for price data', '価格データ待ち'));
+}
+
 function renderTradingMonitor(state) {
   if (!state) return;
   latestTradingState = state;
@@ -2629,7 +2651,8 @@ function renderTradingMonitor(state) {
           ? `${Number(mn.highCountToday || 0) > 0 ? '🔴' : '🟠'} ข่าววันนี้ (${mnToday.length}): ${mn.nextEvent ? `${mn.nextEvent.timeIct} น. ${mn.nextEvent.country} ${mn.nextEvent.title}` : mnToday[0].title}`
           : `🟢 วันนี้ไม่มีข่าวแรง (${(mn?.currencies || []).join('/') || 'USD'})`);
       const mnColor = mn?.locked ? '#fca5a5' : (Number(mn?.highCountToday || 0) > 0 ? '#fda4af' : (mnToday.length > 0 ? '#fdba74' : '#86efac'));
-      const ai = m.aiAnalysis || null;
+      const aiView = buildAiCardView(m, state);
+      const ai = aiView.ai;
       const vis = m.visionAnalysis || null;
       return `
         <div class="trading-market-card" style="opacity:${isOn ? '1' : '0.48'};">
@@ -2657,8 +2680,8 @@ function renderTradingMonitor(state) {
             const aiSummaryText = ai.reasonTh || ai.newsImpact || ai.psychologyNote || 'กำลังประเมินแนวโน้มตลาด';
             const aiTitle = currentLang === 'th' ? 'AI วิเคราะห์:' : (currentLang === 'ja' ? 'AI分析:' : 'AI Analysis:');
             const secUnit = currentLang === 'th' ? 'วิ' : (currentLang === 'ja' ? '秒' : 's');
-            return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>${aiTitle}</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${Number(m.aiTtlSec || 0)}${secUnit}</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
-          })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;">🧠 ${currentLang === 'th' ? 'AI วิเคราะห์: กำลังประมวลผลรอบแรก...' : (currentLang === 'ja' ? 'AI分析: 初回分析中...' : 'AI Analysis: Initializing...')} (~${Number(m.aiTtlSec || 30)}${currentLang === 'th' ? 'วิ' : (currentLang === 'ja' ? '秒' : 's')})</div>`}
+            return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>${aiTitle}</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${aiView.nextSec}${secUnit}</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
+          })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;" title="${escapeHtml(aiView.tip)}">${aiView.icon} ${escapeHtml(aiView.text)}</div>`}
           <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
         </div>
       `;

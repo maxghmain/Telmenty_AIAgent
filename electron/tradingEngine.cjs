@@ -4556,6 +4556,22 @@ function createDefaultLedger() {
   };
 }
 
+/** ข้อมูลตลาดย่อสำหรับให้ AI วิเคราะห์ตอนบอทหยุด คำนวณจากแท่งเทียนสด ไม่ใช้สัญญาณเก่าที่ค้างใน ledger */
+function buildPausedAiSnapshot(marketId, candles, price) {
+  const last20 = candles.slice(-20);
+  return {
+    marketId,
+    name: marketId,
+    price,
+    rsi14: Number(calcRSI(candles.slice(-30).map((c) => Number(c.close)), 14) || 50),
+    supportLevel: Math.min(...last20.map((c) => Number(c.low))),
+    resistanceLevel: Math.max(...last20.map((c) => Number(c.high))),
+    signal: 'HOLD',
+    zoneStatus: 'PAUSED_VIEW',
+    sessionContext: detectMarketSessionContext(candles)
+  };
+}
+
 class AutoTradingEngine {
   constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain }) {
     this.dataDir = dataDir;
@@ -4750,7 +4766,7 @@ class AutoTradingEngine {
     const compactAnalyses = {};
     for (const [k, v] of Object.entries(this.ledger.latestAnalyses || {})) {
       if (!v || typeof v !== 'object') continue;
-      const { recentCandles, ...rest } = v;
+      const { recentCandles, aiDisplay, ...rest } = v;
       if (Array.isArray(recentCandles) && recentCandles.length > 0) {
         this.runtimeCandles[k] = recentCandles;
       }
@@ -4900,6 +4916,7 @@ class AutoTradingEngine {
       if (!v || typeof v !== 'object') continue;
       hydratedAnalyses[k] = {
         ...v,
+        aiDisplay: this.aiDisplay?.[k] || null,
         recentCandles: Array.isArray(v.recentCandles) && v.recentCandles.length > 0
           ? v.recentCandles
           : (this.runtimeCandles[k] || [])
@@ -6370,66 +6387,8 @@ class AutoTradingEngine {
     };
     this.ledger.latestAnalyses[marketId] = analysisSnapshot;
 
-    // เรียก AI Analyst เบื้องหลังทุก 90 วินาที (Non-blocking + ใช้ D1 ai_analysis_cache กลาง) เพื่อให้การ์ดแสดงข้อมูล AI ครบทุกคู่
-    if (this.askAiAnalyst && isMarketEnabled && (!aiCached || (nowMs - Number(aiCached.at || 0)) >= aiRefreshMs) && !this.aiInFlight?.[marketId]) {
-      if (!this.aiInFlight) this.aiInFlight = {};
-      this.aiInFlight[marketId] = true;
-      const balForAi = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
-      this.askAiAnalyst(analysisSnapshot, {
-        balance: balForAi,
-        currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
-        openPositionsCount: kept.length,
-        sameMarketCount: kept.filter((p) => p.marketId === marketId).length,
-        aiMemorySummary: this.getAiMemorySummary(marketId)
-      }).then((aiRes) => {
-        const doneAt = Date.now();
-        if (aiRes && aiRes.ok) {
-          this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + aiRefreshMs, ttlSec: Math.round(aiRefreshMs / 1000), data: aiRes };
-          this.saveSharedAiAnalysisCacheFile();
-          if (this.ledger.latestAnalyses?.[marketId]) {
-            this.ledger.latestAnalyses[marketId].aiAnalysis = aiRes;
-            this.ledger.latestAnalyses[marketId].aiTtlSec = Math.round(aiRefreshMs / 1000);
-            this.emitState();
-          }
-        } else {
-          // Fallback สมอง AI เชิงปริมาณ (Local-Quant) เมื่อ Cloud AI/LLM ยังไม่ตอบ เพื่อไม่ให้หน้าจอค้าง "~90วิ" ตลอดไป (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-          const retryMs = 30_000;
-          const fallbackAi = {
-            ok: true,
-            signal: m1Eval.signal || 'HOLD',
-            confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))),
-            modelUsed: 'Local-Quant',
-            reasonTh: `${htfTrend?.labelTh || 'แนวโน้มกลาง'} • RSI ${Number(rsi14 || 50).toFixed(1)} • ${m1Eval.reason || 'รอจังหวะเข้าโซน'}`,
-            sessionSummary: sessionContext?.yesterdaySummary || ''
-          };
-          this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + retryMs, ttlSec: 30, data: fallbackAi };
-          if (this.ledger.latestAnalyses?.[marketId]) {
-            this.ledger.latestAnalyses[marketId].aiAnalysis = fallbackAi;
-            this.ledger.latestAnalyses[marketId].aiTtlSec = 30;
-            this.emitState();
-          }
-        }
-      }).catch(() => {
-        const doneAt = Date.now();
-        const retryMs = 30_000;
-        const fallbackAi = {
-          ok: true,
-          signal: m1Eval.signal || 'HOLD',
-          confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))),
-          modelUsed: 'Local-Quant',
-          reasonTh: `${htfTrend?.labelTh || 'แนวโน้มกลาง'} • RSI ${Number(rsi14 || 50).toFixed(1)} • โหมดสำรองระหว่างรอ Cloud AI`,
-          sessionSummary: sessionContext?.yesterdaySummary || ''
-        };
-        this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + retryMs, ttlSec: 30, data: fallbackAi };
-        if (this.ledger.latestAnalyses?.[marketId]) {
-          this.ledger.latestAnalyses[marketId].aiAnalysis = fallbackAi;
-          this.ledger.latestAnalyses[marketId].aiTtlSec = 30;
-          this.emitState();
-        }
-      }).finally(() => {
-        if (this.aiInFlight) this.aiInFlight[marketId] = false;
-      });
-    }
+    // Cloud AI ใช้แสดงบนการ์ดเท่านั้น: ผลไม่เข้า aiCache จึงไม่มีผลกับ AI Veto / การเข้าไม้ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    this.requestAiDisplay(marketId, analysisSnapshot, { enabled: isMarketEnabled });
     if (!this.ledger.activePlans || typeof this.ledger.activePlans !== 'object') this.ledger.activePlans = {};
     this.ledger.activePlans[marketId] = M1_ENGULF_BOUNCE_PLAN_ID;
 
@@ -6928,24 +6887,7 @@ class AutoTradingEngine {
         this.visionInFlight[marketId] = false;
       });
     }
-    if (this.askAiAnalyst && isMarketEnabled && (!aCached || (nowMs - Number(aCached.at || 0)) >= cfg.refreshIntervalMs) && !this.aiInFlight?.[marketId]) {
-      if (!this.aiInFlight) this.aiInFlight = {};
-      this.aiInFlight[marketId] = true;
-      const balanceNow = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
-      this.askAiAnalyst(ctxSnap, {
-        balance: balanceNow,
-        currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
-        openPositionsCount: kept.length,
-        sameMarketCount: kept.filter((p) => p.marketId === marketId).length,
-        aiMemorySummary: this.getAiMemorySummary(marketId)
-      }).then((aiRes) => {
-        if (aiRes && aiRes.ok) {
-          this.aiCache[marketId] = { at: Date.now(), nextAt: Date.now() + cfg.refreshIntervalMs, ttlSec: Math.round(cfg.refreshIntervalMs / 1000), data: aiRes };
-        }
-      }).catch(() => {}).finally(() => {
-        this.aiInFlight[marketId] = false;
-      });
-    }
+    this.requestAiDisplay(marketId, ctxSnap, { enabled: isMarketEnabled });
 
     const vData = (vCached && (nowMs - Number(vCached.at || 0)) < cfg.refreshIntervalMs * 2) ? vCached.data : null;
     const aData = (aCached && (nowMs - Number(aCached.at || 0)) < cfg.refreshIntervalMs * 2) ? aCached.data : null;
@@ -7269,6 +7211,44 @@ class AutoTradingEngine {
    * รีเฟรชข้อมูลหน้าเทรดตอนบอทไม่ได้รัน: แท่งเทียน ยอดเงิน และไม้จาก MT5 (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17]
    * ไม่เรียกคำสั่งเทรดใดๆ, ไม่เปิด/kill MT5 (allowLaunch=false) และไม่กดปุ่ม Algo Trading (readOnly=true)
    */
+  /**
+   * ขอบทวิเคราะห์ Cloud AI มาแสดงบนการ์ดคู่เงิน (16 ธ.ค. 2026 ผู้ใช้สั่ง: แสดงผลอย่างเดียว) [RULE-4, RULE-17]
+   * ผลเก็บใน this.aiDisplay แยกจาก this.aiCache โดยเจตนา — aiCache คือค่าที่ AI Veto, การเลือกแผน
+   * และ allowAdditionalOrder อ่าน ห้ามเอาผลนี้ไปใส่ที่นั่นจนกว่าผู้ใช้จะสั่งเปิดให้ AI มีผลกับการเทรด
+   * บอทรันอยู่ถามทุก 90 วิ, บอทหยุดถามทุก 5 นาที, ถ้าไม่ตอบลองใหม่ใน 60 วิ
+   */
+  requestAiDisplay(marketId, snapshot, { paused = false, enabled = true } = {}) {
+    if (!this.askAiAnalyst || !enabled || !snapshot || !this.isAuthorizedFn()) return null;
+    if (!this.aiDisplay) this.aiDisplay = {};
+    const prev = this.aiDisplay[marketId];
+    if (prev && (prev.inFlight || Date.now() < Number(prev.nextAt || 0))) return null;
+    this.aiDisplay[marketId] = { ...(prev || {}), inFlight: true, status: prev?.data ? prev.status : 'loading' };
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('AI_TIMEOUT')), this.aiDisplayTimeoutMs || 30_000);
+      timer.unref?.();
+    });
+    const call = Promise.resolve().then(() => this.askAiAnalyst({ name: marketId, ...snapshot, marketId }, {
+      balance: Number(this.ledger.mt5Status?.balance) || Number(this.ledger.balanceUsd || 0),
+      currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
+      openPositionsCount: (this.ledger.openPositions || []).length,
+      sameMarketCount: (this.ledger.openPositions || []).filter((p) => p.marketId === marketId).length,
+      aiMemorySummary: this.getAiMemorySummary(marketId)
+    }));
+    return Promise.race([call, timeout]).then((res) => {
+      if (!res?.ok) throw new Error(res?.error || 'AI_NO_RESPONSE');
+      this.aiDisplay[marketId] = { status: 'ok', data: res, at: Date.now(), nextAt: Date.now() + (paused ? 300_000 : 90_000) };
+      this.saveSharedAiAnalysisCacheFile();
+    }).catch((err) => {
+      const error = String(err?.message || err).slice(0, 160);
+      this.aiDisplay[marketId] = { status: 'error', error, at: Date.now(), nextAt: Date.now() + 60_000 };
+      this.logError('trading:aiDisplay', new Error(`${marketId}: ${error}`));
+    }).finally(() => {
+      clearTimeout(timer);
+      this.onStateUpdate(this.getState());
+    });
+  }
+
   refreshLiveViewReadOnly() {
     if (this.loopActive && this.ledger.autoEnabled) return Promise.resolve(this.getState());
     if (this.liveViewInFlight) return this.liveViewInFlight;
@@ -7328,6 +7308,7 @@ class AutoTradingEngine {
             recentCandles: recent,
             updatedAt: new Date().toISOString()
           };
+          if (enabled.has(m)) this.requestAiDisplay(m, buildPausedAiSnapshot(m, recent, this.ledger.latestAnalyses[m].price), { paused: true });
         }
         this.onStateUpdate(this.getState());
       } catch (err) {
@@ -7669,29 +7650,7 @@ class AutoTradingEngine {
               analysis.winProbability = Number(Math.max(45, analysis.winProbability - 8).toFixed(1));
             }
           }
-          const isExpired = !cached || Date.now() >= Number(cached.nextAt || 0);
-          if (isExpired && !this.aiInFlight[marketId]) {
-            this.aiInFlight[marketId] = true;
-            this.askAiAnalyst(analysis, {
-              balance: this.ledger.executionMode === 'MT5_LOCAL' && Number(this.ledger.mt5Status?.balance) > 0
-                ? Number(this.ledger.mt5Status.balance)
-                : Number(this.ledger.balanceUsd || 500),
-              currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
-              openPositionsCount: this.ledger.openPositions.length,
-              sameMarketCount: this.ledger.openPositions.filter((p) => p.marketId === marketId).length,
-              todaySim,
-              aiMemorySummary: this.getAiMemorySummary(marketId)
-            }).then((aiRes) => {
-              if (aiRes && aiRes.ok) {
-                const ttlMs = pickRandomAiTtlMs();
-                const nextAt = Date.now() + ttlMs;
-                const ttlSec = Math.round(ttlMs / 1000);
-                this.aiCache[marketId] = { at: Date.now(), nextAt, ttlSec, data: aiRes };
-              }
-            }).catch(() => {}).finally(() => {
-              this.aiInFlight[marketId] = false;
-            });
-          }
+          this.requestAiDisplay(marketId, analysis, { enabled: true });
         }
         const sameMarketOpenCount = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId).length;
         const sameMarketPendingCount = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId).length;
@@ -9836,15 +9795,15 @@ function evaluateAiDirectionVeto({ signal = 'HOLD', aiData = null, minConfidence
  */
 AutoTradingEngine.prototype.saveSharedAiAnalysisCacheFile = function saveSharedAiAnalysisCacheFile() {
   try {
-    const cacheDir = path.join(os.homedir(), '.telmenty');
-    if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+    const cacheDir = this.dataDir || path.join(os.homedir(), '.telmenty');
+    if (!fsSync.existsSync(cacheDir)) fsSync.mkdirSync(cacheDir, { recursive: true });
     const cachePath = path.join(cacheDir, 'ai-analysis-cache.json');
     const payload = {
       updatedAt: new Date().toISOString(),
       ttlMs: 300_000,
-      entries: this.aiCache || {}
+      entries: this.aiDisplay || {}
     };
-    fs.writeFileSync(cachePath, JSON.stringify(payload, null, 2), 'utf8');
+    fsSync.writeFileSync(cachePath, JSON.stringify(payload, null, 2), 'utf8');
     return true;
   } catch {
     return false;

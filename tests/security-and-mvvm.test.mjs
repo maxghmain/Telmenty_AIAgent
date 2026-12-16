@@ -8138,7 +8138,7 @@ test('AI Brain Analysis Box Always Visible on Trading Cards (v2.203.0)', async (
   const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
   assert.match(appSrc, /AI วิเคราะห์:/);
   assert.match(appSrc, /ai\.reasonTh \|\| ai\.newsImpact \|\| ai\.psychologyNote/);
-  assert.match(appSrc, /กำลังประมวลผลรอบแรก\.\.\./);
+  assert.match(appSrc, /function buildAiCardView\(m, state\)/); // v2.224: ไม่มีผล AI ให้บอกสถานะจริง แทนข้อความค้าง "กำลังประมวลผลรอบแรก"
 });
 
 test('Backtest 7D vs 30D Span Guard & Adaptive MT5 Timeframe (v2.204.0)', async () => {

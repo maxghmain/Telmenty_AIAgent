@@ -3564,8 +3564,8 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
         messages: [{ role: 'user', content: prompt }],
         systemPrompt: analystSystemPrompt,
         purpose: 'TRADING_ANALYST',
-        marketId,
-        cacheKey: `TRADING_ANALYST::${marketId}`,
+        marketId: String(analysis.marketId || ''),
+        cacheKey: `TRADING_ANALYST::${String(analysis.marketId || '')}`,
         cacheTtlMs: 15_000
       }).catch(() => null);
       if (proxyRes?.ok) {
