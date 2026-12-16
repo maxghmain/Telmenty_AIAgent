@@ -3518,7 +3518,7 @@ const ensureProfileMt5Brand = createBrandGuard({
     if (!profile) return ''; // หน้าถูกลบแล้ว ไม่แตะไฟล์
     if (mt5Profile.brokerKeyOf(profile, BROKER_MT5_CATALOG) !== 'global') return resolveMt5SourceForProfile(pid);
     // หน้า Global MT5 ไม่ได้ระบุโบรกเกอร์ไว้ ใช้ Server ของบัญชีเป็นตัวบอก
-    return server ? findBrokerMt5TerminalPath(server) : '';
+    return mt5Profile.findSourceForServer(server, BROKER_MT5_CATALOG, findBrokerMt5TerminalPath);
   },
   stopDaemon: (pid) => stopMt5Daemon('MT5_RECONFIG', { profileId: pid }),
   logError: (err, meta) => logAppError('trading:mt5Brand', err, meta)

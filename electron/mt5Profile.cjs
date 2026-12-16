@@ -71,6 +71,30 @@ function brokerKeyOf(profile, catalog) {
 }
 
 /**
+ * ชื่อที่ผู้ใช้พิมพ์ หรือส่วนหน้าของ Server -> id โบรกเกอร์ใน Catalog ('' = ไม่แน่ใจ)
+ * ต้องตรงทั้งชื่อ (ยอมให้ต่อท้ายได้ 2 ตัว เช่น ICMarketsSC) ห้ามเทียบแบบ "มีคำนี้อยู่ข้างใน"
+ * เพราะ MaxMarkets มีตัว xm และผลลัพธ์นี้ถูกใช้ตัดสินใจเขียนทับ MT5 (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function catalogKeyForName(name, catalog) {
+  const compact = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const wanted = compact(String(name || '').replace(/\(.*?\)/g, '').replace(/metatrader\s*5|\bmt5\b/gi, ''));
+  if (!wanted) return '';
+  for (const entry of Object.values(catalog)) {
+    if (entry.id === 'global') continue;
+    const label = compact(String(entry.label).replace(/\(.*?\)/g, ''));
+    if (wanted === entry.id || wanted === label) return entry.id;
+    if (label.length >= 8 && wanted.startsWith(label) && wanted.length - label.length <= 2) return entry.id;
+  }
+  return '';
+}
+
+/** MT5 ต้นฉบับที่ Server ของบัญชีบ่งบอก เช่น "XMGlobal-MT5 10" -> XM */
+function findSourceForServer(server, catalog, findBroker) {
+  const key = catalogKeyForName(String(server || '').split('-')[0], catalog);
+  return key ? (findBroker(key) || '') : '';
+}
+
+/**
  * terminal64.exe ต้นฉบับของหน้าเทรด (16 ธ.ค. 2026 ผู้ใช้สั่ง)
  * หน้าที่ระบุโบรกเกอร์ต้องได้ MT5 ของโบรกเกอร์นั้นเท่านั้น หาไม่เจอให้คืนค่าว่าง ห้ามหยิบของโบรกเกอร์อื่นมาแทน
  * เฉพาะหน้า "Global MT5" ที่ใช้ MT5 ตัวไหนในเครื่องก็ได้
@@ -84,7 +108,11 @@ function resolveBrokerSource({ profile, catalog, findBroker, listInstalled, find
   // เลือกจากรายการ "(Installed)": ต้องตรงกับชื่อโฟลเดอร์ทั้งชื่อ
   const label = String(profile?.brokerLabel || '').replace(/\s*\(installed\)\s*$/i, '').trim().toLowerCase();
   if (!label) return '';
-  return listInstalled().find((exe) => path.basename(path.dirname(exe)).toLowerCase() === label) || '';
+  const exact = listInstalled().find((exe) => path.basename(path.dirname(exe)).toLowerCase() === label);
+  if (exact) return exact;
+  // พิมพ์ชื่อโบรกเกอร์เองโดยไม่เลือกจากรายการ เช่น "XM Global"
+  const named = catalogKeyForName(label, catalog);
+  return named ? (findBroker(named) || '') : '';
 }
 
 async function copyDirWithoutAccounts(src, dst, overwrite) {
@@ -183,6 +211,8 @@ module.exports = {
   pickSourceTerminal,
   brokerKeyOf,
   resolveBrokerSource,
+  catalogKeyForName,
+  findSourceForServer,
   provisionProfileMt5,
   resolvePathForSave,
   writeVaultFile

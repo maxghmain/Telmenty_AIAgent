@@ -14,6 +14,9 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const mt5Profile = require('./mt5Profile.cjs');
 
+/** มีไฟล์นี้ = เคยเริ่มซ่อมแล้วยังไม่จบ ไฟล์ในโฟลเดอร์อาจผสมสองโบรกเกอร์ ดู terminal.lic อย่างเดียวไม่ได้ */
+const PENDING_FILE = '.telmenty-repair-pending';
+
 function readLicense(terminalExe) {
   try { return fs.readFileSync(path.join(path.dirname(terminalExe), 'Config', 'terminal.lic')); } catch { return null; }
 }
@@ -73,7 +76,12 @@ function createBrandGuard({
     const own = mt5Profile.getOwnTerminalPath(home, profileId);
     if (!fs.existsSync(own)) return { ok: true };
     const expected = await resolveExpectedSource(profileId, server);
-    if (!expected || !hasForeignLicense(own, expected, listInstalled())) {
+    const pending = path.join(path.dirname(own), PENDING_FILE);
+    const unfinished = fs.existsSync(pending);
+    if (!expected) {
+      return unfinished ? { ok: false, error: 'MT5 ของหน้านี้ซ่อมค้างไว้ และหา MT5 ต้นฉบับของโบรกเกอร์ไม่พบ' } : { ok: true };
+    }
+    if (!unfinished && !hasForeignLicense(own, expected, listInstalled())) {
       lastFailure.delete(profileId);
       return { ok: true };
     }
@@ -82,6 +90,7 @@ function createBrandGuard({
 
     const brand = path.basename(path.dirname(expected));
     let detail = '';
+    fs.writeFileSync(pending, new Date(now()).toISOString());
     for (let attempt = 0; attempt < 4; attempt += 1) {
       stopDaemon(profileId);
       try {
@@ -92,6 +101,7 @@ function createBrandGuard({
       await sleep(700);
       const res = await mt5Profile.provisionProfileMt5({ home, profileId, sourceExe: expected, replace: true });
       if (res.ok && readLicense(own)?.equals(readLicense(expected))) {
+        fs.rmSync(pending, { force: true });
         lastFailure.delete(profileId);
         return { ok: true, healed: true };
       }
