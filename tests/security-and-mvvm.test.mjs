@@ -8321,3 +8321,21 @@ test('VIP Multi-Broker Permission Gate, Quota & Real-time DB Expiry Sync (v2.210
   assert.match(htmlSrc, /id="multi-broker-vip-locked"/);
   assert.match(appSrc, /renderMultiBrokerModal/);
 });
+
+
+test('3-Language UI/NSIS, Network Locale Auto-Detect & AI Analysis DB Sync/Reload (v2.211.0)', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.build?.nsis?.displayLanguageSelector, true, 'NSIS must enable displayLanguageSelector');
+  assert.deepEqual(pkg.build?.nsis?.installerLanguages, ['th_TH', 'en_US', 'ja_JP'], 'NSIS must support TH, EN, JA');
+
+  const i18nSrc = fs.readFileSync(path.join(ROOT, 'src/services/i18n.js'), 'utf8');
+  assert.match(i18nSrc, /\bja:\s*\{/, 'i18n.js must include Japanese (ja) dictionary');
+
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
+  assert.match(mainSrc, /ipcMain\.handle\('app:detectLocale'/, 'main.cjs must expose app:detectLocale IPC');
+  assert.match(mainSrc, /cloudClient\?\.fetchAiAnalyses/, 'trading:scanNow must reload AI analyses from DB');
+  assert.match(mainSrc, /cloudClient\?\.saveAiAnalyses/, 'AI analysis must auto-save to DB');
+
+  const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron/cloudClient.cjs'), 'utf8');
+  assert.match(cloudSrc, /\/api\/agent\/ai\/analysis/, 'cloudClient.cjs must target /api/agent/ai/analysis');
+});

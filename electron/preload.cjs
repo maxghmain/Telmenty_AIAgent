@@ -133,6 +133,7 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   deleteSession: (sessionId) => ipcRenderer.invoke('sessions:delete', sessionId),
   getBrainState: () => ipcRenderer.invoke('brain:getState'),
   saveBrainState: (patch) => ipcRenderer.invoke('brain:saveState', patch),
+  detectAppLocale: () => ipcRenderer.invoke('app:detectLocale'),
   appendBrainTranscript: (payload) => ipcRenderer.invoke('brain:appendTranscript', payload),
   externalizeBrainStep: (payload) => ipcRenderer.invoke('brain:externalizeStep', payload),
 

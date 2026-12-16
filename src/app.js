@@ -162,46 +162,51 @@ function showToast(msg) {
 }
 
 function applyLanguage(lang) {
-  currentLang = lang;
-  document.documentElement.lang = lang;
-  const t = I18N[lang];
+  const safeLang = (lang === 'th' || lang === 'ja' || lang === 'en') ? lang : 'en';
+  currentLang = safeLang;
+  document.documentElement.lang = safeLang;
+  const t = I18N[safeLang] || I18N.en;
+  const pick3 = (thText, enText, jaText) => (safeLang === 'th' ? thText : (safeLang === 'ja' ? jaText : enText));
+
   $('txt-app-title').textContent = t.appTitle;
-  $('lbl-settings-title').textContent = lang === 'th'
-    ? 'ตั้งค่า (Settings)'
-    : 'Settings';
-  $('lbl-nav-hub').textContent = lang === 'th' ? 'ศูนย์รวม Key ฟรี' : 'Free API Key Hub';
-  $('lbl-nav-vault').textContent = lang === 'th' ? 'คลัง API Key Pool' : 'API Key Pool';
-  $('lbl-nav-language').textContent = lang === 'th' ? 'ภาษา (Language)' : 'Language';
-  $('lbl-hub-title').textContent = lang === 'th'
-    ? 'ศูนย์รวมสมัคร Free API Key (11 ค่ายฟรี)'
-    : t.hubTitle;
+  $('lbl-settings-title').textContent = pick3('ตั้งค่า (Settings)', 'Settings', '設定 (Settings)');
+  $('lbl-nav-hub').textContent = pick3('ศูนย์รวม Key ฟรี', 'Free API Key Hub', '無料APIキーハブ');
+  $('lbl-nav-vault').textContent = pick3('คลัง API Key Pool', 'API Key Pool', 'APIキープール');
+  $('lbl-nav-language').textContent = pick3('ภาษา (Language)', 'Language', '言語 (Language)');
+  $('lbl-hub-title').textContent = pick3('ศูนย์รวมสมัคร Free API Key (11 ค่ายฟรี)', t.hubTitle, t.hubTitle);
   $('lbl-hub-desc').textContent = t.hubDesc;
   $('lbl-vault-title').textContent = t.vaultTitle;
-  $('lbl-lang-title').textContent = lang === 'th' ? 'ภาษาที่แสดงผล (Language)' : 'Display Language';
-  $('lbl-lang-desc').textContent = lang === 'th'
-    ? 'เลือกภาษาหลักสำหรับหน้าจอโปรแกรม Telmenty Agent AI'
-    : 'Select the display language for Telmenty Agent AI.';
+  $('lbl-lang-title').textContent = pick3('ภาษาที่แสดงผล (Language)', 'Display Language', '表示言語 (Language)');
+  $('lbl-lang-desc').textContent = pick3(
+    'เลือกภาษาหลักสำหรับหน้าจอโปรแกรม Telmenty Agent AI (รองรับตรวจจับจาก Network อัตโนมัติ)',
+    'Select the display language for Telmenty Agent AI (supports Network auto-detection).',
+    'Telmenty Agent AIの表示言語を選択します（ネットワーク自動検出対応）。'
+  );
 
   // RULE-20: อัปเดตคำอธิบาย Tooltip (data-tip) แทนการเขียนทับไอคอน SVG
   $('btn-open-add-key').dataset.tip = t.btnAddKey;
-  $('btn-compact-session').dataset.tip = lang === 'th' ? 'ย่อบริบทสนทนา (Compact)' : 'Compact Session';
-  $('btn-stop-chat').dataset.tip = lang === 'th' ? 'หยุดการทำงานของ Agent (Stop)' : 'Stop Agent';
+  $('btn-compact-session').dataset.tip = pick3('ย่อบริบทสนทนา (Compact)', 'Compact Session', 'セッション圧縮 (Compact)');
+  $('btn-stop-chat').dataset.tip = pick3('หยุดการทำงานของ Agent (Stop)', 'Stop Agent', 'エージェント停止 (Stop)');
   $('btn-send-chat').dataset.tip = t.btnSend;
-  $('btn-open-settings').dataset.tip = lang === 'th' ? 'ตั้งค่า & ศูนย์รวม Free API Key Hub' : 'Settings & Free API Key Hub';
-  $('btn-ide-open-folder').dataset.tip = lang === 'th' ? 'เพิ่มโปรเจกต์ใหม่ (+ Add Project)' : 'Add Workspace Project';
-  $('btn-toggle-explorer').dataset.tip = lang === 'th' ? 'แสดง / ซ่อน Explorer' : 'Show / Hide Explorer';
-  $('btn-ide-refresh-files').dataset.tip = lang === 'th' ? 'รีเฟรชรายการไฟล์' : 'Refresh Explorer';
-  $('btn-clear-session').dataset.tip = lang === 'th' ? 'เริ่ม Session ใหม่' : 'New Session';
+  $('btn-open-settings').dataset.tip = pick3('ตั้งค่า & ศูนย์รวม Free API Key Hub', 'Settings & Free API Key Hub', '設定 & 無料APIキーハブ');
+  $('btn-ide-open-folder').dataset.tip = pick3('เพิ่มโปรเจกต์ใหม่ (+ Add Project)', 'Add Workspace Project', 'プロジェクトを追加');
+  $('btn-toggle-explorer').dataset.tip = pick3('แสดง / ซ่อน Explorer', 'Show / Hide Explorer', 'エクスプローラー表示/非表示');
+  $('btn-ide-refresh-files').dataset.tip = pick3('รีเฟรชรายการไฟล์', 'Refresh Explorer', 'ファイル一覧を更新');
+  $('btn-clear-session').dataset.tip = pick3('เริ่ม Session ใหม่', 'New Session', '新しいセッション');
+  if ($('btn-trading-scan')) {
+    $('btn-trading-scan').dataset.tip = t.btnScanReloadDb || pick3('โหลดผลวิเคราะห์ AI ล่าสุดจาก DB', 'Reload latest AI Analysis from DB', 'DBから最新のAI分析を再読み込み');
+  }
   $('lbl-modal-add-key').textContent = t.modalAddKeyTitle;
   $('btn-add-key-cancel').dataset.tip = t.modalCancel;
   $('btn-add-key-confirm').dataset.tip = t.modalConfirm;
-  $('lbl-rename-session-title').textContent = lang === 'th' ? 'เปลี่ยนชื่อ Session' : 'Rename Session';
-  $('lbl-rename-session-input').textContent = lang === 'th' ? 'ชื่อ Session ใหม่' : 'New Session Name';
-  $('menu-session-rename').textContent = lang === 'th' ? '✏️ เปลี่ยนชื่อ' : '✏️ Rename';
-  $('menu-session-delete').textContent = lang === 'th' ? '🗑️ ลบ Session' : '🗑️ Delete';
+  $('lbl-rename-session-title').textContent = pick3('เปลี่ยนชื่อ Session', 'Rename Session', 'セッション名を変更');
+  $('lbl-rename-session-input').textContent = pick3('ชื่อ Session ใหม่', 'New Session Name', '新しいセッション名');
+  $('menu-session-rename').textContent = pick3('✏️ เปลี่ยนชื่อ', '✏️ Rename', '✏️ 名前を変更');
+  $('menu-session-delete').textContent = pick3('🗑️ ลบ Session', '🗑️ Delete', '🗑️ 削除');
 
-  $('btn-lang-th').classList.toggle('active', lang === 'th');
-  $('btn-lang-en').classList.toggle('active', lang === 'en');
+  $('btn-lang-th')?.classList.toggle('active', safeLang === 'th');
+  $('btn-lang-en')?.classList.toggle('active', safeLang === 'en');
+  $('btn-lang-ja')?.classList.toggle('active', safeLang === 'ja');
   renderProviderHub();
 }
 
@@ -1809,6 +1814,7 @@ function wireEvents() {
   };
   $('btn-lang-th').onclick = () => switchLanguage('th');
   $('btn-lang-en').onclick = () => switchLanguage('en');
+  if ($('btn-lang-ja')) $('btn-lang-ja').onclick = () => switchLanguage('ja');
 
   // Settings Left Menu Navigation
   document.querySelectorAll('.settings-nav-item[data-settings-tab]').forEach((btn) => {
@@ -2642,8 +2648,15 @@ async function init() {
       sessionVM.trustMode = brain.trustMode;
       $('agent-trust-select').value = brain.trustMode;
     }
-    if (brain?.lang === 'th' || brain?.lang === 'en') {
+    if (brain?.lang === 'th' || brain?.lang === 'en' || brain?.lang === 'ja') {
       applyLanguage(brain.lang);
+    } else if (api.detectAppLocale) {
+      // ตรวจจับภาษาอัตโนมัติจาก Network Region / OS Locale ในการเปิดครั้งแรก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const detected = await api.detectAppLocale().catch(() => null);
+      if (detected?.lang) {
+        applyLanguage(detected.lang);
+        await api.saveBrainState?.({ lang: detected.lang }).catch(() => {});
+      }
     }
     if (Array.isArray(brain?.workspaces)) {
       workspaces = brain.workspaces.filter(Boolean);

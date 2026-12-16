@@ -727,6 +727,26 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     seedBrain,
     recordTradeOrder,
     listTradeOrders,
+    /**
+     * ดึงผลวิเคราะห์ AI ล่าสุดทุกคู่เงินจากตาราง agent_ai_analyses บน Cloudflare D1
+     * เพื่อใช้แสดงผลทันทีและให้ปุ่ม Scan ทำหน้าที่ Reload จาก DB แทนการยิง AI ซ้ำ (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+     */
+    async fetchAiAnalyses() {
+      if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน', analyses: {} };
+      return apiFetch('/api/agent/ai/analysis', { method: 'GET' });
+    },
+    /**
+     * บันทึก/อัปเดตผลวิเคราะห์ AI ลงตาราง agent_ai_analyses บน Cloudflare D1 อัตโนมัติ (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+     */
+    async saveAiAnalyses(items) {
+      if (!state.token) return { ok: false, error: 'กรุณา Login ก่อน' };
+      const list = Array.isArray(items) ? items : (items ? [items] : []);
+      if (list.length === 0) return { ok: true, savedCount: 0 };
+      return apiFetch('/api/agent/ai/analysis', {
+        method: 'POST',
+        body: { items: list }
+      });
+    },
     syncOrderManager,
     completeOrderManagerCommand,
     checkLatestRelease,

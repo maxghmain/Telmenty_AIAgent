@@ -4051,6 +4051,23 @@ ipcMain.handle('trading:scanChartVision', async (_event, { marketId = 'XAUUSD' }
     if (eng.ledger?.latestAnalyses?.[cleanId]) {
       eng.ledger.latestAnalyses[cleanId].visionAnalysis = vRes;
     }
+    // บันทึกผลวิเคราะห์ AI ลงตาราง agent_ai_analyses บน Cloudflare D1 อัตโนมัติ (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+    if (cloudClient?.saveAiAnalyses) {
+      cloudClient.saveAiAnalyses([{
+        marketId: cleanId,
+        signal: analysis?.signal || vRes?.signal || 'HOLD',
+        score: Number(analysis?.score ?? 50),
+        confidence: Number(analysis?.confidence ?? vRes?.confidence ?? 50),
+        reasoning: String(analysis?.reasoning || analysis?.summary || ''),
+        visionSummary: String(vRes?.summary || vRes?.reasoning || ''),
+        indicators: {
+          price: analysis?.price ?? null,
+          rsi: analysis?.rsi ?? null,
+          support: analysis?.support ?? null,
+          resistance: analysis?.resistance ?? null
+        }
+      }]).catch(() => {});
+    }
     eng.onStateUpdate(eng.getState());
   }
   return vRes;
@@ -4283,10 +4300,77 @@ ipcMain.handle('trading:toggleEngine', async (_event, { enabled } = {}) => {
   else eng.stopLoop();
   return eng.getState();
 });
+/**
+ * ตรวจจับภาษาอัตโนมัติจาก Network Region (IP Geolocation) + Fallback เป็น OS Locale
+ * รองรับ 3 ภาษาหลัก: ไทย (th), อังกฤษ (en), ญี่ปุ่น (ja) (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-8, RULE-17, RULE-30]
+ */
+ipcMain.handle('app:detectLocale', async () => {
+  const mapCountryToLang = (cc) => {
+    const code = String(cc || '').trim().toUpperCase();
+    if (code === 'TH') return 'th';
+    if (code === 'JP') return 'ja';
+    return 'en';
+  };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch('https://ipwho.is/?fields=success,country_code', { signal: controller.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.success && data?.country_code) {
+        return {
+          ok: true,
+          lang: mapCountryToLang(data.country_code),
+          countryCode: String(data.country_code).toUpperCase(),
+          source: 'network'
+        };
+      }
+    }
+  } catch {
+    // Fallback ไปใช้ OS Locale เมื่อออฟไลน์หรือ timeout
+  }
+  const osLocale = String(app.getLocale?.() || Intl.DateTimeFormat().resolvedOptions().locale || 'en').toLowerCase();
+  const lang = osLocale.startsWith('th') ? 'th' : (osLocale.startsWith('ja') ? 'ja' : 'en');
+  return { ok: true, lang, countryCode: osLocale.toUpperCase(), source: 'os' };
+});
+
+/**
+ * ปุ่ม Scan ทำหน้าที่ Reload ผลวิเคราะห์ AI ล่าสุดจากตาราง agent_ai_analyses บน Cloudflare D1
+ * แทนการยิง AI สแกนใหม่ซ้ำๆ ช่วยประหยัด Quota และแสดงข้อมูลตรงกันทุกเครื่อง (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+ */
 ipcMain.handle('trading:scanNow', async () => {
   const eng = ensureTradingEngine();
   await eng.ensureInitialized();
-  return eng.scanAndTradeOnce();
+  try {
+    if (cloudClient?.fetchAiAnalyses) {
+      const dbRes = await cloudClient.fetchAiAnalyses();
+      if (dbRes?.ok && dbRes.analyses && typeof dbRes.analyses === 'object') {
+        if (!eng.ledger.latestAnalyses) eng.ledger.latestAnalyses = {};
+        for (const [mktId, row] of Object.entries(dbRes.analyses)) {
+          const prev = eng.ledger.latestAnalyses[mktId] || {};
+          eng.ledger.latestAnalyses[mktId] = {
+            ...prev,
+            marketId: mktId,
+            signal: row.signal || prev.signal || 'HOLD',
+            score: Number.isFinite(Number(row.score)) ? Number(row.score) : (prev.score ?? 50),
+            confidence: Number.isFinite(Number(row.confidence)) ? Number(row.confidence) : (prev.confidence ?? 50),
+            reasoning: row.reasoning || prev.reasoning || '',
+            visionAnalysis: row.visionSummary
+              ? { ...(prev.visionAnalysis || {}), ok: true, summary: row.visionSummary, updatedAt: row.updatedAt }
+              : prev.visionAnalysis,
+            dbSyncedAt: Number(row.updatedAt || Date.now()),
+            dbSourceUser: row.sourceUser || ''
+          };
+        }
+        eng.onStateUpdate(eng.getState());
+        return eng.getState();
+      }
+    }
+  } catch {
+    // หากออฟไลน์ให้คืนสถานะล่าสุดในเครื่องโดยไม่พัง
+  }
+  return eng.getState();
 });
 ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {
   const eng = ensureTradingEngine();
