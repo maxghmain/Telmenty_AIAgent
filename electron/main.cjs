@@ -23,6 +23,7 @@ const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktes
 const { findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
+const mt5Profile = require('./mt5Profile.cjs');
 const {
   appendBrainTranscript,
   externalizeStepOutput,
@@ -3450,45 +3451,39 @@ async function readMt5VaultRaw(profileId = activeTradingProfileId) {
 }
 
 /**
- * สร้างโฟลเดอร์ MT5 แยกอัตโนมัติสำหรับโปรไฟล์เสริมใต้ ~/.telmenty/trading/profiles/<profileId>/mt5/ (RULE-19)
- * คัดลอก terminal64.exe และไฟล์ runtime ที่จำเป็นจาก MT5 ต้นทางในเครื่อง เพื่อให้เทรดหลาย Broker พร้อมกันได้โดยไม่ต้องเลือกโฟลเดอร์เอง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * เลือก MT5 ต้นฉบับสำหรับติดตั้งลงโฟลเดอร์ของหน้าเทรด — เอาตัวที่ชื่อตรงโบรกเกอร์ของหน้านั้นก่อน (16 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
+async function resolveMt5SourceForProfile(profileId) {
+  const store = await readTradingProfilesStore().catch(() => ({ profiles: [] }));
+  const profile = (store.profiles || []).find((p) => normalizeProfileId(p?.id) === profileId);
+  return mt5Profile.pickSourceTerminal(profile?.brokerLabel, mt5Profile.listInstalledTerminals(), findMt5TerminalPath());
+}
+
+/**
+ * ติดตั้ง MT5 ประจำหน้าเทรดใต้ ~/.telmenty/trading/profiles/<profileId>/mt5/ (RULE-19) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * รวมคำขอที่เข้ามาพร้อมกันของหน้าเดียวกันเป็นงานเดียว เพื่อไม่ให้ copy ไฟล์ชนกัน
+ */
+const mt5ProvisionInFlight = new Map();
+function provisionMt5ForProfile(pid) {
+  if (!mt5ProvisionInFlight.has(pid)) {
+    const job = (async () => mt5Profile.provisionProfileMt5({
+      home: os.homedir(),
+      profileId: pid,
+      sourceExe: await resolveMt5SourceForProfile(pid)
+    }))().finally(() => mt5ProvisionInFlight.delete(pid));
+    mt5ProvisionInFlight.set(pid, job);
+  }
+  return mt5ProvisionInFlight.get(pid);
+}
+
 async function ensureIsolatedProfileMt5Path(profileId) {
   const pid = normalizeProfileId(profileId);
   if (pid === 'default') return findMt5TerminalPath();
-  const mt5Dir = path.join(getProfileDataDir(pid), 'mt5');
-  const targetExe = path.join(mt5Dir, 'terminal64.exe');
-  try {
-    await fs.mkdir(mt5Dir, { recursive: true });
-    const existsTarget = await fs.access(targetExe).then(() => true).catch(() => false);
-    if (!existsTarget) {
-      const srcExe = findMt5TerminalPath();
-      if (srcExe) {
-        const srcDir = path.dirname(srcExe);
-        await fs.copyFile(srcExe, targetExe).catch(() => {});
-        const entries = await fs.readdir(srcDir, { withFileTypes: true }).catch(() => []);
-        for (const ent of entries) {
-          if (!ent.isFile()) continue;
-          if (!/\.(dll|dat|ico)$/i.test(ent.name)) continue;
-          const dst = path.join(mt5Dir, ent.name);
-          const dstExists = await fs.access(dst).then(() => true).catch(() => false);
-          if (!dstExists) {
-            await fs.copyFile(path.join(srcDir, ent.name), dst).catch(() => {});
-          }
-        }
-        // คัดลอกโฟลเดอร์ Config (รายชื่อ Server โบรกเกอร์) เพื่อไม่ให้ MT5 โหมด /portable ค้างหน้า Wizard (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-        const srcConfigDir = path.join(srcDir, 'Config');
-        const dstConfigDir = path.join(mt5Dir, 'Config');
-        const hasSrcCfg = await fs.access(srcConfigDir).then(() => true).catch(() => false);
-        if (hasSrcCfg) {
-          await fs.cp(srcConfigDir, dstConfigDir, { recursive: true, force: false }).catch(() => {});
-        }
-      }
-    }
-  } catch {
-    // ignore copy errors and still return isolated path
-  }
-  return targetExe;
+  const own = mt5Profile.getOwnTerminalPath(os.homedir(), pid);
+  if (fsSync.existsSync(own)) return own;
+  const res = await provisionMt5ForProfile(pid);
+  if (!res.ok) logAppError('trading:provisionMt5', new Error(res.error), { profileId: pid, code: res.code });
+  return own;
 }
 
 async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
@@ -3513,7 +3508,7 @@ async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
   }
   const resolvedPath = pid === 'default'
     ? (vault.path || findMt5TerminalPath())
-    : (vault.path || await ensureIsolatedProfileMt5Path(pid));
+    : await ensureIsolatedProfileMt5Path(pid); // หน้าเสริมใช้ MT5 ในโฟลเดอร์ตัวเองเสมอ ไม่เชื่อ Path อื่นใน vault
   return {
     profileId: pid,
     path: resolvedPath,
@@ -3930,13 +3925,15 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
 // หมวดจัดการ Order (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
 // Business Logic ทั้งหมดอยู่ใน Service (electron/orderManager.cjs) — IPC ทำหน้าที่ Normalize Input แล้วส่งต่อเท่านั้น
 // ============================================================================
-let orderManagerService = null;
-function ensureOrderManager() {
-  if (!orderManagerService) {
-    orderManagerService = new OrderManagerService({
-      dataDir: path.join(os.homedir(), '.telmenty'),
-      getMt5Auth: getDecryptedMt5Auth,
-      getEngine: ensureTradingEngine,
+// หนึ่ง Service ต่อหนึ่งหน้าเทรด: Preview, คำสั่งแก้ SL และปิดไม้ ผูกกับบัญชีของหน้านั้นเท่านั้น (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+const orderManagerServices = new Map();
+function ensureOrderManager(profileId = activeTradingProfileId) {
+  const pid = normalizeProfileId(profileId);
+  if (!orderManagerServices.has(pid)) {
+    orderManagerServices.set(pid, new OrderManagerService({
+      dataDir: getProfileDataDir(pid),
+      getMt5Auth: () => getDecryptedMt5Auth(pid),
+      getEngine: () => ensureTradingEngine(pid),
       logError: logAppError,
       onChanged: (info) => {
         // แจ้งหน้าจอให้รีเฟรชทันทีเมื่อเว็บสั่งเปลี่ยนหมวด/SL/ปิดไม้ และเร่งส่ง Snapshot ขึ้นเว็บรอบถัดไป
@@ -3945,9 +3942,9 @@ function ensureOrderManager() {
           if (!w.isDestroyed()) w.webContents.send('orderManager:changed', info || {});
         }
       }
-    });
+    }));
   }
-  return orderManagerService;
+  return orderManagerServices.get(pid);
 }
 
 /** แปลง Input จาก Renderer ให้เป็นชนิดที่ถูกต้องเสมอ (กัน TypeError / ค่าแปลกปลอม) [Security 5.1] */
@@ -4021,7 +4018,8 @@ async function runOrderManagerSyncOnce() {
     try {
       const pub = cloudClient.getPublicState();
       if (pub.loggedIn) {
-        const om = ensureOrderManager();
+        // Snapshot และคำสั่งจากเว็บเป็นของบัญชีหลักเสมอ ไม่ขึ้นกับว่าหน้าจอเปิดหน้าเทรดไหนอยู่
+        const om = ensureOrderManager('default');
         const category = await om.getCategory();
         const snap = await om.snapshot().catch(() => null);
         // ส่งค่าตั้งสูตร SL ของเครื่องไปด้วย เพื่อให้หน้าเว็บแสดงตัวอย่าง SL ใหม่ด้วยค่าเดียวกับที่แอปจะใช้จริง
@@ -4072,8 +4070,16 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   const pid = activeTradingProfileId;
   const vaultFile = getMt5VaultFile(pid);
   const existing = await readMt5VaultRaw(pid);
+  // Path ของแต่ละหน้าห้ามชนกัน: หน้าเสริมได้ Path ในโฟลเดอร์ตัวเอง (เลือกไฟล์โบรกเกอร์ = copy เข้ามา) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const resolved = await mt5Profile.resolvePathForSave({
+    home: os.homedir(),
+    profileId: pid,
+    requestedPath: pid === 'default' ? (mt5Path || existing.path || findMt5TerminalPath()) : mt5Path,
+    fallbackSource: pid === 'default' ? '' : await resolveMt5SourceForProfile(pid)
+  });
+  if (!resolved.ok) return { ok: false, connected: false, error: resolved.error };
   const next = {
-    path: String(mt5Path || existing.path || findMt5TerminalPath()).trim(),
+    path: resolved.path,
     login: String(login || '').trim(),
     server: String(server || '').trim(),
     autoLaunch: Boolean(autoLaunch)
@@ -4089,8 +4095,7 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   } else if (existing.plainPassword) {
     next.plainPassword = existing.plainPassword;
   }
-  await fs.mkdir(path.dirname(vaultFile), { recursive: true });
-  await fs.writeFile(vaultFile, JSON.stringify(next, null, 2), 'utf8');
+  await mt5Profile.writeVaultFile(vaultFile, next);
   // รีเซ็ตเฉพาะ MT5 Python Daemon ของโปรไฟล์นี้เมื่อผู้ใช้กด Save & Connect เพื่อไม่กระทบโปรไฟล์อื่นที่กำลังเทรดอยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   try { stopMt5Daemon('MT5_RECONFIG', { profileId: pid }); } catch { /* ignore */ }
   return await ensureTradingEngine(pid).refreshMt5Health();
@@ -4342,13 +4347,12 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
   // สร้าง Engine แยกสำหรับโปรไฟล์ใหม่โดยไม่หยุดโปรไฟล์เดิมที่กำลังเทรดอยู่เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   // สร้างโฟลเดอร์ MT5 แยกอัตโนมัติให้โปรไฟล์ใหม่และบันทึก path ลง mt5-vault.json ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const isolatedMt5Path = await ensureIsolatedProfileMt5Path(id);
-  await writeMt5VaultRaw({
+  await mt5Profile.writeVaultFile(getMt5VaultFile(id), {
     path: isolatedMt5Path,
     login: '',
     server: '',
-    encryptedPassword: '',
     autoLaunch: true
-  }, id).catch(() => {});
+  }).catch((err) => logAppError('trading:addProfileVault', err));
   const newEng = ensureTradingEngine(id);
   await newEng.ensureInitialized().catch((err) => logAppError('trading:addProfileInit', err));
   if (activeTradingProfileId === id && mainWindow && !mainWindow.isDestroyed()) {
@@ -4416,6 +4420,8 @@ ipcMain.handle('trading:checkMt5Prerequisites', async (_event, { forceRefresh = 
 });
 
 ipcMain.handle('trading:autoSetupMt5', async () => {
+  // จับ profileId ไว้ตั้งแต่เริ่ม: การติดตั้งใช้เวลานาน ผู้ใช้อาจสลับหน้าระหว่างรอ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const pid = activeTradingProfileId;
   const tradingDir = path.join(os.homedir(), '.telmenty', 'trading');
   const sendProgress = (progress) => {
     try {
@@ -4425,14 +4431,22 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
     } catch { /* ignore */ }
   };
   const setupRes = await downloadAndInstallExnessMt5(tradingDir, sendProgress);
+  let finalPath = setupRes.path || '';
   if (setupRes.path) {
-    const existing = await readMt5VaultRaw();
-    existing.path = setupRes.path;
-    await fs.mkdir(path.dirname(MT5_VAULT_FILE), { recursive: true });
-    await fs.writeFile(MT5_VAULT_FILE, JSON.stringify(existing, null, 2), 'utf8');
+    const existing = await readMt5VaultRaw(pid);
+    if (pid === 'default') {
+      // Path ที่ผู้ใช้ตั้งไว้แล้วและยังมีไฟล์อยู่ ห้ามเปลี่ยน
+      if (existing.path && fsSync.existsSync(existing.path)) finalPath = existing.path;
+      else await mt5Profile.writeVaultFile(getMt5VaultFile(pid), { ...existing, path: finalPath });
+    } else {
+      const own = await provisionMt5ForProfile(pid);
+      if (!own.ok) return { ...setupRes, ok: false, mt5AppOk: false, path: own.path, error: own.error };
+      finalPath = own.path;
+      if (existing.path !== finalPath) await mt5Profile.writeVaultFile(getMt5VaultFile(pid), { ...existing, path: finalPath });
+    }
   }
-  const health = await ensureTradingEngine().refreshMt5Health().catch(() => null);
-  return { ...setupRes, health };
+  const health = await ensureTradingEngine(pid).refreshMt5Health().catch(() => null);
+  return { ...setupRes, path: finalPath, health };
 });
 
 ipcMain.handle('trading:getState', async () => {
@@ -4559,6 +4573,27 @@ ipcMain.handle('trading:checkMt5', async () => {
 });
 
 // Telment Cloud Auth, Trading Pool & Agentic Chat Key Gate IPC Handlers (15 ธ.ค. 2026 max-nakorn)
+/**
+ * เปิดโปรแกรมใหม่แล้วให้หน้าเทรดเสริมที่ล็อกอินครบและเปิด Auto ค้างไว้กลับมาดูแลไม้ของตัวเอง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * หน้าที่ยังไม่กรอกบัญชีหรือปิด Auto อยู่จะไม่ถูกปลุก เพื่อไม่ให้ MT5 เด้งเอง
+ */
+async function resumeConfiguredProfileEngines(store) {
+  for (const p of store?.profiles || []) {
+    const pid = normalizeProfileId(p?.id);
+    if (pid === 'default') continue;
+    const vault = await readMt5VaultRaw(pid);
+    if (!String(vault.login || '').trim() || !(vault.encryptedPassword || vault.plainPassword)) continue;
+    let autoEnabled = false;
+    try {
+      const raw = await fs.readFile(path.join(getProfileDataDir(pid), 'trading', 'ledger.json'), 'utf8');
+      autoEnabled = Boolean(JSON.parse(raw)?.autoEnabled);
+    } catch { continue; }
+    if (!autoEnabled) continue;
+    await ensureTradingEngine(pid).ensureInitialized().catch((err) => logAppError(`trading:init:${pid}`, err));
+  }
+  syncEngineWithCloudAuth();
+}
+
 function syncEngineWithCloudAuth() {
   const pub = cloudClient.getPublicState();
   for (const eng of tradingEngines.values()) {
@@ -4749,6 +4784,7 @@ app.whenReady().then(async () => {
   // เริ่มต้นเฉพาะโปรไฟล์หลัก (default) ตอนเปิดโปรแกรม เพื่อไม่ให้โปรไฟล์เสริมที่ยังไม่ตั้งค่าแอบเปิด MT5 รัวๆ เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   ensureTradingEngine('default').ensureInitialized().catch((err) => logAppError('trading:init:default', err));
   await cloudClient.load().catch(() => {});
+  resumeConfiguredProfileEngines(profStore).catch((err) => logAppError('trading:init:profiles', err));
   // เตรียม Python 3.12.8 + แพ็กเกจ MetaTrader5 อัตโนมัติเบื้องหลังสำหรับผู้ใช้ที่ไม่มี Python (14 ธ.ค. 2026 ผู้ใช้สั่ง)
   ensureMt5PythonReady(path.join(os.homedir(), '.telmenty', 'trading')).then((r) => {
     if (r?.ok && !r.alreadyReady && tradingEngine) {

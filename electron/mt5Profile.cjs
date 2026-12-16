@@ -1,0 +1,160 @@
+/**
+ * MT5 ประจำหน้าเทรด (v2.223.0, 16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
+ * หน้าเทรดเสริมแต่ละหน้ามี terminal64.exe ของตัวเองที่ ~/.telmenty/trading/profiles/<id>/mt5/
+ * รันแบบ /portable จากโฟลเดอร์นั้น จึงไม่แย่ง MT5 กับบัญชีหลักหรือหน้าอื่น
+ */
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+
+const PROGRAM_FILE_RE = /\.(exe|dll|dat|ico)$/i;
+/** ไฟล์ที่เก็บบัญชีที่เคยล็อกอิน — ห้ามติดไปกับหน้าใหม่ ไม่เช่นนั้นหน้าใหม่จะเข้าบัญชีเดิมเอง */
+const ACCOUNT_FILE_RE = /^accounts/i;
+
+function getProfilesRoot(home) {
+  return path.join(home, '.telmenty', 'trading', 'profiles');
+}
+
+function getOwnTerminalPath(home, profileId) {
+  return path.join(getProfilesRoot(home), profileId, 'mt5', 'terminal64.exe');
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
+}
+
+function isInsideDir(child, parent) {
+  const rel = path.relative(path.resolve(parent).toLowerCase(), path.resolve(String(child)).toLowerCase());
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** ค้นหา MT5 ที่ติดตั้งในเครื่อง (ชั้นเดียวใต้ Program Files) เพื่อใช้เป็นต้นฉบับสำหรับ copy */
+function listInstalledTerminals(roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
+  const found = [];
+  for (const root of roots) {
+    if (!root) continue;
+    let dirs = [];
+    try { dirs = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const exe = path.join(root, d.name, 'terminal64.exe');
+      if (fs.existsSync(exe)) found.push(exe);
+    }
+  }
+  return found;
+}
+
+/** เลือกต้นฉบับให้ตรงโบรกเกอร์ของหน้านั้นก่อน (เช่น หน้า "XM" ใช้ "XM Global MT5") ไม่มีจึงใช้ตัว fallback */
+function pickSourceTerminal(brokerLabel, candidates, fallback = '') {
+  const tokens = String(brokerLabel || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !['mt5', 'global', 'metatrader'].includes(t));
+  for (const exe of candidates) {
+    const words = path.basename(path.dirname(exe)).toLowerCase().split(/[^a-z0-9]+/);
+    if (tokens.some((t) => words.includes(t))) return exe;
+  }
+  return fallback || candidates[0] || '';
+}
+
+async function copyDirWithoutAccounts(src, dst, overwrite) {
+  await fsp.mkdir(dst, { recursive: true });
+  for (const ent of await fsp.readdir(src, { withFileTypes: true })) {
+    if (ACCOUNT_FILE_RE.test(ent.name)) continue;
+    const from = path.join(src, ent.name);
+    const to = path.join(dst, ent.name);
+    if (ent.isDirectory()) await copyDirWithoutAccounts(from, to, overwrite);
+    else if (ent.isFile() && (overwrite || !fs.existsSync(to))) await fsp.copyFile(from, to);
+  }
+}
+
+/**
+ * เตรียม MT5 ลงโฟลเดอร์ของหน้าเทรด
+ * - replace=false: มีอยู่แล้วไม่แตะ / ยังไม่มีจึง copy จาก sourceExe
+ * - replace=true : ผู้ใช้เลือก terminal64.exe ของโบรกเกอร์ใหม่เอง → เปลี่ยนไฟล์โปรแกรมในโฟลเดอร์ของหน้านี้
+ */
+async function provisionProfileMt5({ home, profileId, sourceExe = '', replace = false }) {
+  const target = getOwnTerminalPath(home, profileId);
+  if (fs.existsSync(target) && !replace) return { ok: true, path: target, copied: false };
+  if (!sourceExe || !fs.existsSync(sourceExe)) {
+    return { ok: false, path: target, code: 'NO_SOURCE', error: 'ไม่พบ MetaTrader 5 ต้นฉบับในเครื่อง (กดปุ่มติดตั้ง MT5 หรือกดปุ่มโฟลเดอร์เลือก terminal64.exe ของโบรกเกอร์)' };
+  }
+  if (samePath(sourceExe, target)) return { ok: true, path: target, copied: false };
+  const srcDir = path.dirname(sourceExe);
+  const dstDir = path.dirname(target);
+  try {
+    // เช็คว่า .exe ปลายทางไม่ถูก MT5 ล็อกอยู่ก่อนแตะไฟล์อื่น กันได้โฟลเดอร์ครึ่งเก่าครึ่งใหม่
+    if (fs.existsSync(target)) await (await fsp.open(target, 'r+')).close();
+    await fsp.mkdir(dstDir, { recursive: true });
+    for (const ent of await fsp.readdir(srcDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !PROGRAM_FILE_RE.test(ent.name) || ACCOUNT_FILE_RE.test(ent.name)) continue;
+      if (ent.name.toLowerCase() === 'terminal64.exe') continue;
+      const to = path.join(dstDir, ent.name);
+      if (replace || !fs.existsSync(to)) await fsp.copyFile(path.join(srcDir, ent.name), to);
+    }
+    const srcConfig = path.join(srcDir, 'Config');
+    if (fs.existsSync(srcConfig)) await copyDirWithoutAccounts(srcConfig, path.join(dstDir, 'Config'), replace);
+    // copy ตัว .exe เป็นไฟล์สุดท้าย: ถ้าล้มกลางทาง รอบหน้าจะยังเห็นว่า "ยังไม่ได้ติดตั้ง" และทำใหม่
+    await fsp.copyFile(sourceExe, target);
+  } catch (err) {
+    const busy = ['EBUSY', 'EPERM', 'EACCES'].includes(err?.code);
+    return {
+      ok: false,
+      path: target,
+      code: busy ? 'MT5_IN_USE' : 'COPY_FAILED',
+      error: busy
+        ? 'MT5 ของหน้านี้กำลังเปิดอยู่ กรุณาปิด MT5 ตัวนั้นก่อนแล้วลองใหม่'
+        : `ติดตั้ง MT5 ลงโฟลเดอร์ของหน้านี้ไม่สำเร็จ: ${err?.message || err}`
+    };
+  }
+  return { ok: true, path: target, copied: true };
+}
+
+/**
+ * ตัดสินว่า Path ที่ผู้ใช้กด Save ใช้ได้ไหม และ Path ที่จะบันทึกจริงคืออะไร
+ * - หน้าเสริม: บันทึกเป็น Path ในโฟลเดอร์ตัวเองเสมอ ถ้าเลือกไฟล์จากที่อื่น = copy โปรแกรมนั้นเข้ามา
+ * - บัญชีหลัก: ห้ามชี้เข้าโฟลเดอร์ MT5 ของหน้าเสริม
+ */
+async function resolvePathForSave({ home, profileId, requestedPath = '', fallbackSource = '' }) {
+  const requested = String(requestedPath || '').trim();
+  const root = getProfilesRoot(home);
+  if (profileId === 'default') {
+    if (requested && isInsideDir(requested, root)) {
+      return { ok: false, error: 'Path นี้เป็น MT5 ของหน้าเทรดอื่น บัญชีหลักใช้ร่วมไม่ได้' };
+    }
+    return { ok: true, path: requested };
+  }
+  const own = getOwnTerminalPath(home, profileId);
+  if (!requested || samePath(requested, own)) {
+    return provisionProfileMt5({ home, profileId, sourceExe: fallbackSource });
+  }
+  if (isInsideDir(requested, root)) {
+    return { ok: false, error: 'Path นี้เป็น MT5 ของหน้าเทรดอื่น กรุณาเลือกตัวอื่น' };
+  }
+  if (path.basename(requested).toLowerCase() !== 'terminal64.exe') {
+    return { ok: false, error: 'กรุณาเลือกไฟล์ terminal64.exe' };
+  }
+  return provisionProfileMt5({ home, profileId, sourceExe: requested, replace: true });
+}
+
+/** เขียนไฟล์ vault โดยเก็บสำเนาก่อนหน้าไว้เป็น .bak เผื่อต้องกู้ Login/Password */
+async function writeVaultFile(file, data) {
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  if (fs.existsSync(file)) await fsp.copyFile(file, `${file}.bak`);
+  await fsp.writeFile(file, JSON.stringify(data, null, 2), 'utf8');
+}
+
+module.exports = {
+  getProfilesRoot,
+  getOwnTerminalPath,
+  samePath,
+  isInsideDir,
+  listInstalledTerminals,
+  pickSourceTerminal,
+  provisionProfileMt5,
+  resolvePathForSave,
+  writeVaultFile
+};

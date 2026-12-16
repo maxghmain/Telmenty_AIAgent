@@ -16,7 +16,8 @@
 
 const fs = require('fs/promises');
 const path = require('path');
-const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, getMt5HistoryPositions, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
+const fsSync = require('node:fs');
+const { isMt5PythonPkgInstalled, checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, getMt5HistoryPositions, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
 const {
   DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
   normalizeSlSettings: normalizeOrderManagerSlSettings,
@@ -5245,7 +5246,8 @@ class AutoTradingEngine {
    */
   saveRecoveryLedgerFile() {
     try {
-      const dir = path.join(os.homedir(), '.telmenty');
+      // แยกไฟล์ต่อหน้าเทรด (บัญชีหลัก dataDir = ~/.telmenty จึงเป็นไฟล์เดิม)
+      const dir = this.dataDir || path.join(os.homedir(), '.telmenty');
       if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
       const filePath = path.join(dir, 'recovery-ledger.json');
       fsSync.writeFileSync(filePath, JSON.stringify({
@@ -5661,6 +5663,18 @@ class AutoTradingEngine {
     return this.getState();
   }
 
+  /**
+   * สถานะการติดตั้งในเครื่อง (ไม่เกี่ยวกับการล็อกอิน) — หน้าที่ยังไม่กรอกบัญชีต้องไม่ขึ้นว่า Not Installed / Missing (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async describeLocalMt5Install(auth) {
+    const mt5Path = String(auth?.path || '');
+    return {
+      mt5Path,
+      mt5Installed: Boolean(mt5Path && fsSync.existsSync(mt5Path)),
+      pythonPkgInstalled: Boolean(await isMt5PythonPkgInstalled().catch(() => false))
+    };
+  }
+
   async refreshMt5Health({ allowLaunch = true } = {}) {
     const auth = await this.getMt5Auth().catch(() => ({}));
     // โปรไฟล์เสริมที่ยังไม่ได้กรอก Login/Password ต้องเป็น Offline เสมอ ห้ามไปเกาะสถานะ Online ของหน้าหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -5670,6 +5684,7 @@ class AutoTradingEngine {
         connected: false,
         balance: 0,
         equity: 0,
+        ...(await this.describeLocalMt5Install(auth)),
         error: 'ยังไม่ได้ตั้งค่าบัญชี MT5 (กรุณากรอก Login / Password / Server แล้วกด Save & Connect)',
         checkedAt: new Date().toISOString()
       };
@@ -7415,6 +7430,7 @@ class AutoTradingEngine {
             connected: false,
             balance: 0,
             equity: 0,
+            ...(await this.describeLocalMt5Install(mt5Auth)),
             error: 'ยังไม่ได้ตั้งค่าบัญชี MT5 (กรุณากรอก Login / Password / Server แล้วกด Save & Connect)',
             checkedAt: new Date().toISOString()
           };

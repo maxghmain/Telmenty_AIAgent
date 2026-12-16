@@ -3182,6 +3182,9 @@ async function init() {
           autoLaunch: $('chk-mt5-autolaunch')?.checked !== false
         });
         if ($('input-mt5-password')) $('input-mt5-password').value = '';
+        // Path ที่บันทึกจริงอาจเป็นโฟลเดอร์ MT5 ของหน้านี้ (copy จากไฟล์ที่เลือก) จึงอ่านกลับมาแสดง
+        const savedCfg = await api.getMt5Config?.().catch(() => null);
+        if (savedCfg?.path && $('input-mt5-path')) $('input-mt5-path').value = savedCfg.path;
         const targetState = await api.getTradingState?.().catch(() => null) || latestTradingState;
         if (targetState) {
           targetState.mt5Status = res || targetState.mt5Status;

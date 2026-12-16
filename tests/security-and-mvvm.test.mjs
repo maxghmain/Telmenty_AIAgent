@@ -8445,6 +8445,8 @@ test('Isolated MT5 /portable Mode, Config Copy & Realtime UI Heartbeat (v2.221.0
   const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
 
   assert.match(bridgePy, /\[terminal_path,\s*"\/portable"\]/, 'Isolated profile MT5 must launch with /portable flag');
-  assert.match(mainCjs, /path\.join\(srcDir,\s*'Config'\)/, 'ensureIsolatedProfileMt5Path must copy Config directory');
+  assert.match(fsSync223(), /path\.join\(srcDir,\s*'Config'\)/, 'profile MT5 provisioning must copy Config directory'); // v2.223: ย้ายไป mt5Profile.cjs
   assert.match(appJs, /tradingHeartbeatTimer = setInterval/, 'startTradingRealtimePolling must maintain a 3s realtime heartbeat');
 });
+
+function fsSync223() { return process.getBuiltinModule('node:fs').readFileSync(new URL('../electron/mt5Profile.cjs', import.meta.url), 'utf8'); }
