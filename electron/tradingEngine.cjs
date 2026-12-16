@@ -5021,7 +5021,7 @@ class AutoTradingEngine {
         fetchEconomicCalendarEvents()
           .then((evs) => {
             this.calendarCache = { at: Date.now(), events: evs };
-            this.emitState();
+            this.onStateUpdate(this.getState());
           })
           .catch(() => {})
           .finally(() => { this.calendarInFlight = false; });
@@ -5311,7 +5311,7 @@ class AutoTradingEngine {
     if (!pos?.mt5Ticket) return out;
     for (let i = 0; i < 4; i += 1) {
       const info = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
-      if (info?.ok && Number(info.closePrice) > 0 && Number.isFinite(Number(info.netProfit))) {
+      if (info?.ok && info.closed !== false && Number(info.closePrice) > 0 && Number.isFinite(Number(info.netProfit))) {
         out.exitPx = Number(info.closePrice);
         out.exactPnl = Number(info.netProfit);
         return out;
@@ -5929,12 +5929,19 @@ class AutoTradingEngine {
       // กรณีไม้ถูกปิดบน MT5 แล้ว (ชน SL กันทุน / SL Trailing / ปิดมือ)
       if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !liveMt5) {
         const dealInfo = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
-        const exitPx = (dealInfo?.ok && Number(dealInfo.closePrice) > 0) ? Number(dealInfo.closePrice) : price;
-        const exactPnl = (dealInfo?.ok && Number.isFinite(Number(dealInfo.netProfit))) ? Number(dealInfo.netProfit) : null;
+        const confirmed = Boolean(dealInfo?.ok) && dealInfo.closed !== false && Number(dealInfo.closePrice) > 0;
+        if (!confirmed) {
+          // รอ Deal ปิดจาก MT5 สูงสุด 2 นาที เกินนั้นบันทึกด้วยราคาประมาณ เพื่อไม่ให้ไม้หายจากประวัติ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+          if (!pos.mt5MissingSince) pos.mt5MissingSince = nowMs;
+          if (nowMs - Number(pos.mt5MissingSince) < 120_000) { kept.push(pos); continue; }
+        }
+        const exitPx = confirmed ? Number(dealInfo.closePrice) : price;
+        const exactPnl = (confirmed && Number.isFinite(Number(dealInfo.netProfit))) ? Number(dealInfo.netProfit) : null;
+        const dealReason = confirmed ? dealInfo.dealReason : '';
         let reason = 'MT5_CLOSED_SYNC';
-        if (dealInfo?.dealReason === 'TP') reason = 'MT5_TP_HIT';
-        else if (dealInfo?.dealReason === 'SL') reason = (pos.trailingActivated || pos.breakEvenActivated) ? 'MT5_TRAILING_SL_HIT' : 'MT5_SL_HIT';
-        else if (dealInfo?.dealReason === 'STOP_OUT') reason = 'MT5_STOP_OUT';
+        if (dealReason === 'TP') reason = 'MT5_TP_HIT';
+        else if (dealReason === 'SL') reason = (pos.trailingActivated || pos.breakEvenActivated) ? 'MT5_TRAILING_SL_HIT' : 'MT5_SL_HIT';
+        else if (dealReason === 'STOP_OUT') reason = 'MT5_STOP_OUT';
         this.closePositionRecord(pos, exitPx, reason, { exactPnlUsd: exactPnl });
         continue;
       }
@@ -7440,10 +7447,13 @@ class AutoTradingEngine {
           liveMt5Positions,
           isCent: isCentAcc
         });
-        this.ledger.openPositions = syncRes.openPositions;
+        // ไม้ที่หายจาก MT5 (โดน SL/TP) ต้องค้างใน ledger ไว้ให้รอบดูแลไม้ดึง Deal จริงมาบันทึกผลก่อน ห้ามทิ้งตรงนี้
+        // ไม่งั้นขาดทุนจาก SL จะไม่เข้าประวัติ สมอง AI และตัวหยุดขาดทุนรายวัน (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+        const awaitingSettlement = syncRes.removedPositions.filter((p) => TRADING_MARKETS[p.marketId]);
+        this.ledger.openPositions = [...syncRes.openPositions, ...awaitingSettlement];
         if (syncRes.adoptedCount > 0 || syncRes.removedPositions.length > 0) {
           this.ledger.lastScanSummary = `Sync MT5 พอร์ตจริง: +${syncRes.adoptedCount} เข้าพอร์ต / -${syncRes.removedPositions.length} ปิดแล้ว`;
-          this.emitState();
+          this.onStateUpdate(this.getState());
         }
       }
 
@@ -9832,6 +9842,7 @@ function syncLiveMt5PositionsToLedger({ openPositions = [], liveMt5Positions = [
         continue;
       }
       existingTickets.add(t);
+      delete pos.mt5MissingSince;
       if (Number.isFinite(Number(mp.profit))) pos.mt5Profit = Number(mp.profit);
       if (Number(mp.sl) > 0) pos.stopLoss = Number(mp.sl);
       if (Number(mp.tp) > 0) pos.takeProfit = Number(mp.tp);

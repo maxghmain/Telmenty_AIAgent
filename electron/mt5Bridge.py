@@ -1221,6 +1221,8 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 if getattr(d, "entry", None) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT, mt5.DEAL_ENTRY_OUT_BY):
                     out_deal = d
                     break
+            # ไม่มี Deal ขาออก = ไม้ยังไม่ปิด (หรือประวัติยังมาไม่ถึง) ผู้เรียกต้องไม่บันทึกเป็นไม้ปิด (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+            is_closed = out_deal is not None
             if out_deal is None:
                 out_deal = deals[-1]
             reason_code = getattr(out_deal, "reason", -1)
@@ -1237,6 +1239,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             net_profit = float(getattr(out_deal, "profit", 0.0)) + float(getattr(out_deal, "swap", 0.0)) + float(getattr(out_deal, "commission", 0.0))
             return {
                 "ok": True,
+                "closed": is_closed,
                 "ticket": ticket,
                 "closePrice": float(getattr(out_deal, "price", 0.0)),
                 "netProfit": round(net_profit, 2),
