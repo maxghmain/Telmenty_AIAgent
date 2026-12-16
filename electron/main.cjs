@@ -4343,7 +4343,7 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
     autoLaunch: true
   }, id).catch(() => {});
   const newEng = ensureTradingEngine(id);
-  await newEng.init().catch((err) => logAppError('trading:addProfileInit', err));
+  await newEng.ensureInitialized().catch((err) => logAppError('trading:addProfileInit', err));
   if (activeTradingProfileId === id && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('trading:stateUpdated', { ...newEng.getState(), profileId: id });
   }
@@ -4366,9 +4366,7 @@ ipcMain.handle('trading:switchProfile', async (_event, { profileId = 'default' }
   await writeTradingProfilesStore(store);
   // สลับเฉพาะหน้าจอที่ดูอยู่ โดยปล่อยให้ Engine ของโปรไฟล์อื่นรันเทรดขนานอยู่เบื้องหลังต่อไป (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const eng = ensureTradingEngine(target.id);
-  if (!eng.initialized) {
-    await eng.init().catch((err) => logAppError('trading:switchProfileInit', err));
-  }
+  await eng.ensureInitialized().catch((err) => logAppError('trading:switchProfileInit', err));
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('trading:stateUpdated', { ...eng.getState(), profileId: target.id });
   }
@@ -4433,6 +4431,8 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
 ipcMain.handle('trading:getState', async () => {
   const eng = ensureTradingEngine();
   await eng.ensureInitialized();
+  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
   return eng.getState();
 });
 ipcMain.handle('trading:getTradeJournal', async (_event, { marketId = '', limit = 200 } = {}) => {
@@ -4445,6 +4445,8 @@ ipcMain.handle('trading:toggleEngine', async (_event, { enabled } = {}) => {
   await eng.ensureInitialized();
   if (enabled) eng.startLoop();
   else eng.stopLoop();
+  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
   return eng.getState();
 });
 /**
@@ -4517,6 +4519,8 @@ ipcMain.handle('trading:scanNow', async () => {
   } catch {
     // หากออฟไลน์ให้คืนสถานะล่าสุดในเครื่องโดยไม่พัง
   }
+  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
   return eng.getState();
 });
 ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {
@@ -4737,7 +4741,7 @@ app.whenReady().then(async () => {
   activeTradingProfileId = normalizeProfileId(profStore.activeProfileId || 'default');
   for (const p of (Array.isArray(profStore.profiles) ? profStore.profiles : [{ id: 'default' }])) {
     const pid = normalizeProfileId(p?.id || 'default');
-    ensureTradingEngine(pid).init().catch((err) => logAppError(`trading:init:${pid}`, err));
+    ensureTradingEngine(pid).ensureInitialized().catch((err) => logAppError(`trading:init:${pid}`, err));
   }
   await cloudClient.load().catch(() => {});
   // เตรียม Python 3.12.8 + แพ็กเกจ MetaTrader5 อัตโนมัติเบื้องหลังสำหรับผู้ใช้ที่ไม่มี Python (14 ธ.ค. 2026 ผู้ใช้สั่ง)

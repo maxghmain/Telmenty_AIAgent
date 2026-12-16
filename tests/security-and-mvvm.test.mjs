@@ -8409,3 +8409,11 @@ test('Auto-Isolated MT5 Profile Folder & Unconfigured Profile Offline Guard (v2.
   assert.match(mainCjs, /const isolatedMt5Path = await ensureIsolatedProfileMt5Path\(id\)/, 'trading:addProfile must save isolated MT5 path automatically');
   assert.match(engineCjs, /auth\?\.profileId && auth\.profileId !== 'default' && !String\(auth\.login \|\| ''\)\.trim\(\)/, 'Unconfigured extra profile must remain Offline until login is set');
 });
+
+test('Multi-Broker Engine ensureInitialized Fix & Manual Scan Live Candles Sync (v2.218.0)', () => {
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+
+  assert.doesNotMatch(mainCjs, /ensureTradingEngine\([^)]*\)\.init\(/, 'Must call ensureInitialized(), not non-existent init()');
+  assert.doesNotMatch(mainCjs, /\b(?:newEng|eng)\.init\(/, 'Must call ensureInitialized() on trading engine instances');
+  assert.match(mainCjs, /eng\.scanAllMarkets\('MANUAL_SCAN'\)/, 'trading:scanNow must refresh live MT5 candles/positions alongside DB AI');
+});
