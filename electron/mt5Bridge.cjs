@@ -57,6 +57,62 @@ const BROKER_MT5_CATALOG = {
     installerFile: 'mt5setup.exe',
     folderKeywords: ['cxm', 'metatrader 5']
   },
+  pepperstone: {
+    id: 'pepperstone',
+    label: 'Pepperstone (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/pepperstone.group.limited/mt5/pepperstone5setup.exe',
+    installerFile: 'pepperstone5setup.exe',
+    folderKeywords: ['pepperstone']
+  },
+  fpmarkets: {
+    id: 'fpmarkets',
+    label: 'FP Markets (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/first.prudential.markets/mt5/fpmarkets5setup.exe',
+    installerFile: 'fpmarkets5setup.exe',
+    folderKeywords: ['fp markets', 'fpmarkets']
+  },
+  tickmill: {
+    id: 'tickmill',
+    label: 'Tickmill (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/tickmill.uk.ltd/mt5/tickmill5setup.exe',
+    installerFile: 'tickmill5setup.exe',
+    folderKeywords: ['tickmill']
+  },
+  icmarkets: {
+    id: 'icmarkets',
+    label: 'IC Markets (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['icmarkets', 'ic markets', 'raw trading']
+  },
+  vantage: {
+    id: 'vantage',
+    label: 'Vantage (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['vantage']
+  },
+  fusion: {
+    id: 'fusion',
+    label: 'Fusion Markets (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['fusion']
+  },
+  capital: {
+    id: 'capital',
+    label: 'Capital.com (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['capital.com', 'capital']
+  },
+  roboforex: {
+    id: 'roboforex',
+    label: 'RoboForex (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['roboforex']
+  },
   global: {
     id: 'global',
     label: 'Global MT5 (Other Brokers)',
