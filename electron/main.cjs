@@ -4101,12 +4101,16 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   return await ensureTradingEngine(pid).refreshMt5Health();
 });
 
-ipcMain.handle('trading:browseMt5Path', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-    title: 'เลือกไฟล์โปรแกรม Exness MetaTrader 5 (terminal64.exe)',
+ipcMain.handle('trading:browseMt5Path', async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+  const opts = {
+    title: 'เลือกไฟล์โปรแกรม MetaTrader 5 (terminal64.exe)',
     properties: ['openFile'],
     filters: [{ name: 'MetaTrader 5 Terminal', extensions: ['exe'] }]
-  });
+  };
+  const { canceled, filePaths } = win && !win.isDestroyed()
+    ? await dialog.showOpenDialog(win, opts)
+    : await dialog.showOpenDialog(opts);
   if (canceled || !filePaths?.[0]) return { ok: false, canceled: true };
   return { ok: true, path: filePaths[0] };
 });
