@@ -55,7 +55,7 @@ const BROKER_MT5_CATALOG = {
     label: 'CXM (Direct / Global MT5)',
     installerUrl: GLOBAL_MT5_INSTALLER_URL,
     installerFile: 'mt5setup.exe',
-    folderKeywords: ['cxm', 'metatrader 5']
+    folderKeywords: ['cxm']
   },
   pepperstone: {
     id: 'pepperstone',

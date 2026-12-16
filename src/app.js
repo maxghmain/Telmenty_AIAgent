@@ -3164,7 +3164,7 @@ async function init() {
         if (addRes?.ok) {
           if ($('input-multi-broker-name')) $('input-multi-broker-name').value = '';
           if ($('input-multi-broker-search')) $('input-multi-broker-search').value = '';
-          showToast(currentLang === 'th' ? `เพิ่มและติดตั้งหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ` : `Added ${addRes.profile?.name || ''} successfully`);
+          showToast(addRes.warning || (currentLang === 'th' ? `เพิ่มและติดตั้งหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ` : `Added ${addRes.profile?.name || ''} successfully`));
           await renderMultiBrokerModal();
         } else if (fb) {
           fb.style.color = '#fca5a5';

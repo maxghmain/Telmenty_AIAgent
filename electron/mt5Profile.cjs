@@ -60,6 +60,31 @@ function pickSourceTerminal(brokerLabel, candidates, fallback = '') {
   return fallback || candidates[0] || '';
 }
 
+/** โบรกเกอร์ของหน้าเทรด: ใช้ brokerId ที่บันทึกไว้ก่อน หน้าเก่าที่ไม่มีให้เทียบจากชื่อใน Catalog */
+function brokerKeyOf(profile, catalog) {
+  const id = String(profile?.brokerId || '').trim().toLowerCase();
+  if (id) return id;
+  const label = String(profile?.brokerLabel || '').trim().toLowerCase();
+  if (!label || label === 'global mt5') return 'global';
+  const hit = Object.values(catalog).find((e) => String(e.label).toLowerCase() === label);
+  return hit ? hit.id : '';
+}
+
+/**
+ * terminal64.exe ต้นฉบับของหน้าเทรด (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * หน้าที่ระบุโบรกเกอร์ต้องได้ MT5 ของโบรกเกอร์นั้นเท่านั้น หาไม่เจอให้คืนค่าว่าง ห้ามหยิบของโบรกเกอร์อื่นมาแทน
+ * เฉพาะหน้า "Global MT5" ที่ใช้ MT5 ตัวไหนในเครื่องก็ได้
+ */
+function resolveBrokerSource({ profile, catalog, findBroker, listInstalled, findAny }) {
+  const key = brokerKeyOf(profile, catalog);
+  if (key === 'global') return findAny() || '';
+  if (catalog[key]) return findBroker(key) || '';
+  // เลือกจากรายการ "(Installed)": ต้องตรงกับชื่อโฟลเดอร์ทั้งชื่อ
+  const label = String(profile?.brokerLabel || '').replace(/\s*\(installed\)\s*$/i, '').trim().toLowerCase();
+  if (!label) return '';
+  return listInstalled().find((exe) => path.basename(path.dirname(exe)).toLowerCase() === label) || '';
+}
+
 async function copyDirWithoutAccounts(src, dst, overwrite) {
   await fsp.mkdir(dst, { recursive: true });
   for (const ent of await fsp.readdir(src, { withFileTypes: true })) {
@@ -154,6 +179,8 @@ module.exports = {
   isInsideDir,
   listInstalledTerminals,
   pickSourceTerminal,
+  brokerKeyOf,
+  resolveBrokerSource,
   provisionProfileMt5,
   resolvePathForSave,
   writeVaultFile
