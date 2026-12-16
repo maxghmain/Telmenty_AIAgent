@@ -8339,3 +8339,28 @@ test('3-Language UI/NSIS, Network Locale Auto-Detect & AI Analysis DB Sync/Reloa
   const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron/cloudClient.cjs'), 'utf8');
   assert.match(cloudSrc, /\/api\/agent\/ai\/analysis/, 'cloudClient.cjs must target /api/agent/ai/analysis');
 });
+
+test('Concurrent Multi-Profile Engine Pool & Isolated MT5 Daemons (v2.212.0)', () => {
+  const mt5Src = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.cjs'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+
+  // 1) Multi-Daemon Pool in mt5Bridge.cjs
+  assert.match(mt5Src, /const mt5Daemons = new Map\(\)/);
+  assert.match(mt5Src, /function getMt5DaemonSlot\(/);
+  assert.match(mt5Src, /profileId\s*=\s*''/);
+  assert.match(mt5Src, /PROFILE_DELETED/);
+
+  // 2) Concurrent Engine Pool & Per-Profile Storage in main.cjs
+  assert.match(mainSrc, /const tradingEngines = new Map\(\)/);
+  assert.match(mainSrc, /function getProfileDataDir\(/);
+  assert.match(mainSrc, /function getMt5VaultFile\(/);
+  assert.match(mainSrc, /function buildProfileRuntimeSummary\(/);
+  assert.match(mainSrc, /totalProfitUsd/);
+  assert.match(mainSrc, /for \(const eng of tradingEngines\.values\(\)\)/);
+
+  // 3) UI shows green + total profit or stopped badge
+  assert.match(appSrc, /prof\.isRunning/);
+  assert.match(appSrc, /prof\.totalProfitUsd/);
+  assert.match(appSrc, /⏸ หยุด/);
+});

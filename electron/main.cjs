@@ -589,8 +589,10 @@ function cleanupAllWindowsAndTimers() {
   // หยุด Loop ส่ง Snapshot/รับคำสั่งเว็บของหมวดจัดการ Order (11 ธ.ค. 2026)
   try { if (omSyncTimer) clearTimeout(omSyncTimer); omSyncTimer = null; } catch { /* ignore */ }
   try {
-    if (tradingEngine && typeof tradingEngine.stopLoop === 'function') {
-      tradingEngine.stopLoop();
+    for (const eng of tradingEngines.values()) {
+      if (eng && typeof eng.stopLoop === 'function') {
+        eng.stopLoop();
+      }
     }
   } catch { /* ignore */ }
   try { stopMt5Daemon('APP_QUIT'); } catch { /* ignore */ }
@@ -635,9 +637,13 @@ function createMainWindow() {
   win.on('close', (event) => {
     if (allowAppQuit) return;
     event.preventDefault();
-    const st = tradingEngine ? tradingEngine.getState() : { openPositions: [], pendingOrders: [] };
-    const openCount = Array.isArray(st.openPositions) ? st.openPositions.length : 0;
-    const pendingCount = Array.isArray(st.pendingOrders) ? st.pendingOrders.length : 0;
+    let openCount = 0;
+    let pendingCount = 0;
+    for (const eng of tradingEngines.values()) {
+      const st = eng ? eng.getState() : { openPositions: [], pendingOrders: [] };
+      openCount += Array.isArray(st.openPositions) ? st.openPositions.length : 0;
+      pendingCount += Array.isArray(st.pendingOrders) ? st.pendingOrders.length : 0;
+    }
     if (!win.isDestroyed()) {
       win.webContents.send('app:confirmExitRequest', { openCount, pendingCount });
     }
@@ -3407,12 +3413,32 @@ ipcMain.handle('trading:fetchPublicQuote', async (_event, { symbol = 'XAUUSD', i
   }
 });
 
+// Concurrent Multi-Broker / Multi-Account Engine Pool (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+const tradingEngines = new Map();
+let activeTradingProfileId = 'default';
 let tradingEngine = null;
 const MT5_VAULT_FILE = path.join(os.homedir(), '.telmenty', 'trading', 'mt5-vault.json');
 
-async function readMt5VaultRaw() {
+function normalizeProfileId(profileId) {
+  const raw = String(profileId || 'default').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  return raw || 'default';
+}
+
+function getProfileDataDir(profileId = activeTradingProfileId) {
+  const pid = normalizeProfileId(profileId);
+  if (pid === 'default') return path.join(os.homedir(), '.telmenty');
+  return path.join(os.homedir(), '.telmenty', 'trading', 'profiles', pid);
+}
+
+function getMt5VaultFile(profileId = activeTradingProfileId) {
+  const pid = normalizeProfileId(profileId);
+  if (pid === 'default') return MT5_VAULT_FILE;
+  return path.join(os.homedir(), '.telmenty', 'trading', 'profiles', pid, 'mt5-vault.json');
+}
+
+async function readMt5VaultRaw(profileId = activeTradingProfileId) {
   try {
-    const raw = await fs.readFile(MT5_VAULT_FILE, 'utf8');
+    const raw = await fs.readFile(getMt5VaultFile(profileId), 'utf8');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
@@ -3420,8 +3446,9 @@ async function readMt5VaultRaw() {
   }
 }
 
-async function getDecryptedMt5Auth() {
-  const vault = await readMt5VaultRaw();
+async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
+  const pid = normalizeProfileId(profileId);
+  const vault = await readMt5VaultRaw(pid);
   let password = '';
   let passwordDecryptFailed = false;
   if (vault.encryptedPassword) {
@@ -3440,6 +3467,7 @@ async function getDecryptedMt5Auth() {
     password = vault.plainPassword;
   }
   return {
+    profileId: pid,
     path: vault.path || findMt5TerminalPath(),
     login: vault.login || '',
     password,
@@ -3807,14 +3835,16 @@ async function askAiChartVision({ marketId, analysis, candles = [] }) {
   }
 }
 
-function ensureTradingEngine() {
-  if (!tradingEngine) {
+function ensureTradingEngine(profileId = activeTradingProfileId) {
+  const pid = normalizeProfileId(profileId);
+  let eng = tradingEngines.get(pid);
+  if (!eng) {
     setMt5BridgeLogger((code, msg, meta) => {
       logAppError('trading:mt5Daemon', new Error(msg), { code, ...meta });
     });
-    tradingEngine = new AutoTradingEngine({
-      dataDir: path.join(os.homedir(), '.telmenty'),
-      getMt5Auth: getDecryptedMt5Auth,
+    eng = new AutoTradingEngine({
+      dataDir: getProfileDataDir(pid),
+      getMt5Auth: () => getDecryptedMt5Auth(pid),
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,
@@ -3831,8 +3861,8 @@ function ensureTradingEngine() {
       seedCloudBrain: (buckets) => cloudClient.seedBrain(buckets),
       onStateUpdate: (st) => {
         try {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('trading:stateUpdated', st);
+          if (pid === activeTradingProfileId && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('trading:stateUpdated', { ...st, profileId: pid });
           }
         } catch {
           // ignore
@@ -3840,8 +3870,12 @@ function ensureTradingEngine() {
       },
       logError: logAppError
     });
+    tradingEngines.set(pid, eng);
   }
-  return tradingEngine;
+  if (pid === activeTradingProfileId) {
+    tradingEngine = eng;
+  }
+  return eng;
 }
 
 // ============================================================================
@@ -3974,8 +4008,9 @@ async function runOrderManagerSyncOnce() {
 }
 
 ipcMain.handle('trading:getMt5Config', async () => {
-  const auth = await getDecryptedMt5Auth();
+  const auth = await getDecryptedMt5Auth(activeTradingProfileId);
   return {
+    profileId: activeTradingProfileId,
     path: auth.path,
     login: auth.login,
     server: auth.server,
@@ -3986,7 +4021,9 @@ ipcMain.handle('trading:getMt5Config', async () => {
 });
 
 ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', login = '', password = '', server = '', autoLaunch = true } = {}) => {
-  const existing = await readMt5VaultRaw();
+  const pid = activeTradingProfileId;
+  const vaultFile = getMt5VaultFile(pid);
+  const existing = await readMt5VaultRaw(pid);
   const next = {
     path: String(mt5Path || existing.path || findMt5TerminalPath()).trim(),
     login: String(login || '').trim(),
@@ -4004,11 +4041,11 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   } else if (existing.plainPassword) {
     next.plainPassword = existing.plainPassword;
   }
-  await fs.mkdir(path.dirname(MT5_VAULT_FILE), { recursive: true });
-  await fs.writeFile(MT5_VAULT_FILE, JSON.stringify(next, null, 2), 'utf8');
-  // รีเซ็ต MT5 Python Daemon ทุกครั้งเมื่อผู้ใช้กด Save & Connect เพื่อล้าง IPC Session เก่าที่อาจติด (-10004, 'No IPC connection') (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-  try { stopMt5Daemon('MT5_RECONFIG'); } catch { /* ignore */ }
-  return await ensureTradingEngine().refreshMt5Health();
+  await fs.mkdir(path.dirname(vaultFile), { recursive: true });
+  await fs.writeFile(vaultFile, JSON.stringify(next, null, 2), 'utf8');
+  // รีเซ็ตเฉพาะ MT5 Python Daemon ของโปรไฟล์นี้เมื่อผู้ใช้กด Save & Connect เพื่อไม่กระทบโปรไฟล์อื่นที่กำลังเทรดอยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  try { stopMt5Daemon('MT5_RECONFIG', { profileId: pid }); } catch { /* ignore */ }
+  return await ensureTradingEngine(pid).refreshMt5Health();
 });
 
 ipcMain.handle('trading:browseMt5Path', async () => {
@@ -4188,13 +4225,37 @@ async function writeTradingProfilesStore(store) {
   await fs.writeFile(TRADING_PROFILES_FILE, JSON.stringify(store, null, 2), 'utf8');
 }
 
+function buildProfileRuntimeSummary(profile) {
+  const eng = tradingEngines.get(normalizeProfileId(profile?.id));
+  if (!eng) {
+    return {
+      ...profile,
+      isRunning: false,
+      totalProfitUsd: 0
+    };
+  }
+  const st = typeof eng.getState === 'function' ? eng.getState() : null;
+  const isRunning = Boolean(eng.loopActive || eng.ledger?.autoEnabled);
+  const realized = Number(st?.summary?.realizedPnl ?? eng.ledger?.realizedPnl ?? 0);
+  const floating = Number(st?.summary?.floatingPnl ?? 0);
+  const mt5Profit = Number(st?.mt5Account?.profit ?? 0);
+  const totalProfitUsd = st?.mode === 'MT5_LIVE' && st?.mt5Account
+    ? Number((realized + mt5Profit).toFixed(2))
+    : Number((realized + floating).toFixed(2));
+  return {
+    ...profile,
+    isRunning,
+    totalProfitUsd: Number.isFinite(totalProfitUsd) ? totalProfitUsd : 0
+  };
+}
+
 ipcMain.handle('trading:getProfiles', async () => {
   const pub = cloudClient.getPublicState();
   const store = await readTradingProfilesStore();
   return {
     ok: true,
-    activeProfileId: store.activeProfileId,
-    profiles: store.profiles,
+    activeProfileId: activeTradingProfileId || store.activeProfileId || 'default',
+    profiles: store.profiles.map((p) => buildProfileRuntimeSummary(p)),
     canMultiBroker: Boolean(pub.canMultiBroker),
     maxTradingAccounts: Math.max(1, Number(pub.maxTradingAccounts || 1))
   };
@@ -4228,12 +4289,19 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
   };
   store.profiles.push(profile);
   store.activeProfileId = id;
+  activeTradingProfileId = id;
   await writeTradingProfilesStore(store);
+  // สร้าง Engine แยกสำหรับโปรไฟล์ใหม่โดยไม่หยุดโปรไฟล์เดิมที่กำลังเทรดอยู่เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const newEng = ensureTradingEngine(id);
+  await newEng.init().catch((err) => logAppError('trading:addProfileInit', err));
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('trading:stateUpdated', { ...newEng.getState(), profileId: id });
+  }
   return {
     ok: true,
-    profile,
-    activeProfileId: store.activeProfileId,
-    profiles: store.profiles,
+    profile: buildProfileRuntimeSummary(profile),
+    activeProfileId: activeTradingProfileId,
+    profiles: store.profiles.map((p) => buildProfileRuntimeSummary(p)),
     canMultiBroker: canMulti,
     maxTradingAccounts: maxAcc
   };
@@ -4244,19 +4312,48 @@ ipcMain.handle('trading:switchProfile', async (_event, { profileId = 'default' }
   const target = store.profiles.find((p) => p.id === profileId);
   if (!target) return { ok: false, error: 'ไม่พบโปรไฟล์ที่เลือก' };
   store.activeProfileId = target.id;
+  activeTradingProfileId = target.id;
   await writeTradingProfilesStore(store);
-  return { ok: true, activeProfileId: store.activeProfileId, profiles: store.profiles };
+  // สลับเฉพาะหน้าจอที่ดูอยู่ โดยปล่อยให้ Engine ของโปรไฟล์อื่นรันเทรดขนานอยู่เบื้องหลังต่อไป (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const eng = ensureTradingEngine(target.id);
+  if (!eng.initialized) {
+    await eng.init().catch((err) => logAppError('trading:switchProfileInit', err));
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('trading:stateUpdated', { ...eng.getState(), profileId: target.id });
+  }
+  return {
+    ok: true,
+    activeProfileId: activeTradingProfileId,
+    profiles: store.profiles.map((p) => buildProfileRuntimeSummary(p))
+  };
 });
 
 ipcMain.handle('trading:deleteProfile', async (_event, { profileId = '' } = {}) => {
   if (!profileId || profileId === 'default') return { ok: false, error: 'ไม่สามารถลบบัญชีหลักได้' };
   const store = await readTradingProfilesStore();
   store.profiles = store.profiles.filter((p) => p.id !== profileId);
-  if (store.activeProfileId === profileId) {
+  const pid = normalizeProfileId(profileId);
+  const doomed = tradingEngines.get(pid);
+  if (doomed) {
+    try { doomed.stopLoop({ preserveAutoEnabled: false }); } catch { /* ignore */ }
+    tradingEngines.delete(pid);
+  }
+  try { stopMt5Daemon('PROFILE_DELETED', { profileId: pid }); } catch { /* ignore */ }
+  if (store.activeProfileId === profileId || activeTradingProfileId === pid) {
     store.activeProfileId = store.profiles[0]?.id || 'default';
+    activeTradingProfileId = store.activeProfileId;
   }
   await writeTradingProfilesStore(store);
-  return { ok: true, activeProfileId: store.activeProfileId, profiles: store.profiles };
+  const activeEng = ensureTradingEngine(activeTradingProfileId);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('trading:stateUpdated', { ...activeEng.getState(), profileId: activeTradingProfileId });
+  }
+  return {
+    ok: true,
+    activeProfileId: activeTradingProfileId,
+    profiles: store.profiles.map((p) => buildProfileRuntimeSummary(p))
+  };
 });
 
 ipcMain.handle('trading:checkMt5Prerequisites', async (_event, { forceRefresh = false } = {}) => {
@@ -4403,15 +4500,17 @@ ipcMain.handle('trading:checkMt5', async () => {
 // Telment Cloud Auth, Trading Pool & Agentic Chat Key Gate IPC Handlers (15 ธ.ค. 2026 max-nakorn)
 function syncEngineWithCloudAuth() {
   const pub = cloudClient.getPublicState();
-  if (!tradingEngine) return;
-  // อนุญาตให้ระบบเทรดอัตโนมัติทำงานทันทีที่ Login (ใช้ API Pool กลางได้แม้ยังไม่ใส่ API Key ส่วนตัว)
-  if (pub.tradingUnlocked) {
-    if (tradingEngine.ledger?.autoEnabled && !tradingEngine.loopActive) {
-      tradingEngine.startLoop();
+  for (const eng of tradingEngines.values()) {
+    if (!eng) continue;
+    // อนุญาตให้ระบบเทรดอัตโนมัติทำงานทันทีที่ Login (ใช้ API Pool กลางได้แม้ยังไม่ใส่ API Key ส่วนตัว)
+    if (pub.tradingUnlocked) {
+      if (eng.ledger?.autoEnabled && !eng.loopActive) {
+        eng.startLoop();
+      }
+    } else if (eng.loopActive) {
+      // หยุด Loop ชั่วคราวโดยคงสถานะ autoEnabled เดิมไว้ เพื่อให้กลับมาเทรดอัตโนมัติทันทีที่ต่ออายุ Session สำเร็จ (9 ธ.ค. 2026)
+      eng.stopLoop({ preserveAutoEnabled: true });
     }
-  } else if (tradingEngine.loopActive) {
-    // หยุด Loop ชั่วคราวโดยคงสถานะ autoEnabled เดิมไว้ เพื่อให้กลับมาเทรดอัตโนมัติทันทีที่ต่ออายุ Session สำเร็จ (9 ธ.ค. 2026)
-    tradingEngine.stopLoop({ preserveAutoEnabled: true });
   }
 }
 
@@ -4496,9 +4595,10 @@ async function enforceAccountExpiryLogout(reasonMsg = 'เวลาใช้ง�
   if (expiryLogoutInFlight) return { ok: true, alreadyHandled: true };
   expiryLogoutInFlight = true;
   try {
-    if (tradingEngine) {
-      tradingEngine.stopLoop({ preserveAutoEnabled: false });
-      await tradingEngine.closeAllPositionsAndPending({ reason: 'ACCOUNT_EXPIRED_CLOSE_ALL' }).catch((err) => {
+    for (const eng of tradingEngines.values()) {
+      if (!eng) continue;
+      eng.stopLoop({ preserveAutoEnabled: false });
+      await eng.closeAllPositionsAndPending({ reason: 'ACCOUNT_EXPIRED_CLOSE_ALL' }).catch((err) => {
         logAppError('trading:expiryCloseAll', err);
       });
     }
@@ -4537,15 +4637,25 @@ ipcMain.handle('cloud:setLocalWorker', async (_event, { enabled } = {}) => {
 });
 ipcMain.handle('app:checkUpdate', async () => cloudClient.checkLatestRelease(app.getVersion()));
 ipcMain.handle('app:prepareForUpdate', async () => {
-  // บันทึก Snapshot ของ Order ค้าง + Recovery Ledger ลง ~/.telmenty ก่อนปิดอัปเดต (15 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
-  const engine = ensureTradingEngine();
-  return engine.prepareForUpdateSnapshot();
+  // บันทึก Snapshot ของ Order ค้าง + Recovery Ledger ทุกโปรไฟล์ลง ~/.telmenty ก่อนปิดอัปเดต (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+  ensureTradingEngine(activeTradingProfileId);
+  let lastRes = { ok: true };
+  for (const eng of tradingEngines.values()) {
+    if (eng && typeof eng.prepareForUpdateSnapshot === 'function') {
+      lastRes = await eng.prepareForUpdateSnapshot().catch(() => lastRes);
+    }
+  }
+  return lastRes;
 });
 ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName = '' } = {}) => {
-  // ป้องกัน Order ค้างหลุดการควบคุม: บันทึกสถานะการเทรดและตั้งค่า Auto-Resume ลง ~/.telmenty ก่อนเริ่มติดตั้ง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // ป้องกัน Order ค้างหลุดการควบคุม: บันทึกสถานะการเทรดและตั้งค่า Auto-Resume ทุกโปรไฟล์ลง ~/.telmenty ก่อนเริ่มติดตั้ง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   try {
-    const engine = ensureTradingEngine();
-    await engine.prepareForUpdateSnapshot();
+    ensureTradingEngine(activeTradingProfileId);
+    for (const eng of tradingEngines.values()) {
+      if (eng && typeof eng.prepareForUpdateSnapshot === 'function') {
+        await eng.prepareForUpdateSnapshot();
+      }
+    }
   } catch { /* ignore */ }
   const res = await cloudClient.downloadReleaseToFile({
     downloadUrl,
@@ -4572,8 +4682,13 @@ ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName 
 
 // โหลดรายการโมเดลที่ Sync ไว้ล่าสุดและตั้งเวลาอัปเดตอัตโนมัติทุก 10 นาทีเมื่อออนไลน์
 app.whenReady().then(async () => {
-  // โหลด Ledger/Settings จากดิสก์ทันทีก่อนต่อ Network เพื่อกัน UI อ่านได้ค่า Default (PAPER) ตอนอัปเดตเวอร์ชัน (9 ธ.ค. 2026)
-  ensureTradingEngine().init().catch((err) => logAppError('trading:init', err));
+  // โหลดรายการโปรไฟล์ทั้งหมดและเริ่ม Engine แยกต่อโปรไฟล์เพื่อให้เทรดพร้อมกันได้ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+  const profStore = await readTradingProfilesStore().catch(() => ({ activeProfileId: 'default', profiles: [{ id: 'default' }] }));
+  activeTradingProfileId = normalizeProfileId(profStore.activeProfileId || 'default');
+  for (const p of (Array.isArray(profStore.profiles) ? profStore.profiles : [{ id: 'default' }])) {
+    const pid = normalizeProfileId(p?.id || 'default');
+    ensureTradingEngine(pid).init().catch((err) => logAppError(`trading:init:${pid}`, err));
+  }
   await cloudClient.load().catch(() => {});
   // เตรียม Python 3.12.8 + แพ็กเกจ MetaTrader5 อัตโนมัติเบื้องหลังสำหรับผู้ใช้ที่ไม่มี Python (14 ธ.ค. 2026 ผู้ใช้สั่ง)
   ensureMt5PythonReady(path.join(os.homedir(), '.telmenty', 'trading')).then((r) => {

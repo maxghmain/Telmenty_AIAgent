@@ -560,11 +560,25 @@ async function installMt5Package(downloadDir = path.join(os.homedir(), '.telment
   };
 }
 
-let mt5Daemon = null;
-let mt5DaemonBuffer = '';
-const mt5DaemonQueue = [];
-let mt5DaemonActive = null;
+// Multi-Daemon Pool แยก Python Process ต่อ profileId เพื่อให้เทรดหลายบัญชี/หลายโบรกเกอร์พร้อมกันได้ไม่ชนกัน (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+const mt5Daemons = new Map();
 let mt5BridgeLogger = null;
+
+function getMt5DaemonSlot(daemonKey = 'default') {
+  const key = String(daemonKey || 'default').trim() || 'default';
+  let slot = mt5Daemons.get(key);
+  if (!slot) {
+    slot = {
+      key,
+      proc: null,
+      buffer: '',
+      queue: [],
+      active: null
+    };
+    mt5Daemons.set(key, slot);
+  }
+  return slot;
+}
 
 function setMt5BridgeLogger(fn) {
   mt5BridgeLogger = typeof fn === 'function' ? fn : null;
@@ -578,36 +592,57 @@ function checkVpsPrerequisites() {
   return { ok: missingDlls.length === 0, missingDlls };
 }
 
-function stopMt5Daemon(reason = 'STOP', { killMt5Terminal = false } = {}) {
-  if (reason === 'APP_QUIT' || reason === 'TEST_SUITE_END') {
-    if (activeSuppressTimer) {
-      clearInterval(activeSuppressTimer);
-      activeSuppressTimer = null;
+function stopSingleDaemonSlot(slot, reason = 'STOP') {
+  if (!slot) return;
+  if (reason === 'APP_QUIT' || reason === 'TEST_SUITE_END' || reason === 'PROFILE_DELETED') {
+    if (slot.active) {
+      clearTimeout(slot.active.timer);
+      slot.active.resolve({ ok: false, code: 'MT5_DAEMON_CLOSED', error: `Stopped (${reason})` });
+      slot.active = null;
     }
-    if (mt5DaemonActive) {
-      clearTimeout(mt5DaemonActive.timer);
-      mt5DaemonActive.resolve({ ok: false, code: 'MT5_DAEMON_CLOSED', error: `Stopped (${reason})` });
-      mt5DaemonActive = null;
-    }
-    while (mt5DaemonQueue.length > 0) {
-      const q = mt5DaemonQueue.shift();
+    while (slot.queue.length > 0) {
+      const q = slot.queue.shift();
       clearTimeout(q.timer);
       q.resolve({ ok: false, code: 'MT5_DAEMON_CLOSED', error: `Stopped (${reason})` });
     }
   }
-  if (mt5Daemon) {
-    const pid = mt5Daemon.pid;
+  if (slot.proc) {
+    const pid = slot.proc.pid;
     try {
-      mt5Daemon._retired = true;
-      mt5Daemon._killReason = reason;
-      mt5Daemon.kill('SIGKILL');
+      slot.proc._retired = true;
+      slot.proc._killReason = reason;
+      slot.proc.kill('SIGKILL');
     } catch { /* ignore */ }
     if (process.platform === 'win32' && pid) {
       try {
         spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
       } catch { /* ignore */ }
     }
-    mt5Daemon = null;
+    slot.proc = null;
+  }
+}
+
+function stopMt5Daemon(reason = 'STOP', { killMt5Terminal = false, profileId = '' } = {}) {
+  if (profileId) {
+    const key = String(profileId).trim() || 'default';
+    const slot = mt5Daemons.get(key);
+    if (slot) {
+      stopSingleDaemonSlot(slot, reason);
+      if (reason === 'PROFILE_DELETED') mt5Daemons.delete(key);
+    }
+    return;
+  }
+  if (reason === 'APP_QUIT' || reason === 'TEST_SUITE_END') {
+    if (activeSuppressTimer) {
+      clearInterval(activeSuppressTimer);
+      activeSuppressTimer = null;
+    }
+  }
+  for (const slot of mt5Daemons.values()) {
+    stopSingleDaemonSlot(slot, reason);
+  }
+  if (reason === 'APP_QUIT' || reason === 'TEST_SUITE_END') {
+    mt5Daemons.clear();
   }
   // เมื่อผู้ใช้ออกจากโปรแกรม ต้องปิด MetaTrader / Exness MT5 ที่เกี่ยวข้องทั้งหมดทันทีไม่ให้ค้างใน Process (7 ธ.ค. 2026 ผู้ใช้สั่ง)
   if (process.platform === 'win32' && (reason === 'APP_QUIT' || killMt5Terminal)) {
@@ -619,8 +654,9 @@ function stopMt5Daemon(reason = 'STOP', { killMt5Terminal = false } = {}) {
   }
 }
 
-function ensureMt5Daemon() {
-  if (mt5Daemon && !mt5Daemon.killed) return mt5Daemon;
+function ensureMt5Daemon(daemonKey = 'default') {
+  const slot = getMt5DaemonSlot(daemonKey);
+  if (slot.proc && !slot.proc.killed) return slot.proc;
   const py = resolvePythonExecutable();
   if (!py) return null;
   const child = spawn(py.cmd, [...py.prefixArgs, '-u', BRIDGE_SCRIPT, '--daemon'], {
@@ -631,42 +667,42 @@ function ensureMt5Daemon() {
   child.stdin?.unref?.();
   child.stdout?.unref?.();
   child.stderr?.unref?.();
-  mt5DaemonBuffer = '';
+  slot.buffer = '';
   let mt5DaemonStderr = '';
   child.stderr.on('data', (chunk) => {
     mt5DaemonStderr = `${mt5DaemonStderr}${chunk.toString('utf8')}`.slice(-600);
   });
   child.stdout.on('data', (chunk) => {
-    mt5DaemonBuffer += chunk.toString('utf8');
+    slot.buffer += chunk.toString('utf8');
     let nlIdx;
-    while ((nlIdx = mt5DaemonBuffer.indexOf('\n')) !== -1) {
-      const line = mt5DaemonBuffer.slice(0, nlIdx).trim();
-      mt5DaemonBuffer = mt5DaemonBuffer.slice(nlIdx + 1);
-      if (!line || !mt5DaemonActive) continue;
-      const item = mt5DaemonActive;
-      mt5DaemonActive = null;
+    while ((nlIdx = slot.buffer.indexOf('\n')) !== -1) {
+      const line = slot.buffer.slice(0, nlIdx).trim();
+      slot.buffer = slot.buffer.slice(nlIdx + 1);
+      if (!line || !slot.active) continue;
+      const item = slot.active;
+      slot.active = null;
       clearTimeout(item.timer);
       try {
         item.resolve(JSON.parse(line));
       } catch {
         item.resolve({ ok: false, code: 'MT5_PARSE_ERROR', error: line });
       }
-      pumpMt5DaemonQueue();
+      pumpMt5DaemonQueue(slot.key);
     }
   });
   const resetDaemon = (code, errMsg) => {
     // ป้องกัน Daemon ตัวเก่าที่ถูก Kill ไปแล้วมาล้างคิวของ Daemon ตัวใหม่ที่เพิ่งเกิด (3 ธ.ค. แก้ MT5_DAEMON_CLOSED ข้ามเครื่อง)
-    const isCurrentChild = mt5Daemon === child;
-    if (isCurrentChild) mt5Daemon = null;
+    const isCurrentChild = slot.proc === child;
+    if (isCurrentChild) slot.proc = null;
     if (!isCurrentChild && child._retired) return;
-    if (mt5DaemonActive) {
-      const item = mt5DaemonActive;
-      mt5DaemonActive = null;
+    if (slot.active) {
+      const item = slot.active;
+      slot.active = null;
       clearTimeout(item.timer);
       item.resolve({ ok: false, code, error: errMsg });
     }
-    while (mt5DaemonQueue.length > 0) {
-      const q = mt5DaemonQueue.shift();
+    while (slot.queue.length > 0) {
+      const q = slot.queue.shift();
       clearTimeout(q.timer);
       q.resolve({ ok: false, code, error: errMsg });
     }
@@ -676,41 +712,44 @@ function ensureMt5Daemon() {
     const detail = mt5DaemonStderr.trim();
     const reasonTag = child._killReason ? `/${child._killReason}` : '';
     const codeTag = `${code ?? signal ?? '?'}${reasonTag}`;
-    const msg = detail ? `MT5 Daemon closed (code ${codeTag}): ${detail}` : `MT5 Daemon closed (code ${codeTag})`;
-    if (mt5BridgeLogger && child._killReason !== 'APP_QUIT' && child._killReason !== 'PKG_INSTALL' && child._killReason !== 'TEST_SUITE_END' && child._killReason !== 'MT5_RECONFIG') {
-      try { mt5BridgeLogger('MT5_DAEMON_CLOSED', msg, { codeTag, stderr: detail }); } catch { /* ignore */ }
+    const msg = detail ? `MT5 Daemon [${slot.key}] closed (code ${codeTag}): ${detail}` : `MT5 Daemon [${slot.key}] closed (code ${codeTag})`;
+    if (mt5BridgeLogger && child._killReason !== 'APP_QUIT' && child._killReason !== 'PKG_INSTALL' && child._killReason !== 'TEST_SUITE_END' && child._killReason !== 'MT5_RECONFIG' && child._killReason !== 'PROFILE_DELETED') {
+      try { mt5BridgeLogger('MT5_DAEMON_CLOSED', msg, { codeTag, stderr: detail, profileId: slot.key }); } catch { /* ignore */ }
     }
     resetDaemon('MT5_DAEMON_CLOSED', msg);
   });
-  mt5Daemon = child;
+  slot.proc = child;
   process.once('exit', () => {
     try { child.kill(); } catch { /* ignore */ }
   });
   return child;
 }
 
-function pumpMt5DaemonQueue() {
-  if (mt5DaemonActive || mt5DaemonQueue.length === 0) return;
-  const next = mt5DaemonQueue.shift();
-  const child = ensureMt5Daemon();
+function pumpMt5DaemonQueue(daemonKey = 'default') {
+  const slot = getMt5DaemonSlot(daemonKey);
+  if (slot.active || slot.queue.length === 0) return;
+  const next = slot.queue.shift();
+  const child = ensureMt5Daemon(slot.key);
   if (!child) {
     clearTimeout(next.timer);
     next.resolve({ ok: false, code: 'PYTHON_MISSING', error: 'ไม่พบ Python ในเครื่อง — แอปทำงานในโหมด Paper Trading ได้ปกติ หรือกด Auto-Install MT5' });
-    pumpMt5DaemonQueue();
+    pumpMt5DaemonQueue(slot.key);
     return;
   }
-  mt5DaemonActive = next;
+  slot.active = next;
   try {
     child.stdin.write(`${JSON.stringify(next.payload)}\n`, 'utf8');
   } catch (err) {
-    mt5DaemonActive = null;
+    slot.active = null;
     clearTimeout(next.timer);
     next.resolve({ ok: false, code: 'PYTHON_WRITE_ERROR', error: err.message });
-    pumpMt5DaemonQueue();
+    pumpMt5DaemonQueue(slot.key);
   }
 }
 
 function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
+  const daemonKey = String(payload?.profileId || 'default').trim() || 'default';
+  const slot = getMt5DaemonSlot(daemonKey);
   return new Promise((resolve) => {
     const entry = {
       payload,
@@ -718,25 +757,25 @@ function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
       timer: null
     };
     entry.timer = setTimeout(() => {
-      if (mt5DaemonActive === entry) {
-        mt5DaemonActive = null;
+      if (slot.active === entry) {
+        slot.active = null;
         try {
-          if (mt5Daemon) {
-            mt5Daemon._retired = true;
-            mt5Daemon._killReason = 'TIMEOUT_KILL';
-            mt5Daemon.kill();
+          if (slot.proc) {
+            slot.proc._retired = true;
+            slot.proc._killReason = 'TIMEOUT_KILL';
+            slot.proc.kill();
           }
         } catch { /* ignore */ }
-        mt5Daemon = null;
+        slot.proc = null;
       } else {
-        const idx = mt5DaemonQueue.indexOf(entry);
-        if (idx !== -1) mt5DaemonQueue.splice(idx, 1);
+        const idx = slot.queue.indexOf(entry);
+        if (idx !== -1) slot.queue.splice(idx, 1);
       }
       resolve({ ok: false, code: 'MT5_TIMEOUT', error: 'MT5 Bridge ใช้เวลาตอบสนองเกินกำหนด' });
-      pumpMt5DaemonQueue();
+      pumpMt5DaemonQueue(slot.key);
     }, timeoutMs);
-    mt5DaemonQueue.push(entry);
-    pumpMt5DaemonQueue();
+    slot.queue.push(entry);
+    pumpMt5DaemonQueue(slot.key);
   });
 }
 

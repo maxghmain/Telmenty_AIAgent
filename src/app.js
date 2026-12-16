@@ -2895,7 +2895,12 @@ async function init() {
         row.className = 'inline-row';
         row.style.cssText = 'justify-content:space-between; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid ' + (isActive ? 'rgba(56,189,248,0.6)' : 'rgba(148,163,184,0.18)');
         const info = document.createElement('div');
-        info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(prof.name)} ${isActive ? '<span class="badge badge-ok" style="margin-left:4px;">ใช้งานอยู่</span>' : ''}</div><div class="muted" style="font-size:11px;">Broker: ${escapeHtml(prof.brokerLabel || 'Global MT5')}</div>`;
+        const pnlNum = Number(prof.totalProfitUsd || 0);
+        const pnlText = `${pnlNum >= 0 ? '+' : '-'}$${Math.abs(pnlNum).toFixed(2)}`;
+        const statusBadge = prof.isRunning
+          ? `<span class="badge badge-ok" style="margin-left:6px; background:rgba(16,185,129,0.2); color:#6ee7b7; border:1px solid rgba(16,185,129,0.45);">🟢 ${escapeHtml(pnlText)}</span>`
+          : `<span class="badge" style="margin-left:6px; background:rgba(148,163,184,0.16); color:#cbd5e1; border:1px solid rgba(148,163,184,0.3);">⏸ หยุด</span>`;
+        info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(prof.name)} ${isActive ? '<span class="badge badge-ok" style="margin-left:4px;">ใช้งานอยู่</span>' : ''}${statusBadge}</div><div class="muted" style="font-size:11px;">Broker: ${escapeHtml(prof.brokerLabel || 'Global MT5')}</div>`;
         const actions = document.createElement('div');
         actions.className = 'inline-row';
         actions.style.gap = '6px';
@@ -2908,6 +2913,8 @@ async function init() {
             const sw = await api.switchTradingProfile?.({ profileId: prof.id });
             if (sw?.ok) {
               showToast(`สลับไปใช้งาน ${prof.name} แล้ว`);
+              await refreshTradingState?.().catch(() => {});
+              await loadMt5ConfigIntoForm?.().catch(() => {});
               await renderMultiBrokerModal();
             }
           };
