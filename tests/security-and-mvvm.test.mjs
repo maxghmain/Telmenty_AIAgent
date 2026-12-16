@@ -8200,3 +8200,17 @@ test('OHLC Full Candles, Universal Multi-Broker Specs, Realistic Slippage, MT5 R
   assert.ok(html.includes('Sharpe Ratio'));
   assert.ok(!html.includes('https://cdn'));
 });
+
+test('Exact MT5 Fill PnL on Guard/Peak/Recovery Close & MT5 History Reconcile to D1 (v2.206.0)', () => {
+  const eng = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
+  const py = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.py'), 'utf8');
+  const cjs = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.cjs'), 'utf8');
+  assert.match(eng, /async resolveMt5CloseFill\(pos, fallbackPrice, mt5Auth\)/);
+  assert.match(eng, /'PROFIT_PROTECT_GUARD_CLOSE', \{ exactPnlUsd: guardFill\.exactPnl \}/);
+  assert.match(eng, /'PEAK_PROFIT_RETRACE_CLOSE', \{ exactPnlUsd: peakFill\.exactPnl \}/);
+  assert.match(eng, /'RECOVERY_BREAKEVEN_CLOSE', \{ exactPnlUsd: recFill\.exactPnl \}/);
+  assert.match(eng, /reconcileMt5HistoryToCloud = async function/);
+  assert.match(eng, /mt5pos_\$\{tk\}/);
+  assert.match(py, /action == "history_positions"/);
+  assert.match(cjs, /getMt5HistoryPositions/);
+});

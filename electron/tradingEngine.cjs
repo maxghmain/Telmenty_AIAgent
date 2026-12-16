@@ -16,7 +16,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
-const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
+const { checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, getMt5HistoryPositions, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
 const {
   DEFAULT_SL_SETTINGS: OM_DEFAULT_SL_SETTINGS,
   normalizeSlSettings: normalizeOrderManagerSlSettings,
@@ -5010,6 +5010,11 @@ class AutoTradingEngine {
       try {
         await this.scanAndTradeOnce();
       } catch {}
+      // Reconcile ประวัติ MT5 ↔ D1 ทุก 5 นาที (ไม่บล็อก Loop) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (typeof this.reconcileMt5HistoryToCloud === 'function' && Date.now() - Number(this.lastReconcileAt || 0) > 300_000) {
+        this.lastReconcileAt = Date.now();
+        this.reconcileMt5HistoryToCloud().catch(() => {});
+      }
       if (this.loopActive && this.ledger.autoEnabled) {
         this.scheduleNextScan();
       }
@@ -5243,6 +5248,28 @@ class AutoTradingEngine {
       // ignore
     }
     return result;
+  }
+
+  /**
+   * ดึงราคาปิดจริง + กำไรสุทธิจริง (profit + swap + commission) จาก MT5 Deal หลังสั่งปิดไม้เอง (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+   * ปัญหาเดิม: PROFIT_PROTECT_GUARD / PEAK_RETRACE / RECOVERY_BREAKEVEN ปิดไม้แล้วคำนวณกำไรเองจากราคา Bid/Ask ที่เห็น
+   *            → ไม่หัก commission/swap, ฝั่ง SELL ใช้ราคาปิดผิดข้าง (ไม่คิด Spread) ทำให้ยอด D1 (agent_trade_orders.pnl_usd)
+   *            ไม่ตรงกับ MT5 History จริง
+   * แก้ไข: รอ Deal ถูกบันทึก (Retry 4 ครั้ง) แล้วส่ง exactPnlUsd เข้า closePositionRecord; ถ้าดึงไม่ได้ค่อย Fallback ประมาณการ
+   */
+  async resolveMt5CloseFill(pos, fallbackPrice, mt5Auth) {
+    const out = { exitPx: Number(fallbackPrice), exactPnl: null };
+    if (!pos?.mt5Ticket) return out;
+    for (let i = 0; i < 4; i += 1) {
+      const info = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+      if (info?.ok && Number(info.closePrice) > 0 && Number.isFinite(Number(info.netProfit))) {
+        out.exitPx = Number(info.closePrice);
+        out.exactPnl = Number(info.netProfit);
+        return out;
+      }
+      await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+    }
+    return out;
   }
 
   closePositionRecord(pos, exitPrice, reason, { exactPnlUsd = null } = {}) {
@@ -6051,7 +6078,8 @@ class AutoTradingEngine {
           closedOk = Boolean(closeRes?.ok);
         }
         if (closedOk) {
-          this.closePositionRecord(pos, price, 'PROFIT_PROTECT_GUARD_CLOSE');
+          const guardFill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
+          this.closePositionRecord(pos, guardFill.exitPx, 'PROFIT_PROTECT_GUARD_CLOSE', { exactPnlUsd: guardFill.exactPnl });
           this.pushActivity(
             'PROFIT_PROTECT_CLOSE',
             marketId,
@@ -6070,7 +6098,8 @@ class AutoTradingEngine {
           peakClosedOk = Boolean(closeRes?.ok);
         }
         if (peakClosedOk) {
-          this.closePositionRecord(pos, price, 'PEAK_PROFIT_RETRACE_CLOSE');
+          const peakFill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
+          this.closePositionRecord(pos, peakFill.exitPx, 'PEAK_PROFIT_RETRACE_CLOSE', { exactPnlUsd: peakFill.exactPnl });
           this.pushActivity(
             'PEAK_PROFIT_CLOSE',
             marketId,
@@ -6090,7 +6119,8 @@ class AutoTradingEngine {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {})
             .catch((e) => ({ ok: false, error: e?.message || 'Close recovery failed' }));
           if (closeRes?.ok) {
-            this.closePositionRecord(pos, Number(closeRes.price || price), 'RECOVERY_BREAKEVEN_CLOSE');
+            const recFill = await this.resolveMt5CloseFill(pos, Number(closeRes.price || price), mt5Auth);
+            this.closePositionRecord(pos, recFill.exitPx, 'RECOVERY_BREAKEVEN_CLOSE', { exactPnlUsd: recFill.exactPnl });
             this.pushActivity('RECOVERY_CLOSE', marketId, `ปิดกันทุน Recovery สำเร็จ (${pos.side} +$${livePnlEst.toFixed(2)} >= เป้า $${recCheck.targetUsd.toFixed(2)}) — ล้างยอดขาดทุนสะสมแล้ว`);
             continue;
           }
@@ -10204,6 +10234,89 @@ AutoTradingEngine.prototype.prepareForUpdateSnapshot = async function prepareFor
     resumeTradingAfterUpdate: Boolean(this.ledger.resumeTradingAfterUpdate),
     snapshotAt: this.ledger.lastUpdateSnapshotAt
   };
+};
+
+/**
+ * Reconcile ประวัติไม้จริงจาก MT5 History ↔ Cloud D1 (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19][RULE-25]
+ * ตาราง agent_trade_orders (คอลัมน์ market_id, side, entry_price, lot, pnl_usd, exit_price, closed_at)
+ * ปัญหาเดิม: ไม้ที่ MT5 ปิดเอง (SL/TP/Stop Order ในช่วงโปรแกรมไม่ทันเห็น) หลุดจาก D1 และกำไรบางไม้เป็นค่าประมาณ → ยอดใน D1 ไม่ตรง MT5
+ * แก้ไข: ดึง Position ที่ปิดแล้วจาก MT5 (รวม swap+commission) → จับคู่กับแถวใน D1 (market+side+entry+lot, เวลาใกล้เคียง 30 นาที)
+ *            ไม่พบ = เติมแถวใหม่ (id=mt5pos_<ticket>), พบแต่กำไรต่าง > $0.02 = แก้ pnl_usd/exit_price ให้ตรง MT5
+ * จำ ticket ที่จัดการแล้วไว้ใน ~/.telmenty/trading/reconciled-tickets.json กันส่งซ้ำ
+ */
+AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcileMt5HistoryToCloud({ lookbackHours = null } = {}) {
+  if (this.reconcileBusy) return { ok: false, skipped: 'BUSY' };
+  if (this.ledger?.executionMode !== 'MT5_LOCAL') return { ok: false, skipped: 'NOT_MT5' };
+  if (typeof this.fetchCloudTradeOrders !== 'function' || typeof this.pushCloudTradeOrder !== 'function') return { ok: false, skipped: 'NO_CLOUD' };
+  this.reconcileBusy = true;
+  try {
+    const hours = Number(lookbackHours) > 0 ? Number(lookbackHours) : (this.reconcileDoneOnce ? 6 : 72);
+    const mt5Auth = await Promise.resolve(this.getMt5Auth?.() || {}).catch(() => ({}));
+    const hist = await getMt5HistoryPositions(Math.floor(Date.now() / 1000) - hours * 3600, 0, mt5Auth || {}).catch(() => null);
+    if (!hist?.ok || !Array.isArray(hist.positions)) return { ok: false, skipped: 'NO_HISTORY' };
+    const cloud = await this.fetchCloudTradeOrders({ marketId: '', limit: 500 }).catch(() => null);
+    if (!cloud?.ok || !Array.isArray(cloud.orders)) return { ok: false, skipped: 'NO_CLOUD_LIST' };
+
+    const dir = path.join(os.homedir(), '.telmenty', 'trading');
+    const regPath = path.join(dir, 'reconciled-tickets.json');
+    let reg = {};
+    try { reg = JSON.parse(fsSync.readFileSync(regPath, 'utf8')) || {}; } catch { reg = {}; }
+
+    const marketIds = Object.keys(TRADING_MARKETS);
+    const used = new Set();
+    let added = 0;
+    let fixed = 0;
+    for (const p of hist.positions) {
+      const tk = String(p.ticket);
+      const symU = String(p.symbol || '').toUpperCase();
+      const marketId = marketIds.find((m) => symU.startsWith(m));
+      if (!marketId) continue;
+      const closeMs = Number(p.closeTime) * 1000;
+      const cand = cloud.orders.find((o) => !used.has(o.id)
+        && String(o.marketId) === marketId && String(o.side) === p.side
+        && Math.abs(Number(o.entryPrice) - Number(p.openPrice)) <= Math.abs(Number(p.openPrice)) * 1e-6 + 1e-9
+        && Math.abs(Number(o.lot) - Number(p.volume)) < 1e-6
+        && Math.abs(Date.parse(o.closedAt || '') - closeMs) <= 1_800_000);
+      if (cand) {
+        used.add(cand.id);
+        if (reg[tk] === 'OK') continue;
+        if (Math.abs(Number(cand.pnlUsd) - Number(p.netProfit)) > 0.02) {
+          await this.pushCloudTradeOrder({ id: cand.id, reconcile: true, marketId, side: p.side, pnlUsd: Number(p.netProfit), exitPrice: Number(p.closePrice) });
+          fixed += 1;
+        }
+        reg[tk] = 'OK';
+        continue;
+      }
+      if (reg[tk]) continue;
+      await this.pushCloudTradeOrder({
+        id: `mt5pos_${tk}`,
+        marketId,
+        side: p.side,
+        executionMode: 'MT5_LOCAL',
+        planUsed: 'MT5_HISTORY',
+        strategyPrinciple: 'Reconcile จาก MT5 History (ไม้ที่ MT5 ปิดเองและไม่ถูกบันทึก)',
+        entryPrice: Number(p.openPrice),
+        exitPrice: Number(p.closePrice),
+        lot: Number(p.volume),
+        pnlUsd: Number(p.netProfit),
+        closeReason: 'MT5_RECONCILED',
+        openedAt: new Date(Number(p.openTime) * 1000).toISOString(),
+        closedAt: new Date(closeMs).toISOString(),
+        durationSec: Math.max(0, Number(p.closeTime) - Number(p.openTime))
+      });
+      reg[tk] = 'ADDED';
+      added += 1;
+    }
+    try {
+      if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
+      fsSync.writeFileSync(regPath, JSON.stringify(reg), 'utf8');
+    } catch { /* ไม่ให้ไฟล์บันทึกขัดจังหวะเทรด */ }
+    this.reconcileDoneOnce = true;
+    if (added || fixed) this.pushActivity('MT5_RECONCILE', 'SYSTEM', `ซิงก์ประวัติ MT5 → D1: เติม ${added} ไม้ / แก้กำไร ${fixed} ไม้`);
+    return { ok: true, added, fixed, scanned: hist.positions.length };
+  } finally {
+    this.reconcileBusy = false;
+  }
 };
 
 AutoTradingEngine.prototype.resumeOrdersAfterRestart = async function resumeOrdersAfterRestart() {

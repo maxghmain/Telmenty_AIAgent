@@ -567,6 +567,11 @@ async function getMt5ClosedDealInfo(ticket, auth = {}) {
   return await runMt5BridgeCommand({ action: 'closed_deal_info', ticket, ...auth }, timeoutMs);
 }
 
+async function getMt5HistoryPositions(fromTs, toTs = 0, auth = {}) {
+  const timeoutMs = (auth && auth.login) ? 40_000 : 20_000;
+  return await runMt5BridgeCommand({ action: 'history_positions', fromTs, toTs, ...auth }, timeoutMs);
+}
+
 async function modifyMt5Position(ticket, sl, tp = 0, auth = {}) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
   return await runMt5BridgeCommand({ action: 'modify_position', ticket, sl, tp, ...auth }, timeoutMs);
@@ -700,6 +705,7 @@ module.exports = {
   modifyMt5PendingOrder,
   closeMt5Position,
   getMt5ClosedDealInfo,
+  getMt5HistoryPositions,
   modifyMt5Position,
   modifyMt5PositionStrict,
   getMt5OrderManagerSnapshot,

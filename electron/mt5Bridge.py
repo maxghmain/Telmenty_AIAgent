@@ -1118,6 +1118,44 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "comment": str(getattr(out_deal, "comment", "") or ""),
             }
 
+        if action == "history_positions":
+            # ดึงประวัติไม้ที่ปิดแล้วจาก MT5 เป็นราย Position (รวม profit+swap+commission ทุก Deal) เพื่อ Reconcile กับ D1 agent_trade_orders (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+            import datetime as _dt
+            from_ts = int(payload.get("fromTs", 0))
+            to_ts = int(payload.get("toTs", 0)) or int(_dt.datetime.now(_dt.timezone.utc).timestamp()) + 86400
+            if from_ts <= 0:
+                return {"ok": False, "code": "INVALID_RANGE", "error": "fromTs ไม่ถูกต้อง"}
+            deals = mt5.history_deals_get(_dt.datetime.fromtimestamp(from_ts, _dt.timezone.utc).replace(tzinfo=None), _dt.datetime.fromtimestamp(to_ts, _dt.timezone.utc).replace(tzinfo=None))
+            by_pos: dict = {}
+            for d in (deals or []):
+                pid = int(getattr(d, "position_id", 0) or 0)
+                if pid <= 0 or getattr(d, "type", None) not in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL):
+                    continue
+                by_pos.setdefault(pid, []).append(d)
+            positions = []
+            for pid, ds in by_pos.items():
+                ds.sort(key=lambda x: x.time_msc if hasattr(x, "time_msc") else x.time)
+                ins = [x for x in ds if getattr(x, "entry", None) == mt5.DEAL_ENTRY_IN]
+                outs = [x for x in ds if getattr(x, "entry", None) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT, mt5.DEAL_ENTRY_OUT_BY)]
+                if not ins or not outs:
+                    continue
+                first_in, last_out = ins[0], outs[-1]
+                net = sum(float(getattr(x, "profit", 0.0)) + float(getattr(x, "swap", 0.0)) + float(getattr(x, "commission", 0.0)) + float(getattr(x, "fee", 0.0) or 0.0) for x in ds)
+                positions.append({
+                    "ticket": pid,
+                    "symbol": str(first_in.symbol),
+                    "side": "BUY" if first_in.type == mt5.DEAL_TYPE_BUY else "SELL",
+                    "volume": float(sum(float(x.volume) for x in ins)),
+                    "openPrice": float(first_in.price),
+                    "closePrice": float(last_out.price),
+                    "openTime": int(first_in.time),
+                    "closeTime": int(last_out.time),
+                    "netProfit": round(net, 2),
+                    "reason": int(getattr(last_out, "reason", -1)),
+                })
+            positions.sort(key=lambda p: p["closeTime"])
+            return {"ok": True, "positions": positions, "count": len(positions)}
+
         return {"ok": False, "code": "UNKNOWN_ACTION", "error": f"ไม่รู้จักคำสั่ง: {action}"}
     finally:
         if not keep_alive:
