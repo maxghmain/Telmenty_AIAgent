@@ -431,12 +431,12 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             except Exception:
                 pass
         just_launched = False
-        # เปิด terminal64.exe บน Hidden Virtual Desktop ก่อนเสมอ เพื่อไม่ให้ mt5.initialize() แอบเปิด GUI บนหน้าจอหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-        if mt5_path and not _get_mt5_pids():
+        # เปิด terminal64.exe บน Hidden Virtual Desktop เฉพาะเมื่อ allow_launch=True เพื่อไม่ให้แอบเปิด UI MT5 รัวๆ ตอนแค่เช็กสถานะ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if mt5_path and not _get_mt5_pids() and allow_launch:
             _launch_mt5_on_hidden_desktop(mt5_path)
             just_launched = True
             _hide_mt5_windows()
-        _start_hide_mt5_guard(10.0, 0.15)
+            _start_hide_mt5_guard(10.0, 0.15)
         initialized = False
         max_attempts = 4 if (just_launched or has_credentials) else 3
         if just_launched:

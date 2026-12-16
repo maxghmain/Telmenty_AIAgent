@@ -8417,3 +8417,12 @@ test('Multi-Broker Engine ensureInitialized Fix & Manual Scan Live Candles Sync 
   assert.doesNotMatch(mainCjs, /\b(?:newEng|eng)\.init\(/, 'Must call ensureInitialized() on trading engine instances');
   assert.match(mainCjs, /eng\.scanAllMarkets\('MANUAL_SCAN'\)/, 'trading:scanNow must refresh live MT5 candles/positions alongside DB AI');
 });
+
+test('Fix trading:getState Blank Screen & Stop Repeated MT5 UI Popups (v2.219.0)', () => {
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const bridgePy = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.py'), 'utf8');
+
+  assert.doesNotMatch(mainCjs, /\bscanAllMarkets\(/, 'Must not call non-existent scanAllMarkets()');
+  assert.match(mainCjs, /eng\.scanAndTradeOnce\(\)/, 'trading:scanNow must call real scanAndTradeOnce()');
+  assert.match(bridgePy, /if mt5_path and not _get_mt5_pids\(\) and allow_launch:/, 'mt5Bridge.py must require allow_launch before launching MT5');
+});

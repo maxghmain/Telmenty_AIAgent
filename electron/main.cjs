@@ -4431,8 +4431,6 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
 ipcMain.handle('trading:getState', async () => {
   const eng = ensureTradingEngine();
   await eng.ensureInitialized();
-  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
   return eng.getState();
 });
 ipcMain.handle('trading:getTradeJournal', async (_event, { marketId = '', limit = 200 } = {}) => {
@@ -4445,8 +4443,6 @@ ipcMain.handle('trading:toggleEngine', async (_event, { enabled } = {}) => {
   await eng.ensureInitialized();
   if (enabled) eng.startLoop();
   else eng.stopLoop();
-  // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
   return eng.getState();
 });
 /**
@@ -4520,7 +4516,9 @@ ipcMain.handle('trading:scanNow', async () => {
     // หากออฟไลน์ให้คืนสถานะล่าสุดในเครื่องโดยไม่พัง
   }
   // ดึงแท่งเทียนตลาดและออเดอร์เปิดสดจาก MT5 ทันทีแม้ยัง PAUSED อยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  await eng.scanAllMarkets('MANUAL_SCAN').catch(() => {});
+  if (typeof eng.scanAndTradeOnce === 'function') {
+    await eng.scanAndTradeOnce().catch(() => {});
+  }
   return eng.getState();
 });
 ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {
@@ -4739,10 +4737,8 @@ app.whenReady().then(async () => {
   // โหลดรายการโปรไฟล์ทั้งหมดและเริ่ม Engine แยกต่อโปรไฟล์เพื่อให้เทรดพร้อมกันได้ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
   const profStore = await readTradingProfilesStore().catch(() => ({ activeProfileId: 'default', profiles: [{ id: 'default' }] }));
   activeTradingProfileId = normalizeProfileId(profStore.activeProfileId || 'default');
-  for (const p of (Array.isArray(profStore.profiles) ? profStore.profiles : [{ id: 'default' }])) {
-    const pid = normalizeProfileId(p?.id || 'default');
-    ensureTradingEngine(pid).ensureInitialized().catch((err) => logAppError(`trading:init:${pid}`, err));
-  }
+  // เริ่มต้นเฉพาะโปรไฟล์หลัก (default) ตอนเปิดโปรแกรม เพื่อไม่ให้โปรไฟล์เสริมที่ยังไม่ตั้งค่าแอบเปิด MT5 รัวๆ เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  ensureTradingEngine('default').ensureInitialized().catch((err) => logAppError('trading:init:default', err));
   await cloudClient.load().catch(() => {});
   // เตรียม Python 3.12.8 + แพ็กเกจ MetaTrader5 อัตโนมัติเบื้องหลังสำหรับผู้ใช้ที่ไม่มี Python (14 ธ.ค. 2026 ผู้ใช้สั่ง)
   ensureMt5PythonReady(path.join(os.homedir(), '.telmenty', 'trading')).then((r) => {
