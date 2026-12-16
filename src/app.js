@@ -3130,17 +3130,31 @@ async function init() {
   }
   if ($('btn-multi-broker-add')) {
     $('btn-multi-broker-add').onclick = async () => {
+      const btn = $('btn-multi-broker-add');
       const name = ($('input-multi-broker-name')?.value || '').trim();
-      const brokerLabel = ($('input-multi-broker-label')?.value || '').trim();
-      const addRes = await api.addTradingProfile?.({ name, brokerLabel });
-      if (addRes?.ok) {
-        if ($('input-multi-broker-name')) $('input-multi-broker-name').value = '';
-        if ($('input-multi-broker-label')) $('input-multi-broker-label').value = '';
-        showToast(`เพิ่มหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ`);
-        await renderMultiBrokerModal();
-      } else if ($('multi-broker-feedback')) {
-        $('multi-broker-feedback').style.color = '#fca5a5';
-        $('multi-broker-feedback').textContent = addRes?.error || 'ไม่สามารถเพิ่มหน้าเทรดได้';
+      const sel = $('select-multi-broker-preset');
+      const brokerId = sel?.value || 'global';
+      const brokerLabel = sel?.options?.[sel.selectedIndex]?.text || brokerId;
+      const fb = $('multi-broker-feedback');
+      btn.disabled = true;
+      if (fb) {
+        fb.style.color = '#7dd3fc';
+        fb.textContent = currentLang === 'th'
+          ? `กำลังเตรียมและติดตั้ง MT5 สำหรับ ${brokerLabel}... (อาจใช้เวลา 10–40 วินาทีในครั้งแรก)`
+          : (currentLang === 'ja' ? `${brokerLabel} 用のMT5をセットアップ中...` : `Setting up MT5 for ${brokerLabel}...`);
+      }
+      try {
+        const addRes = await api.addTradingProfile?.({ name, brokerLabel, brokerId });
+        if (addRes?.ok) {
+          if ($('input-multi-broker-name')) $('input-multi-broker-name').value = '';
+          showToast(currentLang === 'th' ? `เพิ่มและติดตั้งหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ` : `Added ${addRes.profile?.name || ''} successfully`);
+          await renderMultiBrokerModal();
+        } else if (fb) {
+          fb.style.color = '#fca5a5';
+          fb.textContent = addRes?.error || 'ไม่สามารถเพิ่มหน้าเทรดได้';
+        }
+      } finally {
+        btn.disabled = false;
       }
     };
   }

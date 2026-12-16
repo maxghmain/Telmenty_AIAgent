@@ -18,9 +18,39 @@ const path = require('node:path');
 
 // แปลง app.asar -> app.asar.unpacked เพื่อให้ python.exe ภายนอกอ่าน mt5Bridge.py ได้เมื่อ Build เป็น .exe (1 ธ.ค. ผู้ใช้สั่ง)
 const BRIDGE_SCRIPT = path.join(__dirname, 'mt5Bridge.py').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
-// ตัวติดตั้ง MetaTrader 5 Official (Global Multi-Broker ใช้ได้กับทุกโบรกเกอร์ทั่วโลก ไม่ Fix Exness) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+// ตัวติดตั้ง MetaTrader 5 Official แยกตาม Broker (HTTP 200 OK จาก MetaQuotes Official CDN) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
 const GLOBAL_MT5_INSTALLER_URL = 'https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe';
 const EXNESS_MT5_INSTALLER_URL = GLOBAL_MT5_INSTALLER_URL;
+const BROKER_MT5_CATALOG = {
+  exness: {
+    id: 'exness',
+    label: 'Exness (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe',
+    installerFile: 'exness5setup.exe',
+    folderKeywords: ['exness']
+  },
+  xm: {
+    id: 'xm',
+    label: 'XM Global (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/xm.global.limited/mt5/xmglobal5setup.exe',
+    installerFile: 'xmglobal5setup.exe',
+    folderKeywords: ['xm global', 'xmtrading', 'xm ']
+  },
+  fbs: {
+    id: 'fbs',
+    label: 'FBS (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/fbs.markets.inc/mt5/fbs5setup.exe',
+    installerFile: 'fbs5setup.exe',
+    folderKeywords: ['fbs']
+  },
+  global: {
+    id: 'global',
+    label: 'Global MT5 (Other Brokers)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['metatrader 5', 'mt5']
+  }
+};
 const OFFICIAL_PYTHON_INSTALLER_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe';
 const PORTABLE_PYTHON_EMBED_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip';
 const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
@@ -1073,7 +1103,81 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
   return await setupInFlight;
 }
 
+/**
+ * ค้นหา terminal64.exe ของ Broker ที่ระบุบนเครื่อง (เช่น XM Global, Exness, FBS) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function findBrokerMt5TerminalPath(brokerId = 'global') {
+  const key = String(brokerId || 'global').trim().toLowerCase();
+  const entry = BROKER_MT5_CATALOG[key] || BROKER_MT5_CATALOG.global;
+  const keywords = Array.isArray(entry.folderKeywords) ? entry.folderKeywords : [];
+  const roots = [
+    process.env.ProgramFiles || 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs'),
+    'C:\\',
+    'D:\\'
+  ].filter(Boolean);
+  for (const root of roots) {
+    try {
+      const dirs = fs.readdirSync(root, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const lower = d.name.toLowerCase();
+        if (keywords.length > 0 && !keywords.some((kw) => lower.includes(kw))) continue;
+        const candidate = path.join(root, d.name, 'terminal64.exe');
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+  return '';
+}
+
+/**
+ * ดาวน์โหลดและติดตั้งตัว MT5 Official ของ Broker ที่เลือกแบบอัตโนมัติ (/auto) (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+ */
+async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = path.join(os.homedir(), '.telmenty', 'trading', 'installers')) {
+  const key = String(brokerId || 'global').trim().toLowerCase();
+  const entry = BROKER_MT5_CATALOG[key] || BROKER_MT5_CATALOG.global;
+  const existing = findBrokerMt5TerminalPath(key);
+  if (existing) {
+    return { ok: true, alreadyInstalled: true, terminalPath: existing, broker: entry };
+  }
+  await fsp.mkdir(downloadDir, { recursive: true });
+  const installerPath = path.join(downloadDir, entry.installerFile || 'mt5setup.exe');
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
+    try {
+      const res = await fetch(entry.installerUrl, { signal: controller.signal });
+      if (!res.ok) return { ok: false, error: `ดาวน์โหลดตัวติดตั้ง ${entry.label} ไม่สำเร็จ (HTTP ${res.status})` };
+      const buf = Buffer.from(await res.arrayBuffer());
+      await fsp.writeFile(installerPath, buf);
+    } finally {
+      clearTimeout(timer);
+    }
+    // รันตัวติดตั้งแบบ /auto เพื่อติดตั้ง MT5 ของโบรกเกอร์นั้นให้เสร็จสรรพโดยไม่ต้องกด Next เอง
+    const child = spawn(installerPath, ['/auto'], { detached: true, windowsHide: true, stdio: 'ignore' });
+    child.unref();
+    const deadline = Date.now() + 75_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const found = findBrokerMt5TerminalPath(key);
+      if (found) {
+        return { ok: true, installed: true, terminalPath: found, broker: entry };
+      }
+    }
+    return { ok: false, error: `ติดตั้ง ${entry.label} ใช้เวลานานเกินกำหนด (กรุณารอสักครู่แล้วลองเชื่อมต่ออีกครั้ง)` };
+  } catch (err) {
+    return { ok: false, error: err?.message || `ไม่สามารถติดตั้ง ${entry.label} ได้` };
+  }
+}
+
 module.exports = {
+  BROKER_MT5_CATALOG,
+  findBrokerMt5TerminalPath,
+  downloadAndInstallBrokerMt5,
   GLOBAL_MT5_INSTALLER_URL,
   EXNESS_MT5_INSTALLER_URL,
   OFFICIAL_PYTHON_INSTALLER_URL,

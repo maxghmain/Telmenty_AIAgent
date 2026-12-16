@@ -8450,3 +8450,16 @@ test('Isolated MT5 /portable Mode, Config Copy & Realtime UI Heartbeat (v2.221.0
 });
 
 function fsSync223() { return process.getBuiltinModule('node:fs').readFileSync(new URL('../electron/mt5Profile.cjs', import.meta.url), 'utf8'); }
+
+test('Broker MT5 Catalog & 1-Click Auto-Installer per Broker (v2.226.0)', () => {
+  const bridgeCjs = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.cjs'), 'utf8');
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+
+  assert.match(bridgeCjs, /const BROKER_MT5_CATALOG = \{/, 'mt5Bridge.cjs must define BROKER_MT5_CATALOG');
+  assert.match(bridgeCjs, /async function downloadAndInstallBrokerMt5\(/, 'mt5Bridge.cjs must define downloadAndInstallBrokerMt5');
+  assert.match(mainCjs, /ensureIsolatedProfileMt5Path\(id, cleanBrokerId\)/, 'trading:addProfile must pass brokerId to ensureIsolatedProfileMt5Path');
+  assert.match(indexHtml, /id="select-multi-broker-preset"/, 'Multi-Broker modal must include Broker preset selector');
+  assert.match(appJs, /addTradingProfile\?\.\(\{ name, brokerLabel, brokerId \}\)/, 'Renderer must send brokerId when adding profile');
+});

@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
-const { findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
+const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const mt5Profile = require('./mt5Profile.cjs');
@@ -3476,11 +3476,39 @@ function provisionMt5ForProfile(pid) {
   return mt5ProvisionInFlight.get(pid);
 }
 
-async function ensureIsolatedProfileMt5Path(profileId) {
+async function ensureIsolatedProfileMt5Path(profileId, brokerId = 'global') {
   const pid = normalizeProfileId(profileId);
   if (pid === 'default') return findMt5TerminalPath();
   const own = mt5Profile.getOwnTerminalPath(os.homedir(), pid);
   if (fsSync.existsSync(own)) return own;
+  const cleanBroker = String(brokerId || 'global').trim().toLowerCase();
+  if (cleanBroker && cleanBroker !== 'global') {
+    let brokerExe = findBrokerMt5TerminalPath(cleanBroker);
+    if (!brokerExe) {
+      const inst = await downloadAndInstallBrokerMt5(cleanBroker).catch(() => null);
+      if (inst?.ok && inst.terminalPath) brokerExe = inst.terminalPath;
+    }
+    if (brokerExe && fsSync.existsSync(brokerExe)) {
+      const mt5Dir = path.dirname(own);
+      const srcDir = path.dirname(brokerExe);
+      try {
+        await fs.mkdir(mt5Dir, { recursive: true });
+        await fs.copyFile(brokerExe, own).catch(() => {});
+        const entries = await fs.readdir(srcDir, { withFileTypes: true }).catch(() => []);
+        for (const ent of entries) {
+          if (!ent.isFile() || !/\.(dll|dat|ico)$/i.test(ent.name)) continue;
+          await fs.copyFile(path.join(srcDir, ent.name), path.join(mt5Dir, ent.name)).catch(() => {});
+        }
+        const srcCfg = path.join(srcDir, 'Config');
+        if (fsSync.existsSync(srcCfg)) {
+          await fs.cp(srcCfg, path.join(mt5Dir, 'Config'), { recursive: true, force: false }).catch(() => {});
+        }
+        if (fsSync.existsSync(own)) return own;
+      } catch {
+        // fallback below
+      }
+    }
+  }
   const res = await provisionMt5ForProfile(pid);
   if (!res.ok) logAppError('trading:provisionMt5', new Error(res.error), { profileId: pid, code: res.code });
   return own;
@@ -4318,7 +4346,7 @@ ipcMain.handle('trading:getProfiles', async () => {
   };
 });
 
-ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '' } = {}) => {
+ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '', brokerId = 'global' } = {}) => {
   const pub = cloudClient.getPublicState();
   const canMulti = Boolean(pub.canMultiBroker);
   const maxAcc = Math.max(1, Number(pub.maxTradingAccounts || 1));
@@ -4349,8 +4377,9 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
   activeTradingProfileId = id;
   await writeTradingProfilesStore(store);
   // สร้าง Engine แยกสำหรับโปรไฟล์ใหม่โดยไม่หยุดโปรไฟล์เดิมที่กำลังเทรดอยู่เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  // สร้างโฟลเดอร์ MT5 แยกอัตโนมัติให้โปรไฟล์ใหม่และบันทึก path ลง mt5-vault.json ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  const isolatedMt5Path = await ensureIsolatedProfileMt5Path(id);
+  // สร้างโฟลเดอร์ MT5 แยกอัตโนมัติตาม Broker ที่เลือก (ดาวน์โหลด+ติดตั้งให้อัตโนมัติถ้ายังไม่มีในเครื่อง) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const cleanBrokerId = String(brokerId || 'global').trim().toLowerCase();
+  const isolatedMt5Path = await ensureIsolatedProfileMt5Path(id, cleanBrokerId);
   await mt5Profile.writeVaultFile(getMt5VaultFile(id), {
     path: isolatedMt5Path,
     login: '',

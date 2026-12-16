@@ -771,7 +771,12 @@
           <div id="multi-broker-profiles-list" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>
           <div class="inline-row" style="gap:6px; margin-top:4px;">
             <input type="text" id="input-multi-broker-name" placeholder="ชื่อบัญชี (เช่น บัญชี #2, XM Gold)" style="flex:1;" />
-            <input type="text" id="input-multi-broker-label" placeholder="Broker (เช่น XM, ICMarkets)" style="width:150px;" />
+            <select id="select-multi-broker-preset" style="width:170px;">
+              <option value="exness">Exness (Official MT5)</option>
+              <option value="xm">XM Global (Official MT5)</option>
+              <option value="fbs">FBS (Official MT5)</option>
+              <option value="global">Global MT5 (Other)</option>
+            </select>
             <button type="button" class="icon-btn btn-xs btn-primary" id="btn-multi-broker-add" data-tip="เพิ่มหน้าเทรดใหม่">+ เพิ่มหน้าเทรด</button>
           </div>
           <div id="multi-broker-feedback" class="muted" style="font-size:12px; min-height:16px;"></div>
