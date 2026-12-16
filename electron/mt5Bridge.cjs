@@ -113,6 +113,27 @@ const BROKER_MT5_CATALOG = {
     installerFile: 'mt5setup.exe',
     folderKeywords: ['roboforex']
   },
+  axi: {
+    id: 'axi',
+    label: 'Axi (Official MT5)',
+    installerUrl: 'https://download.mql5.com/cdn/web/axicorp.financial.services/mt5/axi5setup.exe',
+    installerFile: 'axi5setup.exe',
+    folderKeywords: ['axi']
+  },
+  kvb: {
+    id: 'kvb',
+    label: 'KVB (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['kvb']
+  },
+  interstellar: {
+    id: 'interstellar',
+    label: 'Interstellar (Global MT5)',
+    installerUrl: GLOBAL_MT5_INSTALLER_URL,
+    installerFile: 'mt5setup.exe',
+    folderKeywords: ['interstellar']
+  },
   global: {
     id: 'global',
     label: 'Global MT5 (Other Brokers)',
