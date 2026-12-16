@@ -3476,6 +3476,13 @@ async function ensureIsolatedProfileMt5Path(profileId) {
             await fs.copyFile(path.join(srcDir, ent.name), dst).catch(() => {});
           }
         }
+        // คัดลอกโฟลเดอร์ Config (รายชื่อ Server โบรกเกอร์) เพื่อไม่ให้ MT5 โหมด /portable ค้างหน้า Wizard (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+        const srcConfigDir = path.join(srcDir, 'Config');
+        const dstConfigDir = path.join(mt5Dir, 'Config');
+        const hasSrcCfg = await fs.access(srcConfigDir).then(() => true).catch(() => false);
+        if (hasSrcCfg) {
+          await fs.cp(srcConfigDir, dstConfigDir, { recursive: true, force: false }).catch(() => {});
+        }
       }
     }
   } catch {

@@ -8437,3 +8437,13 @@ test('Continuous MT5 Hider, Instant Local-Quant AI Card & Realtime Open Sync (v2
   assert.match(engineCjs, /const aiData = aiCached\?\.data \|\| \{/, 'tradingEngine must provide instant Local-Quant AI card instead of null/90s');
   assert.match(appJs, /api\.scanTradingNow\?\.\(\)\.then\(\(fresh\)/, 'openTradingMonitorDirect must trigger immediate live candle & card sync');
 });
+
+test('Isolated MT5 /portable Mode, Config Copy & Realtime UI Heartbeat (v2.221.0)', () => {
+  const bridgePy = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.py'), 'utf8');
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+
+  assert.match(bridgePy, /\[terminal_path,\s*"\/portable"\]/, 'Isolated profile MT5 must launch with /portable flag');
+  assert.match(mainCjs, /path\.join\(srcDir,\s*'Config'\)/, 'ensureIsolatedProfileMt5Path must copy Config directory');
+  assert.match(appJs, /tradingHeartbeatTimer = setInterval/, 'startTradingRealtimePolling must maintain a 3s realtime heartbeat');
+});

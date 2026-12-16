@@ -2395,13 +2395,29 @@ function scheduleTradingRender(state) {
 // หน้าจัดการ Order (v2.172.0): สร้างครั้งเดียวตอน init และเปิด/ปิด Poll ตาม Modal เทรด (11 ธ.ค. 2026 ผู้ใช้สั่ง)
 let orderManagerView = null;
 
+let tradingHeartbeatTimer = null;
 function startTradingRealtimePolling() {
-  // รีเซ็ต Dirty-Check Signature เมื่อเปิด Modal เพื่อบังคับวาดเฟรมแรกทันที และใช้ Push Event จาก Engine แทน setInterval (1 ธ.ค.)
+  // รีเซ็ต Dirty-Check Signature เมื่อเปิด Modal และเพิ่ม Lightweight Heartbeat ทุก 3 วินาทีให้กราฟและ Card อัปเดตต่อเนื่อง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   lastTradingRenderSig = '';
   orderManagerView?.onStudioOpened().catch(() => {});
+  if (tradingHeartbeatTimer) clearInterval(tradingHeartbeatTimer);
+  tradingHeartbeatTimer = setInterval(() => {
+    const modal = $('modal-trading-monitor');
+    if (!modal || modal.classList.contains('hidden')) {
+      stopTradingRealtimePolling();
+      return;
+    }
+    window.promptStudioAPI?.getTradingState?.()
+      .then((st) => { if (st) scheduleTradingRender(st); })
+      .catch(() => {});
+  }, 3000);
 }
 
 function stopTradingRealtimePolling() {
+  if (tradingHeartbeatTimer) {
+    clearInterval(tradingHeartbeatTimer);
+    tradingHeartbeatTimer = null;
+  }
   if (tradingRenderRaf) {
     cancelAnimationFrame(tradingRenderRaf);
     tradingRenderRaf = null;

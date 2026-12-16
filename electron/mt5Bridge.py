@@ -249,7 +249,9 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
     """เปิด terminal64.exe แบบ Minimized+Hide บน Desktop ปกติ เพื่อให้ MetaTrader5 Python IPC เชื่อมต่อบน Windows Server/RDP ได้ (3 ธ.ค. แก้ TIMEOUT_KILL)"""
     if not terminal_path:
         return {"ok": False, "error": "ไม่พบ path ของ terminal64.exe"}
-    if _get_mt5_pids():
+    # โปรไฟล์เสริมใต้ .telmenty/trading/profiles/ ต้องเปิดด้วย /portable เพื่อแยก Data Folder ออกจากตัวหลัก 100% (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    is_isolated_profile = ".telmenty" in terminal_path.lower() and "profiles" in terminal_path.lower()
+    if _get_mt5_pids() and not is_isolated_profile:
         _hide_mt5_windows()
         return {"ok": True, "alreadyRunning": True, "mode": "hidden_existing"}
     if sys.platform != "win32":
@@ -258,8 +260,9 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: ไม่แย่ง Focus และไม่ค้าง Desktop แยก
+        cmd = [terminal_path, "/portable"] if is_isolated_profile else [terminal_path]
         proc = subprocess.Popen(
-            [terminal_path],
+            cmd,
             startupinfo=si,
             creationflags=0x00000008,  # DETACHED_PROCESS
             close_fds=True,
