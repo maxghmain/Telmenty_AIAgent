@@ -8245,3 +8245,28 @@ test('Progressive SL Lock, Peak Profit Retrace ($6 / 0.80x) & SL-Reverse Breakou
   assert.match(src, /guardTrailDist \* 0\.80/);
   assert.match(src, /btTrailDist \* 0\.80/);
 });
+
+test('Portable Python 3.12, Auto-Repair pip & 1-Click MT5 Setup Wizard Popup (v2.208.0)', async () => {
+  const mt5Bridge = require('../electron/mt5Bridge.cjs');
+  const mt5Src = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.cjs'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(ROOT, 'electron', 'preload.cjs'), 'utf8');
+
+  assert.equal(typeof mt5Bridge.ensurePortablePython312, 'function');
+  assert.equal(typeof mt5Bridge.ensurePipForPython, 'function');
+  assert.equal(typeof mt5Bridge.checkMt5Prerequisites, 'function');
+  assert.match(mt5Bridge.getPortablePythonDir(), /\.telmenty[\\/]python312$/i);
+  assert.match(mt5Src, /python-3\.12\.8-embed-amd64\.zip/);
+  assert.match(mt5Src, /bootstrap\.pypa\.io\/get-pip\.py/);
+  assert.match(mt5Src, /--user/);
+  assert.match(mt5Src, /windowsapps/);
+  assert.match(preloadSrc, /checkMt5Prerequisites/);
+  assert.match(preloadSrc, /onMt5SetupProgress/);
+  assert.match(htmlSrc, /id="modal-mt5-setup-wizard"/);
+  assert.match(htmlSrc, /id="mt5-wizard-progress-bar"/);
+  assert.match(htmlSrc, /id="mt5-wizard-error-detail"/);
+  assert.doesNotMatch(htmlSrc, /id="btn-mt5-install-pkg"/);
+  assert.match(appSrc, /runMt5SetupWizard/);
+  assert.match(appSrc, /checkMt5Prerequisites/);
+});

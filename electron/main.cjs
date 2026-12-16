@@ -20,7 +20,7 @@ const crypto = require('node:crypto');
 const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
-const { findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
+const { findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const {
@@ -4147,9 +4147,20 @@ ipcMain.handle('trading:exportBacktestReport', async (_event, payload = {}) => {
   return { ok: true, filePath: saveRes.filePath, format };
 });
 
+ipcMain.handle('trading:checkMt5Prerequisites', async (_event, { forceRefresh = false } = {}) => {
+  return await checkMt5Prerequisites({ forceRefresh: Boolean(forceRefresh) });
+});
+
 ipcMain.handle('trading:autoSetupMt5', async () => {
   const tradingDir = path.join(os.homedir(), '.telmenty', 'trading');
-  const setupRes = await downloadAndInstallExnessMt5(tradingDir);
+  const sendProgress = (progress) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('trading:mt5SetupProgress', progress);
+      }
+    } catch { /* ignore */ }
+  };
+  const setupRes = await downloadAndInstallExnessMt5(tradingDir, sendProgress);
   if (setupRes.path) {
     const existing = await readMt5VaultRaw();
     existing.path = setupRes.path;

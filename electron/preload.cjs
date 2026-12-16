@@ -93,6 +93,13 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   runTradingBacktest7d: (payload) => ipcRenderer.invoke('trading:runBacktest7d', payload),
   exportTradingBacktest: (payload) => ipcRenderer.invoke('trading:exportBacktestReport', payload),
   autoSetupMt5: () => ipcRenderer.invoke('trading:autoSetupMt5'),
+  checkMt5Prerequisites: (payload) => ipcRenderer.invoke('trading:checkMt5Prerequisites', payload || {}),
+  onMt5SetupProgress: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = (_e, data) => cb(data);
+    ipcRenderer.on('trading:mt5SetupProgress', handler);
+    return () => ipcRenderer.removeListener('trading:mt5SetupProgress', handler);
+  },
   onTradingStateUpdated: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const handler = (_e, data) => cb(data);

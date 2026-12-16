@@ -13,15 +13,27 @@
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 
 // แปลง app.asar -> app.asar.unpacked เพื่อให้ python.exe ภายนอกอ่าน mt5Bridge.py ได้เมื่อ Build เป็น .exe (1 ธ.ค. ผู้ใช้สั่ง)
 const BRIDGE_SCRIPT = path.join(__dirname, 'mt5Bridge.py').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
 const EXNESS_MT5_INSTALLER_URL = 'https://download.mql5.com/cdn/web/exness.technologies.ltd/mt5/exness5setup.exe';
 const OFFICIAL_PYTHON_INSTALLER_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe';
+const PORTABLE_PYTHON_EMBED_URL = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip';
+const GET_PIP_URL = 'https://bootstrap.pypa.io/get-pip.py';
 
 const MT5_SUPPORTED_PY_MIN = [3, 8];
 const MT5_SUPPORTED_PY_MAX = [3, 12];
+
+/** คืน Path โฟลเดอร์ Portable Python 3.12.8 ภายใต้ ~/.telmenty (RULE-19) — ไม่ต้องใช้สิทธิ์ Admin และไม่ชน MSI Lock (16 ธ.ค. 2026 ผู้ใช้สั่ง) */
+function getPortablePythonDir() {
+  return path.join(os.homedir(), '.telmenty', 'python312');
+}
+
+function getPortablePythonExe() {
+  return path.join(getPortablePythonDir(), 'python.exe');
+}
 
 /**
  * ตรวจสอบว่าเป็นเวอร์ชัน Python ที่ MetaTrader5 บน Windows รองรับจริง (3.8 - 3.12, 64-bit)
@@ -38,14 +50,19 @@ function isSupportedMt5PythonSpec(major, minor, is64Bit = true) {
 let cachedPythonSpec = undefined;
 function resolvePythonExecutable(forceRefresh = false) {
   if (!forceRefresh && cachedPythonSpec !== undefined) return cachedPythonSpec;
-  // จัดลำดับหา Python 3.12 -> 3.11 -> 3.10 -> 3.9 -> 3.8 ก่อนเสมอ เพื่อไม่ให้หยิบ Python 3.13/3.14 มาติดตั้ง MetaTrader5 แล้วพัง
-  const candidates = [
+  // จัดลำดับหา Portable Python (~/.telmenty/python312) และ Python 3.12 -> 3.8 ก่อนเสมอ เพื่อไม่ให้หยิบ Python 3.13/3.14 หรือ WindowsApps stub ที่ติดตั้ง MetaTrader5 ไม่ได้ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const candidates = [];
+  const portableExe = getPortablePythonExe();
+  if (fs.existsSync(portableExe)) {
+    candidates.push({ cmd: portableExe, prefixArgs: [], isPortable: true });
+  }
+  candidates.push(
     { cmd: 'py', prefixArgs: ['-3.12'] },
     { cmd: 'py', prefixArgs: ['-3.11'] },
     { cmd: 'py', prefixArgs: ['-3.10'] },
     { cmd: 'py', prefixArgs: ['-3.9'] },
     { cmd: 'py', prefixArgs: ['-3.8'] }
-  ];
+  );
   const roots = [
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python'),
     'C:\\',
@@ -70,7 +87,7 @@ function resolvePythonExecutable(forceRefresh = false) {
   }
   candidates.push({ cmd: 'python', prefixArgs: [] }, { cmd: 'py', prefixArgs: ['-3'] });
 
-  const pyCheck = 'import sys; v=sys.version_info[:2]; sys.exit(0 if (sys.maxsize > 2**32 and (3,8) <= v <= (3,12)) else 1)';
+  const pyCheck = 'import sys; v=sys.version_info[:2]; p=(sys.executable or "").lower(); sys.exit(0 if (sys.maxsize > 2**32 and (3,8) <= v <= (3,12) and "windowsapps" not in p) else 1)';
   for (const c of candidates) {
     try {
       const r = spawnSync(c.cmd, [...c.prefixArgs, '-c', pyCheck], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
@@ -199,6 +216,172 @@ function launchMt5Minimized(terminalPath) {
   }
 }
 
+function emitSetupProgress(onProgress, payload) {
+  if (typeof onProgress === 'function') {
+    try { onProgress(payload); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * ตรวจสอบและซ่อม pip ให้ Python ที่เลือกใช้งานได้จริง (ลอง ensurepip -> fallback ดาวน์โหลด get-pip.py)
+ * แก้ปัญหา User เครื่องใหม่ติดตั้ง pip ล้มเหลวหรือได้ Python ที่ไม่มี pip (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+async function ensurePipForPython(py, downloadDir = path.join(os.homedir(), '.telmenty', 'trading'), onProgress = null) {
+  if (!py) return { ok: false, error: 'ไม่พบ Python executable สำหรับติดตั้ง pip' };
+  const checkPip = () => spawnSync(py.cmd, [...py.prefixArgs, '-m', 'pip', '--version'], { windowsHide: true, timeout: 8000, stdio: 'ignore' }).status === 0;
+  if (checkPip()) return { ok: true, method: 'existing' };
+
+  emitSetupProgress(onProgress, { step: 'pip', percent: 42, message: 'กำลังติดตั้ง pip ด้วย ensurepip...' });
+  const ep = spawnSync(py.cmd, [...py.prefixArgs, '-m', 'ensurepip', '--upgrade'], { windowsHide: true, timeout: 60_000, encoding: 'utf8' });
+  if (ep.status === 0 && checkPip()) return { ok: true, method: 'ensurepip' };
+
+  // Fallback: ดาวน์โหลด get-pip.py จาก PyPA มาติดตั้งโดยตรง (จำเป็นสำหรับ Embeddable Python และเครื่องที่ ensurepip พัง)
+  emitSetupProgress(onProgress, { step: 'pip', percent: 48, message: 'กำลังดาวน์โหลด get-pip.py เพื่อติดตั้ง pip...' });
+  await fsp.mkdir(downloadDir, { recursive: true });
+  const getPipPath = path.join(downloadDir, 'get-pip.py');
+  const controller = new AbortController();
+  const dlTimer = setTimeout(() => controller.abort(), 60_000);
+  try {
+    const res = await fetch(GET_PIP_URL, { signal: controller.signal });
+    if (!res.ok) throw new Error(`ดาวน์โหลด get-pip.py ไม่สำเร็จ (HTTP ${res.status})`);
+    const text = await res.text();
+    if (!text || text.length < 1024 || !text.includes('def main')) {
+      throw new Error('ไฟล์ get-pip.py ไม่สมบูรณ์');
+    }
+    await fsp.writeFile(getPipPath, text, 'utf8');
+  } catch (err) {
+    return { ok: false, error: err?.message || 'ดาวน์โหลด get-pip.py ล้มเหลว' };
+  } finally {
+    clearTimeout(dlTimer);
+  }
+
+  emitSetupProgress(onProgress, { step: 'pip', percent: 54, message: 'กำลังรัน get-pip.py ติดตั้ง pip...' });
+  const gpRes = await new Promise((resolve) => {
+    let settled = false;
+    let errBuf = '';
+    const child = spawn(py.cmd, [...py.prefixArgs, getPipPath, '--no-warn-script-location', '--disable-pip-version-check'], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const t = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({ ok: false, error: 'รัน get-pip.py ใช้เวลาเกิน 120 วินาที' });
+    }, 120_000);
+    child.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve({ ok: code === 0, error: code === 0 ? '' : (errBuf.slice(-400) || `get-pip exit code ${code}`) });
+    });
+    child.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve({ ok: false, error: e.message });
+    });
+  });
+
+  if (gpRes.ok && checkPip()) return { ok: true, method: 'get-pip' };
+  return { ok: false, error: gpRes.error || 'ติดตั้ง pip ไม่สำเร็จหลังรัน get-pip.py' };
+}
+
+/**
+ * ติดตั้ง Portable Python 3.12.8 (Windows Embeddable Zip) ลง ~/.telmenty/python312 (RULE-19)
+ * ข้อดี: ไม่ต้องใช้สิทธิ์ Admin, ไม่ติด MSI Lock (1618), ไม่ยุ่ง System PATH, เปิด import site + ติดตั้ง pip ครบจบในตัว (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+async function ensurePortablePython312(downloadDir = path.join(os.homedir(), '.telmenty', 'trading'), onProgress = null) {
+  const portableDir = getPortablePythonDir();
+  const portableExe = getPortablePythonExe();
+  if (fs.existsSync(portableExe)) {
+    const py = { cmd: portableExe, prefixArgs: [], isPortable: true };
+    const pipRes = await ensurePipForPython(py, downloadDir, onProgress);
+    if (pipRes.ok) {
+      cachedPythonSpec = py;
+      return { ok: true, py, method: 'portable_existing' };
+    }
+  }
+
+  await fsp.mkdir(downloadDir, { recursive: true });
+  await fsp.mkdir(portableDir, { recursive: true });
+  const zipPath = path.join(downloadDir, 'python-3.12.8-embed-amd64.zip');
+
+  emitSetupProgress(onProgress, { step: 'python', percent: 15, message: 'กำลังดาวน์โหลด Portable Python 3.12.8...' });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90_000);
+  try {
+    const res = await fetch(PORTABLE_PYTHON_EMBED_URL, { signal: controller.signal });
+    if (!res.ok) throw new Error(`ดาวน์โหลด Portable Python 3.12.8 ไม่สำเร็จ (HTTP ${res.status})`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    // ตรวจ Magic Bytes ไฟล์ .zip (PK Header: 0x50 0x4B) ตาม RULE-2
+    if (buf.length < 1024 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+      throw new Error('ไฟล์ Portable Python ZIP ไม่ถูกต้อง (Invalid PK Header)');
+    }
+    await fsp.writeFile(zipPath, buf);
+  } catch (err) {
+    return { ok: false, py: null, error: err?.message || 'ดาวน์โหลด Portable Python ล้มเหลว' };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  emitSetupProgress(onProgress, { step: 'python', percent: 28, message: 'กำลังแตกไฟล์ Portable Python 3.12.8 ลง ~/.telmenty/python312...' });
+  const unzipRes = await new Promise((resolve) => {
+    let settled = false;
+    let errBuf = '';
+    const psCmd = `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${portableDir.replace(/'/g, "''")}' -Force`;
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe']
+    });
+    const t = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({ ok: false, error: 'แตกไฟล์ Portable Python ใช้เวลาเกิน 60 วินาที' });
+    }, 60_000);
+    child.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve({ ok: code === 0, error: code === 0 ? '' : (errBuf.slice(-300) || `Expand-Archive exit ${code}`) });
+    });
+    child.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      resolve({ ok: false, error: e.message });
+    });
+  });
+
+  if (!unzipRes.ok || !fs.existsSync(portableExe)) {
+    return { ok: false, py: null, error: unzipRes.error || 'ไม่พบ python.exe หลังแตกไฟล์ Portable Python' };
+  }
+
+  // เปิดใช้งาน import site ใน python312._pth เพื่อให้ pip และ site-packages (MetaTrader5) ทำงานได้ (16 ธ.ค. 2026)
+  try {
+    const pthFile = path.join(portableDir, 'python312._pth');
+    if (fs.existsSync(pthFile)) {
+      const raw = await fsp.readFile(pthFile, 'utf8');
+      const patched = raw.replace(/^\s*#\s*import\s+site\s*$/m, 'import site');
+      const finalContent = /import\s+site/m.test(patched) ? patched : `${patched.trimEnd()}\nimport site\n`;
+      await fsp.writeFile(pthFile, finalContent, 'utf8');
+    }
+  } catch (err) {
+    return { ok: false, py: null, error: `ปรับแต่ง python312._pth ล้มเหลว: ${err?.message || err}` };
+  }
+
+  const py = { cmd: portableExe, prefixArgs: [], isPortable: true };
+  const pipRes = await ensurePipForPython(py, downloadDir, onProgress);
+  if (!pipRes.ok) {
+    return { ok: false, py: null, error: `ติดตั้ง pip บน Portable Python ล้มเหลว: ${pipRes.error}` };
+  }
+  cachedPythonSpec = py;
+  return { ok: true, py, method: 'portable_embed_312' };
+}
+
 function ensurePythonViaWinget() {
   return new Promise((resolve) => {
     let settled = false;
@@ -212,11 +395,11 @@ function ensurePythonViaWinget() {
       clearTimeout(timer);
       resolve({ ok, py });
     };
-    // Timeout 25 วินาที กัน winget ค้างบนเครื่องเปล่า แล้วสลับไปใช้ python.org Silent Installer ทันที (2 ธ.ค. ผู้ใช้สั่ง)
+    // เพิ่ม Timeout เป็น 90 วินาที ป้องกัน kill กลางคันจนเกิด MSI Lock 1618 (16 ธ.ค. 2026 ผู้ใช้สั่ง)
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
       finish(false, null);
-    }, 25_000);
+    }, 90_000);
     child.on('close', (code) => {
       const py = resolvePythonExecutable(true);
       finish(Boolean(py) || code === 0, py);
@@ -225,19 +408,23 @@ function ensurePythonViaWinget() {
   });
 }
 
-async function ensurePythonInstalled(downloadDir = path.join(require('node:os').homedir(), '.telmenty', 'trading')) {
+async function ensurePythonInstalled(downloadDir = path.join(os.homedir(), '.telmenty', 'trading'), onProgress = null) {
   let py = resolvePythonExecutable();
   if (py) return { ok: true, py, alreadyInstalled: true };
 
-  // 1) ลองติดตั้งผ่าน winget แบบเงียบก่อน
-  const wg = await ensurePythonViaWinget();
-  if (wg.py) return { ok: true, py: wg.py, method: 'winget' };
+  // 1) วิธีหลักที่เสถียรที่สุดบนทุกเครื่อง: Portable Python 3.12.8 (~/.telmenty/python312) ไม่ต้อง Admin ไม่ชน MSI Lock (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const portableRes = await ensurePortablePython312(downloadDir, onProgress);
+  if (portableRes.ok && portableRes.py) {
+    return { ok: true, py: portableRes.py, method: portableRes.method };
+  }
 
-  // 2) Fallback: ดาวน์โหลด Python 3.12.8 Official Installer มาติดตั้งแบบ Silent (/quiet) สำหรับเครื่องเปล่า (1 ธ.ค. ผู้ใช้สั่ง)
+  // 2) Fallback 1: ดาวน์โหลด Python 3.12.8 Official Installer มาติดตั้งแบบ Silent (/quiet)
+  emitSetupProgress(onProgress, { step: 'python', percent: 25, message: 'กำลังลองติดตั้งผ่าน Python 3.12.8 Official Installer...' });
   await fsp.mkdir(downloadDir, { recursive: true });
   const pyInstallerPath = path.join(downloadDir, 'python-3.12.8-amd64.exe');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90_000);
+  let officialErr = '';
   try {
     const res = await fetch(OFFICIAL_PYTHON_INSTALLER_URL, { signal: controller.signal });
     if (!res.ok) throw new Error(`ดาวน์โหลดตัวติดตั้ง Python ไม่สำเร็จ (${res.status})`);
@@ -247,51 +434,51 @@ async function ensurePythonInstalled(downloadDir = path.join(require('node:os').
       throw new Error('ไฟล์ตัวติดตั้ง Python ไม่ถูกต้อง (Invalid PE/MZ Header)');
     }
     await fsp.writeFile(pyInstallerPath, buf);
+    await new Promise((resolve) => {
+      const child = spawn(pyInstallerPath, ['/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_pip=1', 'Include_test=0'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      });
+      const t = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 120_000);
+      child.on('close', () => { clearTimeout(t); resolve(); });
+      child.on('error', () => { clearTimeout(t); resolve(); });
+    });
+    py = resolvePythonExecutable(true);
+    if (py) return { ok: true, py, method: 'official_silent_installer', installerPath: pyInstallerPath };
   } catch (err) {
-    return { ok: false, py: null, error: err?.message || 'ไม่สามารถดาวน์โหลด Python ได้' };
+    officialErr = err?.message || 'Official Installer ล้มเหลว';
   } finally {
     clearTimeout(timer);
   }
 
-  await new Promise((resolve) => {
-    const child = spawn(pyInstallerPath, ['/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_pip=1', 'Include_test=0'], {
-      windowsHide: true,
-      stdio: 'ignore'
-    });
-    child.on('close', () => resolve());
-    child.on('error', () => resolve());
-  });
+  // 3) Fallback 2: ลองติดตั้งผ่าน winget แบบเงียบ
+  emitSetupProgress(onProgress, { step: 'python', percent: 35, message: 'กำลังลองติดตั้ง Python 3.12 ผ่าน winget...' });
+  const wg = await ensurePythonViaWinget();
+  if (wg.py) return { ok: true, py: wg.py, method: 'winget' };
 
-  py = resolvePythonExecutable(true);
-  return { ok: Boolean(py), py, method: 'official_silent_installer', installerPath: pyInstallerPath };
+  return {
+    ok: false,
+    py: null,
+    error: `ติดตั้ง Python 3.12 อัตโนมัติไม่สำเร็จ — Portable: ${portableRes.error || 'failed'} | Official: ${officialErr || 'failed'}`
+  };
 }
 
-async function installMt5Package(downloadDir) {
-  const pyRes = await ensurePythonInstalled(downloadDir);
-  const py = pyRes.py;
-  if (!py) {
-    return { ok: false, error: pyRes.error || 'ไม่พบ Python ในเครื่อง และไม่สามารถติดตั้งอัตโนมัติได้' };
-  }
-  // หยุด MT5 Python Daemon ชั่วคราวก่อน pip install/upgrade เพื่อปลดล็อกไฟล์ _core.cp312-win_amd64.pyd (กัน WinError 5 Access is denied) (3 ธ.ค. แก้ Bug VPS)
-  stopMt5Daemon('PKG_INSTALL');
-  await new Promise((r) => setTimeout(r, 300));
-  const hasPip = spawnSync(py.cmd, [...py.prefixArgs, '-m', 'pip', '--version'], { windowsHide: true, timeout: 5000, stdio: 'ignore' }).status === 0;
-  if (!hasPip) {
-    spawnSync(py.cmd, [...py.prefixArgs, '-m', 'ensurepip', '--upgrade'], { windowsHide: true, timeout: 45_000, stdio: 'ignore' });
-  }
-  return await new Promise((resolve) => {
+function runPipInstallMt5(py, extraArgs = []) {
+  return new Promise((resolve) => {
     let settled = false;
-    const child = spawn(py.cmd, [...py.prefixArgs, '-m', 'pip', 'install', '--prefer-binary', '--upgrade', 'MetaTrader5'], {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const args = [
+      ...py.prefixArgs, '-m', 'pip', 'install',
+      '--prefer-binary', '--disable-pip-version-check', '--no-warn-script-location',
+      ...extraArgs, '--upgrade', 'MetaTrader5'
+    ];
+    const child = spawn(py.cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       try { child.kill(); } catch {}
-      resolve({ ok: false, pythonInstalled: true, error: 'pip install MetaTrader5 ใช้เวลาเกิน 120 วินาที' });
+      resolve({ ok: false, error: 'pip install MetaTrader5 ใช้เวลาเกิน 120 วินาที', stdout: out.slice(-400), stderr: err.slice(-400) });
     }, 120_000);
     child.stdout.on('data', (d) => { out += d.toString('utf8'); });
     child.stderr.on('data', (d) => { err += d.toString('utf8'); });
@@ -299,20 +486,76 @@ async function installMt5Package(downloadDir) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (code === 0) cachedPkgInstalled = true;
-      const errTail = err.slice(-400);
+      const errTail = err.slice(-500);
       const friendlyErr = code !== 0 && /No matching distribution|satisfies the requirement/i.test(errTail)
-        ? 'Python ในเครื่องไม่รองรับ MetaTrader5 (ต้องใช้ Python 3.8–3.12 64-bit) — กด Auto-Install MT5 เพื่อให้ระบบติดตั้ง Python 3.12.8 อัตโนมัติ'
-        : (code !== 0 ? errTail : '');
-      resolve({ ok: code === 0, pythonInstalled: true, stdout: out.slice(-400), stderr: errTail, error: friendlyErr });
+        ? 'Python ในเครื่องไม่รองรับ MetaTrader5 (ต้องใช้ Python 3.8–3.12 64-bit)'
+        : (code !== 0 ? (errTail || out.slice(-400) || `pip exit code ${code}`) : '');
+      resolve({ ok: code === 0, stdout: out.slice(-400), stderr: errTail, error: friendlyErr });
     });
     child.on('error', (e) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ok: false, error: e.message });
+      resolve({ ok: false, error: e.message, stdout: '', stderr: e.message });
     });
   });
+}
+
+async function installMt5Package(downloadDir = path.join(os.homedir(), '.telmenty', 'trading'), onProgress = null) {
+  emitSetupProgress(onProgress, { step: 'python', percent: 10, message: 'กำลังตรวจสอบ Python 3.8–3.12...' });
+  const pyRes = await ensurePythonInstalled(downloadDir, onProgress);
+  let py = pyRes.py;
+  if (!py) {
+    return { ok: false, error: pyRes.error || 'ไม่พบ Python ในเครื่อง และไม่สามารถติดตั้งอัตโนมัติได้' };
+  }
+  // หยุด MT5 Python Daemon ชั่วคราวก่อน pip install/upgrade เพื่อปลดล็อกไฟล์ _core.cp312-win_amd64.pyd (กัน WinError 5 Access is denied) (3 ธ.ค. แก้ Bug VPS)
+  stopMt5Daemon('PKG_INSTALL');
+  await new Promise((r) => setTimeout(r, 300));
+
+  emitSetupProgress(onProgress, { step: 'pip', percent: 40, message: 'กำลังตรวจสอบและเตรียม pip...' });
+  let pipReady = await ensurePipForPython(py, downloadDir, onProgress);
+
+  // ถ้า System Python ติดตั้ง pip ไม่สำเร็จ → Fallback สลับไปใช้ Portable Python 3.12.8 ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!pipReady.ok && !py.isPortable) {
+    emitSetupProgress(onProgress, { step: 'python', percent: 45, message: 'pip บน Python เดิมมีปัญหา — กำลังสลับไปติดตั้ง Portable Python 3.12.8...' });
+    const fb = await ensurePortablePython312(downloadDir, onProgress);
+    if (fb.ok && fb.py) {
+      py = fb.py;
+      pipReady = { ok: true, method: 'portable_fallback' };
+    }
+  }
+  if (!pipReady.ok) {
+    return { ok: false, pythonInstalled: true, error: `ติดตั้ง pip ล้มเหลว: ${pipReady.error || 'ไม่ทราบสาเหตุ'}` };
+  }
+
+  emitSetupProgress(onProgress, { step: 'pkg', percent: 60, message: 'กำลังติดตั้งแพ็กเกจ Python MetaTrader5...' });
+  let pipRes = await runPipInstallMt5(py);
+
+  // หากติด PermissionError / Access is denied บน System Python → Retry ด้วย --user
+  if (!pipRes.ok && !py.isPortable && /PermissionError|Access is denied|WinError 5|denied/i.test(pipRes.stderr || pipRes.error || '')) {
+    emitSetupProgress(onProgress, { step: 'pkg', percent: 66, message: 'ติดสิทธิ์เขียนไฟล์ — กำลังลองติดตั้งแบบ --user...' });
+    pipRes = await runPipInstallMt5(py, ['--user']);
+  }
+
+  // หากยังติดตั้งบน System Python ไม่สำเร็จ → Fallback สร้าง Portable Python 3.12.8 แล้วติดตั้ง MetaTrader5 ใหม่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!pipRes.ok && !py.isPortable) {
+    emitSetupProgress(onProgress, { step: 'pkg', percent: 70, message: 'ติดตั้งบน Python เดิมไม่สำเร็จ — กำลังสลับไปใช้ Portable Python 3.12.8...' });
+    const fb = await ensurePortablePython312(downloadDir, onProgress);
+    if (fb.ok && fb.py) {
+      py = fb.py;
+      pipRes = await runPipInstallMt5(py);
+    }
+  }
+
+  if (pipRes.ok) cachedPkgInstalled = true;
+  return {
+    ok: pipRes.ok,
+    pythonInstalled: true,
+    isPortable: Boolean(py.isPortable),
+    stdout: pipRes.stdout || '',
+    stderr: pipRes.stderr || '',
+    error: pipRes.ok ? '' : (pipRes.error || 'ติดตั้งแพ็กเกจ MetaTrader5 ไม่สำเร็จ')
+  };
 }
 
 let mt5Daemon = null;
@@ -623,7 +866,8 @@ async function ensureMt5PythonReady(downloadDir, { force = false } = {}) {
     return { ok: true, alreadyReady: true };
   }
   const now = Date.now();
-  if (!force && (now - lastAutoProvisionAt) < 300_000) {
+  // ลด Cooldown หลังล้มเหลวจาก 5 นาที เหลือ 30 วินาที เพื่อให้ผู้ใช้กดติดตั้งซ้ำได้ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (!force && (now - lastAutoProvisionAt) < 30_000) {
     return { ok: false, skippedCooldown: true };
   }
   if (autoProvisionInFlight) return await autoProvisionInFlight;
@@ -636,19 +880,73 @@ async function ensureMt5PythonReady(downloadDir, { force = false } = {}) {
   return await autoProvisionInFlight;
 }
 
+/**
+ * ตรวจสอบความพร้อม 3 อย่างก่อนเข้าหน้าเทรด (Python 3.8-3.12, แพ็กเกจ MetaTrader5, โปรแกรม MT5 Terminal)
+ * ใช้เรียกทันทีเมื่อผู้ใช้กดเปิดหน้า Trading Studio (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+async function checkMt5Prerequisites({ forceRefresh = false } = {}) {
+  const py = resolvePythonExecutable(forceRefresh);
+  const pythonOk = Boolean(py);
+  if (forceRefresh) cachedPkgInstalled = null;
+  const pkgOk = pythonOk ? await isMt5PythonPkgInstalled() : false;
+  const mt5Path = findMt5TerminalPath();
+  const mt5AppOk = Boolean(mt5Path);
+  const ready = pythonOk && pkgOk && mt5AppOk;
+  return {
+    ok: true,
+    ready,
+    pythonOk,
+    pythonCmd: py?.cmd || '',
+    isPortablePython: Boolean(py?.isPortable),
+    pkgOk,
+    mt5AppOk,
+    mt5Path
+  };
+}
+
 let setupInFlight = null;
-async function downloadAndInstallExnessMt5(downloadDir) {
+async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(), '.telmenty', 'trading'), onProgress = null) {
   if (setupInFlight) return await setupInFlight;
   setupInFlight = (async () => {
+    // ขั้นที่ 1-2: เตรียม Python 3.12 + pip + แพ็กเกจ MetaTrader5 อัตโนมัติ (มี Portable Python Fallback ครบทุกเคส) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const pkgRes = await installMt5Package(downloadDir, onProgress);
+    if (!pkgRes.ok) {
+      emitSetupProgress(onProgress, {
+        step: 'error',
+        percent: 100,
+        message: 'ติดตั้ง Python / แพ็กเกจ MetaTrader5 ไม่สำเร็จ',
+        error: pkgRes.error || 'ไม่สามารถติดตั้งแพ็กเกจ MetaTrader5 ได้'
+      });
+      return {
+        ok: false,
+        pythonOk: Boolean(pkgRes.pythonInstalled),
+        pkgOk: false,
+        mt5AppOk: Boolean(findMt5TerminalPath()),
+        path: findMt5TerminalPath(),
+        error: pkgRes.error || 'ไม่สามารถติดตั้งแพ็กเกจ MetaTrader5 ได้',
+        errorDetail: [pkgRes.error, pkgRes.stderr].filter(Boolean).join('\n').trim()
+      };
+    }
+
+    // ขั้นที่ 3: ตรวจสอบหรือดาวน์โหลดติดตั้ง Exness MT5 Terminal (terminal64.exe)
     const existing = findMt5TerminalPath();
     if (existing) {
-      const pkgRes = await installMt5Package(downloadDir);
-      return { ok: true, alreadyInstalled: true, path: existing, pkgOk: pkgRes.ok };
+      emitSetupProgress(onProgress, { step: 'done', percent: 100, message: 'ติดตั้งครบสมบูรณ์พร้อมใช้งานแล้ว!' });
+      return {
+        ok: true,
+        alreadyInstalled: true,
+        pythonOk: true,
+        pkgOk: true,
+        mt5AppOk: true,
+        path: existing
+      };
     }
+
+    emitSetupProgress(onProgress, { step: 'mt5', percent: 78, message: 'กำลังดาวน์โหลดตัวติดตั้ง Exness MetaTrader 5...' });
     await fsp.mkdir(downloadDir, { recursive: true });
     const installerPath = path.join(downloadDir, 'exness5setup.exe');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30_000);
+    const timer = setTimeout(() => controller.abort(), 60_000);
     try {
       const res = await fetch(EXNESS_MT5_INSTALLER_URL, { signal: controller.signal });
       if (!res.ok) throw new Error(`ดาวน์โหลดตัวติดตั้ง Exness MT5 ไม่สำเร็จ (${res.status})`);
@@ -658,24 +956,57 @@ async function downloadAndInstallExnessMt5(downloadDir) {
         throw new Error('ไฟล์ตัวติดตั้งไม่ถูกต้อง (Invalid PE/MZ Header)');
       }
       await fsp.writeFile(installerPath, buf);
+    } catch (err) {
+      const msg = err?.message || 'ดาวน์โหลด Exness MT5 ไม่สำเร็จ';
+      emitSetupProgress(onProgress, { step: 'error', percent: 100, message: msg, error: msg });
+      return {
+        ok: false,
+        pythonOk: true,
+        pkgOk: true,
+        mt5AppOk: false,
+        path: '',
+        error: msg,
+        errorDetail: msg
+      };
     } finally {
       clearTimeout(timer);
     }
 
-    // รันตัวติดตั้งแบบ /auto และติดตั้ง Python 3.12 + แพ็กเกจ MetaTrader5 ควบคู่กัน (1 ธ.ค. ผู้ใช้สั่ง)
+    emitSetupProgress(onProgress, { step: 'mt5', percent: 88, message: 'กำลังติดตั้งโปรแกรม Exness MetaTrader 5...' });
     const installExit = await new Promise((resolve) => {
       const child = spawn(installerPath, ['/auto'], { windowsHide: false, stdio: 'ignore' });
-      child.on('close', (code) => resolve(code));
-      child.on('error', () => resolve(-1));
+      const t = setTimeout(() => { try { child.kill(); } catch {} resolve(-2); }, 180_000);
+      child.on('close', (code) => { clearTimeout(t); resolve(code); });
+      child.on('error', () => { clearTimeout(t); resolve(-1); });
     });
-    const pkgRes = await installMt5Package(downloadDir);
+
     const installedPath = findMt5TerminalPath();
+    const mt5AppOk = Boolean(installedPath) || installExit === 0;
+    if (!mt5AppOk) {
+      const errMsg = `ติดตั้ง Exness MT5 ไม่สำเร็จ (exit=${installExit}) — กรุณาติดตั้ง MT5 หรือเลือก Path เองในหน้าตั้งค่า`;
+      emitSetupProgress(onProgress, { step: 'error', percent: 100, message: errMsg, error: errMsg });
+      return {
+        ok: false,
+        alreadyInstalled: false,
+        installerPath,
+        pythonOk: true,
+        pkgOk: true,
+        mt5AppOk: false,
+        path: installedPath,
+        error: errMsg,
+        errorDetail: errMsg
+      };
+    }
+
+    emitSetupProgress(onProgress, { step: 'done', percent: 100, message: 'ติดตั้งครบสมบูรณ์พร้อมใช้งานแล้ว!' });
     return {
-      ok: Boolean(installedPath) || installExit === 0,
+      ok: true,
       alreadyInstalled: false,
       installerPath,
-      path: installedPath,
-      pkgOk: pkgRes.ok
+      pythonOk: true,
+      pkgOk: true,
+      mt5AppOk: true,
+      path: installedPath
     };
   })().finally(() => { setupInFlight = null; });
   return await setupInFlight;
@@ -684,6 +1015,10 @@ async function downloadAndInstallExnessMt5(downloadDir) {
 module.exports = {
   EXNESS_MT5_INSTALLER_URL,
   OFFICIAL_PYTHON_INSTALLER_URL,
+  PORTABLE_PYTHON_EMBED_URL,
+  GET_PIP_URL,
+  getPortablePythonDir,
+  getPortablePythonExe,
   runMt5BridgeCommand,
   stopMt5Daemon,
   setMt5BridgeLogger,
@@ -691,9 +1026,12 @@ module.exports = {
   findMt5TerminalPath,
   isSupportedMt5PythonSpec,
   resolvePythonExecutable,
+  ensurePipForPython,
+  ensurePortablePython312,
   ensurePythonInstalled,
   isMt5PythonPkgInstalled,
   ensureMt5PythonReady,
+  checkMt5Prerequisites,
   launchMt5Minimized,
   suppressMt5WindowLoop,
   installMt5Package,

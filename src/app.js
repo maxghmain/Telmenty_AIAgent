@@ -2686,42 +2686,179 @@ async function init() {
     console.error('renderSessionList error:', err);
   }
   await refreshBackgroundServices();
-  if ($('btn-toolbar-trading')) {
-    $('btn-toolbar-trading').onclick = async () => {
-      $('modal-trading-monitor')?.classList.remove('hidden');
-      const [st, mt5Cfg] = await Promise.all([
-        api.getTradingState?.(),
-        api.getMt5Config?.()
-      ]);
-      if (mt5Cfg) {
-        if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
-        if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
-        if ($('input-mt5-server')) $('input-mt5-server').value = mt5Cfg.server || '';
-        if ($('chk-mt5-autolaunch')) $('chk-mt5-autolaunch').checked = mt5Cfg.autoLaunch !== false;
-        if ($('input-mt5-password')) {
-          $('input-mt5-password').placeholder = mt5Cfg.passwordDecryptFailed
-            ? 'กรุณากรอก MT5 Password ใหม่ (ย้ายเครื่อง)'
-            : (mt5Cfg.hasPassword ? '•••••••• (Saved — Leave blank to keep)' : 'MT5 Password');
-        }
-        if (mt5Cfg.passwordDecryptFailed && $('mt5-connect-feedback')) {
-          $('mt5-connect-feedback').style.color = '#fbbf24';
-          $('mt5-connect-feedback').textContent = 'ตรวจพบรหัส MT5 จากเครื่องเดิมที่ไม่สามารถถอดรหัสข้ามเครื่องได้ กรุณากรอกรหัสผ่าน MT5 ใหม่แล้วกด Save & Connect';
+  const openTradingMonitorDirect = async () => {
+    $('modal-trading-monitor')?.classList.remove('hidden');
+    const [st, mt5Cfg] = await Promise.all([
+      api.getTradingState?.(),
+      api.getMt5Config?.()
+    ]);
+    if (mt5Cfg) {
+      if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
+      if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
+      if ($('input-mt5-server')) $('input-mt5-server').value = mt5Cfg.server || '';
+      if ($('chk-mt5-autolaunch')) $('chk-mt5-autolaunch').checked = mt5Cfg.autoLaunch !== false;
+      if ($('input-mt5-password')) {
+        $('input-mt5-password').placeholder = mt5Cfg.passwordDecryptFailed
+          ? 'กรุณากรอก MT5 Password ใหม่ (ย้ายเครื่อง)'
+          : (mt5Cfg.hasPassword ? '•••••••• (Saved — Leave blank to keep)' : 'MT5 Password');
+      }
+      if (mt5Cfg.passwordDecryptFailed && $('mt5-connect-feedback')) {
+        $('mt5-connect-feedback').style.color = '#fbbf24';
+        $('mt5-connect-feedback').textContent = 'ตรวจพบรหัส MT5 จากเครื่องเดิมที่ไม่สามารถถอดรหัสข้ามเครื่องได้ กรุณากรอกรหัสผ่าน MT5 ใหม่แล้วกด Save & Connect';
+      }
+    }
+    if (st) renderTradingMonitor(st);
+    startTradingRealtimePolling();
+    // รีเฟรชสถานะ MT5 App / Python Pkg / Online สดๆ ทุกครั้งที่เปิดหน้าต่าง Trading (1 ธ.ค. ผู้ใช้แจ้ง)
+    api.checkMt5Status?.().then(async (mt5Res) => {
+      if (mt5Res) {
+        const refreshed = await api.getTradingState?.().catch(() => null);
+        if (refreshed) {
+          renderTradingMonitor(refreshed);
+        } else if (latestTradingState) {
+          latestTradingState.mt5Status = mt5Res;
+          renderTradingMonitor(latestTradingState);
         }
       }
-      if (st) renderTradingMonitor(st);
-      startTradingRealtimePolling();
-      // รีเฟรชสถานะ MT5 App / Python Pkg / Online สดๆ ทุกครั้งที่เปิดหน้าต่าง Trading (1 ธ.ค. ผู้ใช้แจ้ง)
-      api.checkMt5Status?.().then(async (mt5Res) => {
-        if (mt5Res) {
-          const refreshed = await api.getTradingState?.().catch(() => null);
-          if (refreshed) {
-            renderTradingMonitor(refreshed);
-          } else if (latestTradingState) {
-            latestTradingState.mt5Status = mt5Res;
+    }).catch(() => {});
+  };
+
+  // Popup 1-Click Auto-Setup Wizard (Python 3.12 + pip/MetaTrader5 + Exness MT5) พร้อม Progress Bar และ Error Detail (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  let mt5WizardRunning = false;
+  let unsubMt5WizardProgress = null;
+  const setWizardStepBadge = (elId, status) => {
+    const el = $(elId);
+    if (!el) return;
+    if (status === 'ok') { el.textContent = 'พร้อมใช้งาน'; el.className = 'badge badge-ok'; }
+    else if (status === 'working') { el.textContent = 'กำลังติดตั้ง...'; el.className = 'badge badge-warn'; }
+    else if (status === 'error') { el.textContent = 'ล้มเหลว'; el.className = 'badge badge-err'; }
+    else { el.textContent = 'รอติดตั้ง'; el.className = 'badge'; }
+  };
+
+  const runMt5SetupWizard = async ({ prereq = null, openTradingOnSuccess = true } = {}) => {
+    const wizModal = $('modal-mt5-setup-wizard');
+    if (!wizModal) {
+      if (openTradingOnSuccess) await openTradingMonitorDirect();
+      return;
+    }
+    wizModal.classList.remove('hidden');
+    $('mt5-wizard-error-box')?.classList.add('hidden');
+    $('btn-mt5-wizard-retry')?.classList.add('hidden');
+    $('btn-mt5-wizard-skip-paper')?.classList.add('hidden');
+    if ($('mt5-wizard-error-detail')) $('mt5-wizard-error-detail').textContent = '';
+
+    setWizardStepBadge('mt5-wiz-step-python', prereq?.pythonOk ? 'ok' : 'working');
+    setWizardStepBadge('mt5-wiz-step-pkg', prereq?.pkgOk ? 'ok' : 'pending');
+    setWizardStepBadge('mt5-wiz-step-app', prereq?.mt5AppOk ? 'ok' : 'pending');
+
+    const updateProgressUi = (p = {}) => {
+      const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+      if ($('mt5-wizard-progress-bar')) {
+        $('mt5-wizard-progress-bar').style.width = `${pct}%`;
+        $('mt5-wizard-progress-bar').style.background = p.step === 'error'
+          ? 'linear-gradient(90deg,#ef4444,#dc2626)'
+          : 'linear-gradient(90deg,#38bdf8,#22c55e)';
+      }
+      if ($('mt5-wizard-percent')) $('mt5-wizard-percent').textContent = `${pct}%`;
+      if ($('mt5-wizard-status-text') && p.message) $('mt5-wizard-status-text').textContent = p.message;
+      if (p.step === 'python') setWizardStepBadge('mt5-wiz-step-python', 'working');
+      if (p.step === 'pip' || p.step === 'pkg') {
+        setWizardStepBadge('mt5-wiz-step-python', 'ok');
+        setWizardStepBadge('mt5-wiz-step-pkg', 'working');
+      }
+      if (p.step === 'mt5') {
+        setWizardStepBadge('mt5-wiz-step-python', 'ok');
+        setWizardStepBadge('mt5-wiz-step-pkg', 'ok');
+        setWizardStepBadge('mt5-wiz-step-app', 'working');
+      }
+      if (p.step === 'done') {
+        setWizardStepBadge('mt5-wiz-step-python', 'ok');
+        setWizardStepBadge('mt5-wiz-step-pkg', 'ok');
+        setWizardStepBadge('mt5-wiz-step-app', 'ok');
+      }
+    };
+
+    if (mt5WizardRunning) return;
+    mt5WizardRunning = true;
+    updateProgressUi({ step: 'python', percent: 8, message: 'กำลังเริ่มต้นติดตั้งอัตโนมัติ (Python 3.12 + MetaTrader5)...' });
+
+    if (typeof unsubMt5WizardProgress === 'function') {
+      try { unsubMt5WizardProgress(); } catch {}
+    }
+    unsubMt5WizardProgress = api.onMt5SetupProgress?.((prog) => updateProgressUi(prog)) || null;
+
+    try {
+      const res = await api.autoSetupMt5?.();
+      if (res?.path && $('input-mt5-path')) $('input-mt5-path').value = res.path;
+      setWizardStepBadge('mt5-wiz-step-python', res?.pythonOk ? 'ok' : 'error');
+      setWizardStepBadge('mt5-wiz-step-pkg', res?.pkgOk ? 'ok' : 'error');
+      setWizardStepBadge('mt5-wiz-step-app', res?.mt5AppOk ? 'ok' : 'error');
+
+      if (res?.ok) {
+        updateProgressUi({ step: 'done', percent: 100, message: 'ติดตั้งครบสมบูรณ์แล้ว! กำลังเข้าสู่หน้าเทรด...' });
+        showToast('ติดตั้ง Python + MetaTrader5 พร้อมใช้งานแล้ว');
+        setTimeout(async () => {
+          wizModal.classList.add('hidden');
+          if (openTradingOnSuccess) {
+            await openTradingMonitorDirect();
+          } else if (res?.health && latestTradingState) {
+            latestTradingState.mt5Status = res.health;
             renderTradingMonitor(latestTradingState);
           }
+        }, 700);
+      } else {
+        updateProgressUi({ step: 'error', percent: 100, message: res?.error || 'การติดตั้งไม่สำเร็จ' });
+        $('mt5-wizard-error-box')?.classList.remove('hidden');
+        if ($('mt5-wizard-error-detail')) {
+          $('mt5-wizard-error-detail').textContent = res?.errorDetail || res?.error || 'ไม่ทราบสาเหตุข้อผิดพลาด';
         }
-      }).catch(() => {});
+        $('btn-mt5-wizard-retry')?.classList.remove('hidden');
+        $('btn-mt5-wizard-skip-paper')?.classList.remove('hidden');
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      updateProgressUi({ step: 'error', percent: 100, message: 'เกิดข้อผิดพลาดระหว่างติดตั้ง' });
+      $('mt5-wizard-error-box')?.classList.remove('hidden');
+      if ($('mt5-wizard-error-detail')) $('mt5-wizard-error-detail').textContent = msg;
+      $('btn-mt5-wizard-retry')?.classList.remove('hidden');
+      $('btn-mt5-wizard-skip-paper')?.classList.remove('hidden');
+    } finally {
+      mt5WizardRunning = false;
+      if (typeof unsubMt5WizardProgress === 'function') {
+        try { unsubMt5WizardProgress(); } catch {}
+        unsubMt5WizardProgress = null;
+      }
+    }
+  };
+
+  if ($('btn-mt5-wizard-close')) {
+    $('btn-mt5-wizard-close').onclick = () => {
+      if (mt5WizardRunning) {
+        showToast('กำลังติดตั้งอยู่ในเบื้องหลัง — ปิดหน้าต่างนี้ได้เมื่อเสร็จสิ้น');
+        return;
+      }
+      $('modal-mt5-setup-wizard')?.classList.add('hidden');
+    };
+  }
+  if ($('btn-mt5-wizard-retry')) {
+    $('btn-mt5-wizard-retry').onclick = () => runMt5SetupWizard({ openTradingOnSuccess: true });
+  }
+  if ($('btn-mt5-wizard-skip-paper')) {
+    $('btn-mt5-wizard-skip-paper').onclick = async () => {
+      $('modal-mt5-setup-wizard')?.classList.add('hidden');
+      await openTradingMonitorDirect();
+    };
+  }
+
+  if ($('btn-toolbar-trading')) {
+    $('btn-toolbar-trading').onclick = async () => {
+      // เช็คความพร้อม Python + MetaTrader5 + MT5 Terminal ทันทีเมื่อกดเข้าหน้าเทรด: ครบเข้าได้เลย ไม่ครบเปิด Popup ติดตั้งพร้อม Progress Bar (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const prereq = await api.checkMt5Prerequisites?.().catch(() => null);
+      if (prereq && prereq.ready === false) {
+        await runMt5SetupWizard({ prereq, openTradingOnSuccess: true });
+        return;
+      }
+      await openTradingMonitorDirect();
     };
   }
   document.querySelectorAll('.chart-sym-btn').forEach((btn) => {
@@ -2841,37 +2978,8 @@ async function init() {
   };
   if ($('btn-mt5-auto-setup')) {
     $('btn-mt5-auto-setup').onclick = async () => {
-      setMt5InstallUiBusy(true, 'MT5: Installing Python/MT5...');
-      showToast('กำลังตรวจสอบ/ดาวน์โหลด Python 64-bit, Exness MT5 และแพ็กเกจ (1–3 นาที)...');
-      try {
-        const res = await api.autoSetupMt5?.();
-        if (res?.path && $('input-mt5-path')) $('input-mt5-path').value = res.path;
-        const targetState = latestTradingState || await api.getTradingState?.();
-        if (res?.health && targetState) {
-          targetState.mt5Status = res.health;
-          renderTradingMonitor(targetState);
-        }
-        showToast(res?.ok ? `ติดตั้ง Exness MT5 พร้อมใช้งาน (${res.path || 'Installed'})` : (res?.error || 'ติดตั้งไม่สำเร็จ'));
-      } finally {
-        setMt5InstallUiBusy(false);
-      }
-    };
-  }
-  if ($('btn-mt5-install-pkg')) {
-    $('btn-mt5-install-pkg').onclick = async () => {
-      setMt5InstallUiBusy(true, 'MT5: Installing Python/Pkg...');
-      showToast('กำลังติดตั้ง Python 64-bit และแพ็กเกจ MetaTrader5 (1–3 นาที)...');
-      try {
-        const res = await api.installMt5Pkg?.();
-        showToast(res?.ok ? 'ติดตั้ง MetaTrader5 สำเร็จ!' : (res?.stderr || res?.error || 'ติดตั้งไม่สำเร็จ'));
-        const targetState = latestTradingState || await api.getTradingState?.();
-        if (res?.health && targetState) {
-          targetState.mt5Status = res.health;
-          renderTradingMonitor(targetState);
-        }
-      } finally {
-        setMt5InstallUiBusy(false);
-      }
+      const prereq = await api.checkMt5Prerequisites?.({ forceRefresh: true }).catch(() => null);
+      await runMt5SetupWizard({ prereq, openTradingOnSuccess: false });
     };
   }
   if ($('btn-trading-close')) {
