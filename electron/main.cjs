@@ -578,6 +578,7 @@ function maskKey(plain) {
 // สร้างหน้าต่างหลักพร้อม Security Hardening (RULE-5, RULE-9, Section 5.1)
 // ============================================================================
 let mainWindowRef = null;
+let mainWindow = null;
 let allowAppQuit = false;
 const appTimers = [];
 
@@ -632,6 +633,7 @@ function createMainWindow() {
     }
   });
   mainWindowRef = win;
+  mainWindow = win;
 
   // ดักคำสั่งปิดหน้าต่างหลักเพื่อให้แสดง Popup ยืนยันและปิด Process ใน Task Manager 100% (9 ธ.ค. 2026 ผู้ใช้สั่ง)
   win.on('close', (event) => {
@@ -754,6 +756,7 @@ ipcMain.handle('app:confirmExit', async (_event, { closeAllTrades = false } = {}
   if (mainWindowRef && !mainWindowRef.isDestroyed()) {
     mainWindowRef.destroy();
     mainWindowRef = null;
+    mainWindow = null;
   }
   app.quit();
   setTimeout(() => app.exit(0), 150).unref();
