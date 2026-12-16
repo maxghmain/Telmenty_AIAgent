@@ -257,6 +257,27 @@ function applyLanguage(lang) {
   if ($('btn-multi-broker-close')) {
     $('btn-multi-broker-close').dataset.tip = pick3('ปิดหน้าต่าง', 'Close', '閉じる');
   }
+  if ($('input-multi-broker-name')) {
+    $('input-multi-broker-name').placeholder = pick3(
+      'ชื่อบัญชี (เช่น บัญชี #2, XM Gold)',
+      'Account Name (e.g. Account #2, XM Gold)',
+      '口座名（例: 口座 #2, XM Gold）'
+    );
+  }
+  if ($('input-multi-broker-label')) {
+    $('input-multi-broker-label').placeholder = pick3(
+      'Broker (เช่น XM, ICMarkets)',
+      'Broker (e.g. XM, ICMarkets)',
+      'ブローカー（例: XM, ICMarkets）'
+    );
+  }
+  if ($('input-chat')) {
+    $('input-chat').placeholder = pick3(
+      'วางภาพด้วย Ctrl+V หรือพิมพ์คำสั่งได้เลย... Enter เพื่อส่ง / Shift+Enter ขึ้นบรรทัดใหม่',
+      'Paste image with Ctrl+V or type a message... Enter to send / Shift+Enter for new line',
+      'Ctrl+Vで画像を貼り付け、またはメッセージを入力... Enterで送信 / Shift+Enterで改行'
+    );
+  }
 
   $('btn-lang-th')?.classList.toggle('active', safeLang === 'th');
   $('btn-lang-en')?.classList.toggle('active', safeLang === 'en');
@@ -2618,8 +2639,10 @@ function renderTradingMonitor(state) {
             const aiConf = Number(ai.aiConfidence || 0);
             const aiBadgeColor = aiSig === 'BUY' ? '#86efac' : (aiSig === 'SELL' ? '#fca5a5' : '#fde68a');
             const aiSummaryText = ai.reasonTh || ai.newsImpact || ai.psychologyNote || 'กำลังประเมินแนวโน้มตลาด';
-            return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>AI วิเคราะห์:</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${Number(m.aiTtlSec || 0)}วิ</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
-          })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;">🧠 AI วิเคราะห์: กำลังประมวลผลรอบแรก... (~${Number(m.aiTtlSec || 90)}วิ)</div>`}
+            const aiTitle = currentLang === 'th' ? 'AI วิเคราะห์:' : (currentLang === 'ja' ? 'AI分析:' : 'AI Analysis:');
+            const secUnit = currentLang === 'th' ? 'วิ' : (currentLang === 'ja' ? '秒' : 's');
+            return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>${aiTitle}</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${Number(m.aiTtlSec || 0)}${secUnit}</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
+          })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;">🧠 ${currentLang === 'th' ? 'AI วิเคราะห์: กำลังประมวลผลรอบแรก...' : (currentLang === 'ja' ? 'AI分析: 初回分析中...' : 'AI Analysis: Initializing...')} (~${Number(m.aiTtlSec || 30)}${currentLang === 'th' ? 'วิ' : (currentLang === 'ja' ? '秒' : 's')})</div>`}
           <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
         </div>
       `;
@@ -2988,12 +3011,12 @@ async function init() {
               const sw = await api.switchTradingProfile?.({ profileId: prof.id });
               if (sw?.ok) {
                 showToast(pickMb3(`สลับไปใช้งาน ${prof.name} แล้ว`, `Switched to ${prof.name}`, `${prof.name} に切り替えました`));
-                // รีโหลด state ของโปรไฟล์ใหม่และอัปเดต Popup ทันที (แก้ ReferenceError — 16 ธ.ค. 2026)
+                // รีโหลด state ของโปรไฟล์ใหม่ด้วย scheduleTradingRender และอัปเดต Popup ทันที (แก้ ReferenceError — 16 ธ.ค. 2026)
                 const [st, mt5Cfg] = await Promise.all([
                   api.getTradingState?.().catch(() => null),
                   api.getMt5Config?.().catch(() => null)
                 ]);
-                if (st) renderTradingState(st);
+                if (st) scheduleTradingRender(st);
                 if (mt5Cfg) {
                   if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
                   if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
@@ -3032,11 +3055,35 @@ async function init() {
   };
   window.__refreshMultiBrokerModal = renderMultiBrokerModal;
 
+  // รีเฟรชสถานะ Multi-Broker Popup แบบเรียลไทม์ทุก 2 วินาทีขณะเปิดอยู่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  let multiBrokerLiveTimer = null;
+  const startMultiBrokerLivePoll = () => {
+    if (multiBrokerLiveTimer) clearInterval(multiBrokerLiveTimer);
+    multiBrokerLiveTimer = setInterval(() => {
+      const m = $('modal-multi-broker-manager');
+      if (!m || m.classList.contains('hidden')) {
+        clearInterval(multiBrokerLiveTimer);
+        multiBrokerLiveTimer = null;
+        return;
+      }
+      renderMultiBrokerModal().catch(() => {});
+    }, 2000);
+  };
+
   if ($('btn-toolbar-multi-broker')) {
-    $('btn-toolbar-multi-broker').onclick = () => renderMultiBrokerModal();
+    $('btn-toolbar-multi-broker').onclick = () => {
+      renderMultiBrokerModal().catch(() => {});
+      startMultiBrokerLivePoll();
+    };
   }
   if ($('btn-multi-broker-close')) {
-    $('btn-multi-broker-close').onclick = () => $('modal-multi-broker-manager')?.classList.add('hidden');
+    $('btn-multi-broker-close').onclick = () => {
+      $('modal-multi-broker-manager')?.classList.add('hidden');
+      if (multiBrokerLiveTimer) {
+        clearInterval(multiBrokerLiveTimer);
+        multiBrokerLiveTimer = null;
+      }
+    };
   }
   if ($('btn-multi-broker-add')) {
     $('btn-multi-broker-add').onclick = async () => {

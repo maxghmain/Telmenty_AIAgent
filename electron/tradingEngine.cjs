@@ -6326,8 +6326,8 @@ class AutoTradingEngine {
         sameMarketCount: kept.filter((p) => p.marketId === marketId).length,
         aiMemorySummary: this.getAiMemorySummary(marketId)
       }).then((aiRes) => {
+        const doneAt = Date.now();
         if (aiRes && aiRes.ok) {
-          const doneAt = Date.now();
           this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + aiRefreshMs, ttlSec: Math.round(aiRefreshMs / 1000), data: aiRes };
           this.saveSharedAiAnalysisCacheFile();
           if (this.ledger.latestAnalyses?.[marketId]) {
@@ -6335,8 +6335,42 @@ class AutoTradingEngine {
             this.ledger.latestAnalyses[marketId].aiTtlSec = Math.round(aiRefreshMs / 1000);
             this.emitState();
           }
+        } else {
+          // Fallback สมอง AI เชิงปริมาณ (Local-Quant) เมื่อ Cloud AI/LLM ยังไม่ตอบ เพื่อไม่ให้หน้าจอค้าง "~90วิ" ตลอดไป (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+          const retryMs = 30_000;
+          const fallbackAi = {
+            ok: true,
+            signal: m1Eval.signal || 'HOLD',
+            confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))),
+            modelUsed: 'Local-Quant',
+            reasonTh: `${htfTrend?.labelTh || 'แนวโน้มกลาง'} • RSI ${Number(rsi14 || 50).toFixed(1)} • ${m1Eval.reason || 'รอจังหวะเข้าโซน'}`,
+            sessionSummary: sessionContext?.yesterdaySummary || ''
+          };
+          this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + retryMs, ttlSec: 30, data: fallbackAi };
+          if (this.ledger.latestAnalyses?.[marketId]) {
+            this.ledger.latestAnalyses[marketId].aiAnalysis = fallbackAi;
+            this.ledger.latestAnalyses[marketId].aiTtlSec = 30;
+            this.emitState();
+          }
         }
-      }).catch(() => {}).finally(() => {
+      }).catch(() => {
+        const doneAt = Date.now();
+        const retryMs = 30_000;
+        const fallbackAi = {
+          ok: true,
+          signal: m1Eval.signal || 'HOLD',
+          confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))),
+          modelUsed: 'Local-Quant',
+          reasonTh: `${htfTrend?.labelTh || 'แนวโน้มกลาง'} • RSI ${Number(rsi14 || 50).toFixed(1)} • โหมดสำรองระหว่างรอ Cloud AI`,
+          sessionSummary: sessionContext?.yesterdaySummary || ''
+        };
+        this.aiCache[marketId] = { at: doneAt, nextAt: doneAt + retryMs, ttlSec: 30, data: fallbackAi };
+        if (this.ledger.latestAnalyses?.[marketId]) {
+          this.ledger.latestAnalyses[marketId].aiAnalysis = fallbackAi;
+          this.ledger.latestAnalyses[marketId].aiTtlSec = 30;
+          this.emitState();
+        }
+      }).finally(() => {
         if (this.aiInFlight) this.aiInFlight[marketId] = false;
       });
     }

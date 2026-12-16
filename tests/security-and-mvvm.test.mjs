@@ -8389,3 +8389,14 @@ test('Silent Background MT5 Launch & Window Suppressor ReferenceError Fix (v2.21
   assert.match(bridgePy, /def _start_hide_mt5_guard\(/, 'mt5Bridge.py must define background hide guard thread');
   assert.match(bridgePy, /_start_hide_mt5_guard\(10\.0, 0\.15\)/, 'mt5Bridge.py must start hide guard before mt5.initialize');
 });
+
+test('Multi-Broker Realtime Poll, scheduleTradingRender Fix, Local-Quant AI Fallback & Full i18n (v2.216.0)', () => {
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+  const engineCjs = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
+
+  assert.doesNotMatch(appJs, /\brenderTradingState\(/, 'Must not call undefined renderTradingState');
+  assert.match(appJs, /scheduleTradingRender\(st\)/, 'Multi-Broker switch must call scheduleTradingRender(st)');
+  assert.match(appJs, /startMultiBrokerLivePoll/, 'Multi-Broker popup must auto-refresh status in real time');
+  assert.match(appJs, /input-multi-broker-name.*placeholder/, 'applyLanguage must translate Multi-Broker input placeholders');
+  assert.match(engineCjs, /modelUsed:\s*'Local-Quant'/, 'tradingEngine must provide Local-Quant AI fallback instead of sticking at 90s');
+});
