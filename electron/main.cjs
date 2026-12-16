@@ -23,6 +23,7 @@ const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktes
 const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, listAvailableMt5Brokers, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
+const { createBrandGuard } = require('./mt5BrandGuard.cjs');
 const mt5Profile = require('./mt5Profile.cjs');
 const {
   appendBrainTranscript,
@@ -3451,12 +3452,21 @@ async function readMt5VaultRaw(profileId = activeTradingProfileId) {
 }
 
 /**
- * เลือก MT5 ต้นฉบับสำหรับติดตั้งลงโฟลเดอร์ของหน้าเทรด — เอาตัวที่ชื่อตรงโบรกเกอร์ของหน้านั้นก่อน (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * เลือก MT5 ต้นฉบับสำหรับติดตั้งลงโฟลเดอร์ของหน้าเทรด — ต้องเป็นของโบรกเกอร์ของหน้านั้น (16 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
-async function resolveMt5SourceForProfile(profileId) {
+async function readProfileRecord(profileId) {
   const store = await readTradingProfilesStore().catch(() => ({ profiles: [] }));
-  const profile = (store.profiles || []).find((p) => normalizeProfileId(p?.id) === profileId);
-  return mt5Profile.pickSourceTerminal(profile?.brokerLabel, mt5Profile.listInstalledTerminals(), findMt5TerminalPath());
+  return (store.profiles || []).find((p) => normalizeProfileId(p?.id) === profileId) || null;
+}
+
+async function resolveMt5SourceForProfile(profileId) {
+  return mt5Profile.resolveBrokerSource({
+    profile: await readProfileRecord(profileId),
+    catalog: BROKER_MT5_CATALOG,
+    findBroker: findBrokerMt5TerminalPath,
+    listInstalled: mt5Profile.listInstalledTerminals,
+    findAny: findMt5TerminalPath
+  });
 }
 
 /**
@@ -3466,42 +3476,53 @@ async function resolveMt5SourceForProfile(profileId) {
 const mt5ProvisionInFlight = new Map();
 function provisionMt5ForProfile(pid) {
   if (!mt5ProvisionInFlight.has(pid)) {
-    const job = (async () => mt5Profile.provisionProfileMt5({
-      home: os.homedir(),
-      profileId: pid,
-      sourceExe: await resolveMt5SourceForProfile(pid)
-    }))().finally(() => mt5ProvisionInFlight.delete(pid));
+    const job = (async () => {
+      const res = await mt5Profile.provisionProfileMt5({
+        home: os.homedir(),
+        profileId: pid,
+        sourceExe: await resolveMt5SourceForProfile(pid)
+      });
+      if (res.code !== 'NO_SOURCE') return res;
+      const label = (await readProfileRecord(pid))?.brokerLabel || 'โบรกเกอร์นี้';
+      return { ...res, error: `ยังไม่พบ MT5 ของ ${label} ในเครื่อง — ติดตั้งให้เสร็จก่อน หรือกดปุ่มโฟลเดอร์เลือก terminal64.exe ของโบรกเกอร์` };
+    })().finally(() => mt5ProvisionInFlight.delete(pid));
     mt5ProvisionInFlight.set(pid, job);
   }
   return mt5ProvisionInFlight.get(pid);
 }
 
-async function ensureIsolatedProfileMt5Path(profileId, brokerId = 'global') {
+/**
+ * คืน Path MT5 ของหน้าเทรด ถ้ายังไม่มีไฟล์จะลองติดตั้งจาก MT5 ของโบรกเกอร์นั้นทุกครั้งที่ถูกเรียก
+ * (ผู้ใช้กด Install ช้ากว่าที่แอปรอ ก็ยังได้ MT5 ถูกตัวในรอบถัดไป) — ส่ง brokerId มาเมื่อต้องการให้เปิดตัวติดตั้งด้วย
+ */
+async function ensureIsolatedProfileMt5Path(profileId, brokerId = '') {
   const pid = normalizeProfileId(profileId);
   if (pid === 'default') return findMt5TerminalPath();
   const own = mt5Profile.getOwnTerminalPath(os.homedir(), pid);
   if (fsSync.existsSync(own)) return own;
-  const cleanBroker = String(brokerId || 'global').trim().toLowerCase();
-  if (cleanBroker && cleanBroker !== 'global') {
-    let brokerExe = findBrokerMt5TerminalPath(cleanBroker);
-    if (!brokerExe) {
-      const inst = await downloadAndInstallBrokerMt5(cleanBroker).catch(() => null);
-      if (inst?.ok && inst.terminalPath) brokerExe = inst.terminalPath;
-    }
-    if (brokerExe && fsSync.existsSync(brokerExe)) {
-      const prov = await mt5Profile.provisionProfileMt5({
-        home: os.homedir(),
-        profileId: pid,
-        sourceExe: brokerExe,
-        replace: false
-      });
-      if (prov.ok && fsSync.existsSync(own)) return own;
-    }
+  const key = String(brokerId || '').trim().toLowerCase();
+  if (key !== 'global' && BROKER_MT5_CATALOG[key] && !findBrokerMt5TerminalPath(key)) {
+    await downloadAndInstallBrokerMt5(key).catch(() => null);
   }
   const res = await provisionMt5ForProfile(pid);
-  if (!res.ok) logAppError('trading:provisionMt5', new Error(res.error), { profileId: pid, code: res.code });
+  // NO_SOURCE เกิดได้ทุก Heartbeat ระหว่างรอผู้ใช้ติดตั้ง จึงไม่เขียนลง Error Log
+  if (!res.ok && res.code !== 'NO_SOURCE') logAppError('trading:provisionMt5', new Error(res.error), { profileId: pid, code: res.code });
   return own;
 }
+
+/** หน้าเทรดเสริมที่ได้ MT5 ของโบรกเกอร์อื่น: ซ่อมก่อนคืน Path ให้ Engine (16 ธ.ค. 2026 ผู้ใช้สั่ง) */
+const ensureProfileMt5Brand = createBrandGuard({
+  home: os.homedir(),
+  resolveExpectedSource: async (pid, server) => {
+    const profile = await readProfileRecord(pid);
+    if (!profile) return ''; // หน้าถูกลบแล้ว ไม่แตะไฟล์
+    if (mt5Profile.brokerKeyOf(profile, BROKER_MT5_CATALOG) !== 'global') return resolveMt5SourceForProfile(pid);
+    // หน้า Global MT5 ไม่ได้ระบุโบรกเกอร์ไว้ ใช้ Server ของบัญชีเป็นตัวบอก
+    return server ? findBrokerMt5TerminalPath(server) : '';
+  },
+  stopDaemon: (pid) => stopMt5Daemon('MT5_RECONFIG', { profileId: pid }),
+  logError: (err, meta) => logAppError('trading:mt5Brand', err, meta)
+});
 
 async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
   const pid = normalizeProfileId(profileId);
@@ -3526,9 +3547,11 @@ async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
   const resolvedPath = pid === 'default'
     ? (vault.path || findMt5TerminalPath())
     : await ensureIsolatedProfileMt5Path(pid); // หน้าเสริมใช้ MT5 ในโฟลเดอร์ตัวเองเสมอ ไม่เชื่อ Path อื่นใน vault
+  const brand = pid === 'default' ? { ok: true } : await ensureProfileMt5Brand(pid, vault.server || '');
   return {
     profileId: pid,
     path: resolvedPath,
+    ...(brand.ok ? {} : { brokerError: brand.error }),
     login: vault.login || '',
     password,
     passwordDecryptFailed,
@@ -4088,24 +4111,6 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   const vaultFile = getMt5VaultFile(pid);
   const existing = await readMt5VaultRaw(pid);
   const cleanServer = String(server || '').trim();
-  // Auto-Heal หน้าเสริม: หากผู้ใช้กรอก Server (เช่น XMGlobal-MT5 10) ให้ตรวจและสับเปลี่ยนไฟล์ MT5 + Config/servers.dat ของโบรกเกอร์นั้นเข้ามาให้ตรงกันอัตโนมัติ (แก้กรณีหน้าเดิมเคยได้ FBS มาแทน XM) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-  if (pid !== 'default' && cleanServer) {
-    let matchedBrokerExe = findBrokerMt5TerminalPath(cleanServer);
-    if (!matchedBrokerExe) {
-      const inst = await downloadAndInstallBrokerMt5(cleanServer).catch(() => null);
-      if (inst?.ok && inst.terminalPath) matchedBrokerExe = inst.terminalPath;
-    }
-    if (matchedBrokerExe && fsSync.existsSync(matchedBrokerExe)) {
-      try { stopMt5Daemon('MT5_BROKER_HEAL', { profileId: pid }); } catch { /* ignore */ }
-      await new Promise((r) => setTimeout(r, 400));
-      await mt5Profile.provisionProfileMt5({
-        home: os.homedir(),
-        profileId: pid,
-        sourceExe: matchedBrokerExe,
-        replace: true
-      }).catch(() => {});
-    }
-  }
   // Path ของแต่ละหน้าห้ามชนกัน: หน้าเสริมได้ Path ในโฟลเดอร์ตัวเอง (เลือกไฟล์โบรกเกอร์ = copy เข้ามา) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const resolved = await mt5Profile.resolvePathForSave({
     home: os.homedir(),
@@ -4382,6 +4387,7 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
     id,
     name: String(name || `บัญชีเทรด #${store.profiles.length + 1}`).trim().slice(0, 60),
     brokerLabel: String(brokerLabel || 'Global MT5').trim().slice(0, 60),
+    brokerId: String(brokerId || 'global').trim().toLowerCase().slice(0, 60),
     createdAt: Date.now()
   };
   store.profiles.push(profile);
@@ -4405,6 +4411,9 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
   }
   return {
     ok: true,
+    warning: fsSync.existsSync(isolatedMt5Path)
+      ? ''
+      : `เพิ่มหน้าเทรดแล้ว แต่ยังไม่พบ MT5 ของ ${profile.brokerLabel} — ติดตั้งให้เสร็จ หรือกดปุ่มโฟลเดอร์เลือก terminal64.exe ของโบรกเกอร์`,
     profile: buildProfileRuntimeSummary(profile),
     activeProfileId: activeTradingProfileId,
     profiles: store.profiles.map((p) => buildProfileRuntimeSummary(p)),
@@ -4484,6 +4493,8 @@ ipcMain.handle('trading:autoSetupMt5', async () => {
       if (existing.path && fsSync.existsSync(existing.path)) finalPath = existing.path;
       else await mt5Profile.writeVaultFile(getMt5VaultFile(pid), { ...existing, path: finalPath });
     } else {
+      // ปุ่มติดตั้ง = ลองใหม่ได้: เปิดตัวติดตั้งของโบรกเกอร์หน้านี้ถ้ายังไม่มีในเครื่อง
+      await ensureIsolatedProfileMt5Path(pid, mt5Profile.brokerKeyOf(await readProfileRecord(pid), BROKER_MT5_CATALOG));
       const own = await provisionMt5ForProfile(pid);
       if (!own.ok) return { ...setupRes, ok: false, mt5AppOk: false, path: own.path, error: own.error };
       finalPath = own.path;

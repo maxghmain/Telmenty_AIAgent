@@ -55,7 +55,7 @@ const BROKER_MT5_CATALOG = {
     label: 'CXM (Direct / Global MT5)',
     installerUrl: GLOBAL_MT5_INSTALLER_URL,
     installerFile: 'mt5setup.exe',
-    folderKeywords: ['cxm', 'metatrader 5']
+    folderKeywords: ['cxm']
   },
   pepperstone: {
     id: 'pepperstone',
@@ -890,6 +890,8 @@ function resolveMt5ExecTimeoutMs(timeoutMs, warm) {
 }
 
 function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
+  // MT5 ของหน้านี้ยังเป็นของโบรกเกอร์อื่น (ซ่อมไม่สำเร็จ) ห้ามส่งคำสั่งใดๆ เพราะ initialize() จะเปิดมันขึ้นมา (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (payload?.brokerError) return Promise.resolve({ ok: false, code: 'MT5_WRONG_BROKER', error: payload.brokerError });
   const daemonKey = String(payload?.profileId || 'default').trim() || 'default';
   const slot = getMt5DaemonSlot(daemonKey);
   return new Promise((resolve) => {
