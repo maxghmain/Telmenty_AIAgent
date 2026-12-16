@@ -8364,3 +8364,17 @@ test('Concurrent Multi-Profile Engine Pool & Isolated MT5 Daemons (v2.212.0)', (
   assert.match(appSrc, /prof\.totalProfitUsd/);
   assert.match(appSrc, /⏸ หยุด/);
 });
+
+test('Multi-Broker Switch ReferenceError Fix & Topbar 3-Language Switcher (v2.213.0)', () => {
+  const appJs = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
+
+  assert.doesNotMatch(appJs, /refreshTradingState\?\.\(\)/, 'Must not call undeclared refreshTradingState');
+  assert.doesNotMatch(appJs, /loadMt5ConfigIntoForm\?\.\(\)/, 'Must not call undeclared loadMt5ConfigIntoForm');
+  assert.match(appJs, /api\.getTradingState\?\.\(\)/, 'Must reload trading state via api.getTradingState');
+  assert.match(appJs, /window\.__refreshMultiBrokerModal = renderMultiBrokerModal/, 'Must expose modal refresh hook for language switch');
+  assert.match(indexHtml, /id="btn-topbar-lang-th"/, 'Topbar must include TH language button');
+  assert.match(indexHtml, /id="btn-topbar-lang-en"/, 'Topbar must include EN language button');
+  assert.match(indexHtml, /id="btn-topbar-lang-ja"/, 'Topbar must include JP language button');
+  assert.match(appJs, /btn-topbar-lang-th.*switchLanguage\('th'\)/, 'Topbar TH button must call switchLanguage');
+});

@@ -14,6 +14,11 @@
     </div>
 
     <div class="topbar-right">
+      <div class="inline-row" id="topbar-lang-switcher" style="gap:3px; margin-right:6px;" aria-label="Language Switcher">
+        <button type="button" class="win-btn" id="btn-topbar-lang-th" data-tip="ภาษาไทย (Thai)" style="width:auto; padding:0 6px; font-size:11px; font-weight:700;">TH</button>
+        <button type="button" class="win-btn" id="btn-topbar-lang-en" data-tip="English" style="width:auto; padding:0 6px; font-size:11px; font-weight:700;">EN</button>
+        <button type="button" class="win-btn" id="btn-topbar-lang-ja" data-tip="日本語 (Japanese)" style="width:auto; padding:0 6px; font-size:11px; font-weight:700;">JP</button>
+      </div>
       <button class="win-btn" id="btn-app-update" data-tip="ตรวจสอบอัปเดตแพทช์ (Check Update)">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v3h-3"/></svg>
       </button>
@@ -36,8 +41,8 @@
       <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
         <img src="../public/img/logo-nobg.png" alt="Telmenty" width="34" height="34" />
         <div>
-          <h2 style="margin:0; font-size:18px;">Telmenty Agent AI — Authentication Gate</h2>
-          <div class="muted" style="font-size:12px;">กรุณาเข้าสู่ระบบเพื่อเริ่มใช้งานเทรดอัตโนมัติ (ใช้ Pool กลางได้ทันทีโดยไม่ต้องใส่ API Key)</div>
+          <h2 id="lbl-auth-title" style="margin:0; font-size:18px;">Telmenty Agent AI — Authentication Gate</h2>
+          <div id="lbl-auth-subtitle" class="muted" style="font-size:12px;">กรุณาเข้าสู่ระบบเพื่อเริ่มใช้งานเทรดอัตโนมัติ (ใช้ Pool กลางได้ทันทีโดยไม่ต้องใส่ API Key)</div>
         </div>
       </div>
 
@@ -748,19 +753,19 @@
   <div id="modal-multi-broker-manager" class="modal-backdrop hidden" style="z-index: 1210;">
     <div class="modal" style="max-width: 540px; width: 92%;">
       <div class="modal-head">
-        <h3 style="margin:0;">VIP Multi-Broker &amp; Multi-Account Manager</h3>
+        <h3 id="lbl-mb-title" style="margin:0;">VIP Multi-Broker &amp; Multi-Account Manager</h3>
         <button type="button" class="icon-btn btn-xs btn-ghost" id="btn-multi-broker-close" data-tip="ปิดหน้าต่าง">✕</button>
       </div>
       <div style="padding: 14px 16px; display:flex; flex-direction:column; gap:12px;">
         <div id="multi-broker-vip-locked" class="hidden" style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); border-radius:10px; padding:16px; text-align:center;">
-          <div style="font-size:15px; font-weight:700; color:#fbbf24; margin-bottom:6px;">🔒 สิทธิ์การใช้งานสำหรับ VIP เท่านั้น</div>
-          <div style="font-size:13px; color:#fde68a;">
+          <div id="lbl-mb-locked-title" style="font-size:15px; font-weight:700; color:#fbbf24; margin-bottom:6px;">🔒 สิทธิ์การใช้งานสำหรับ VIP เท่านั้น</div>
+          <div id="lbl-mb-locked-desc" style="font-size:13px; color:#fde68a;">
             ฟังก์ชันเทรดหลายบัญชี / หลาย Broker ใน 1 โปรแกรม เป็นสิทธิ์การใช้งานสำหรับ <strong>VIP หรือผู้ที่ได้รับอนุญาตเท่านั้น</strong> กรุณาติดต่อ Admin เพื่อเปิดสิทธิ์
           </div>
         </div>
         <div id="multi-broker-vip-content" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
           <div class="inline-row" style="justify-content:space-between; font-size:12.5px;">
-            <span class="muted">โควต้าหน้าเทรดที่ได้รับอนุญาต:</span>
+            <span id="lbl-mb-quota-label" class="muted">โควต้าหน้าเทรดที่ได้รับอนุญาต:</span>
             <span class="badge badge-ok" id="badge-multi-broker-quota">1 / 1 หน้า</span>
           </div>
           <div id="multi-broker-profiles-list" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>

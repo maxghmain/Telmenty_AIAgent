@@ -204,10 +204,76 @@ function applyLanguage(lang) {
   $('menu-session-rename').textContent = pick3('✏️ เปลี่ยนชื่อ', '✏️ Rename', '✏️ 名前を変更');
   $('menu-session-delete').textContent = pick3('🗑️ ลบ Session', '🗑️ Delete', '🗑️ 削除');
 
+  // อัปเดตข้อความหน้าโปรแกรมหลัก, Auth Gate, Toolbar และ Multi-Broker Modal ครบ 3 ภาษา (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if ($('btn-app-update')) {
+    $('btn-app-update').dataset.tip = pick3('ตรวจสอบอัปเดตแพทช์ (Check Update)', 'Check for Updates', 'アップデートを確認');
+  }
+  if ($('lbl-auth-title')) {
+    $('lbl-auth-title').textContent = pick3('Telmenty Agent AI — เข้าสู่ระบบ', 'Telmenty Agent AI — Authentication Gate', 'Telmenty Agent AI — ログイン認証');
+  }
+  if ($('lbl-auth-subtitle')) {
+    $('lbl-auth-subtitle').textContent = pick3(
+      'กรุณาเข้าสู่ระบบเพื่อเริ่มใช้งานเทรดอัตโนมัติ (ใช้ Pool กลางได้ทันทีโดยไม่ต้องใส่ API Key)',
+      'Sign in to start automated trading (shared AI Pool ready without adding your own API Key).',
+      'サインインして自動売買を開始してください（APIキー不要で共有AIプールを利用可能）。'
+    );
+  }
+  if ($('btn-gate-login-web')) {
+    $('btn-gate-login-web').textContent = pick3('🌐 Login ผ่านเว็บ (Telment)', '🌐 Sign in via Web (Telment)', '🌐 Webでログイン (Telment)');
+  }
+  if ($('btn-gate-login')) {
+    $('btn-gate-login').textContent = pick3('เข้าสู่ระบบ', 'Sign In', 'ログイン');
+  }
+  if ($('btn-toolbar-multi-broker')) {
+    $('btn-toolbar-multi-broker').dataset.tip = pick3(
+      'VIP Multi-Broker / จัดการหลายบัญชีเทรดใน 1 โปรแกรม',
+      'VIP Multi-Broker / Manage Multiple Trading Accounts',
+      'VIP マルチブローカー / 複数口座管理'
+    );
+  }
+  if ($('lbl-mb-title')) {
+    $('lbl-mb-title').textContent = pick3(
+      'จัดการหลายบัญชี / หลาย Broker (VIP)',
+      'VIP Multi-Broker & Multi-Account Manager',
+      'VIP マルチブローカー・複数口座管理'
+    );
+  }
+  if ($('lbl-mb-locked-title')) {
+    $('lbl-mb-locked-title').textContent = pick3('🔒 สิทธิ์การใช้งานสำหรับ VIP เท่านั้น', '🔒 VIP Access Required', '🔒 VIP会員限定機能');
+  }
+  if ($('lbl-mb-locked-desc')) {
+    $('lbl-mb-locked-desc').textContent = pick3(
+      'ฟังก์ชันเทรดหลายบัญชี / หลาย Broker ใน 1 โปรแกรม เป็นสิทธิ์การใช้งานสำหรับ VIP หรือผู้ที่ได้รับอนุญาตเท่านั้น กรุณาติดต่อ Admin เพื่อเปิดสิทธิ์',
+      'Multi-Broker / Multi-Account trading is available for VIP or authorized users only. Please contact Admin to enable access.',
+      'マルチブローカー・複数口座トレードはVIPまたは許可されたユーザー限定です。管理者にお問い合わせください。'
+    );
+  }
+  if ($('lbl-mb-quota-label')) {
+    $('lbl-mb-quota-label').textContent = pick3('โควต้าหน้าเทรดที่ได้รับอนุญาต:', 'Authorized Trading Accounts Quota:', '許可された取引口座枠:');
+  }
+  if ($('btn-multi-broker-add')) {
+    $('btn-multi-broker-add').textContent = pick3('+ เพิ่มหน้าเทรด', '+ Add Account', '+ 口座を追加');
+  }
+  if ($('btn-multi-broker-close')) {
+    $('btn-multi-broker-close').dataset.tip = pick3('ปิดหน้าต่าง', 'Close', '閉じる');
+  }
+
   $('btn-lang-th')?.classList.toggle('active', safeLang === 'th');
   $('btn-lang-en')?.classList.toggle('active', safeLang === 'en');
   $('btn-lang-ja')?.classList.toggle('active', safeLang === 'ja');
+  for (const [id, code] of [['btn-topbar-lang-th', 'th'], ['btn-topbar-lang-en', 'en'], ['btn-topbar-lang-ja', 'ja']]) {
+    const btn = $(id);
+    if (!btn) continue;
+    const isAct = safeLang === code;
+    btn.classList.toggle('active', isAct);
+    btn.style.background = isAct ? 'rgba(56, 189, 248, 0.28)' : '';
+    btn.style.color = isAct ? '#7dd3fc' : '';
+    btn.style.borderColor = isAct ? 'rgba(56, 189, 248, 0.55)' : '';
+  }
   renderProviderHub();
+  if ($('modal-multi-broker-manager') && !$('modal-multi-broker-manager').classList.contains('hidden')) {
+    window.__refreshMultiBrokerModal?.();
+  }
 }
 
 function renderWorkspaceList() {
@@ -1815,6 +1881,10 @@ function wireEvents() {
   $('btn-lang-th').onclick = () => switchLanguage('th');
   $('btn-lang-en').onclick = () => switchLanguage('en');
   if ($('btn-lang-ja')) $('btn-lang-ja').onclick = () => switchLanguage('ja');
+  // ปุ่มสลับภาษาบน Topbar หน้าโปรแกรมหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if ($('btn-topbar-lang-th')) $('btn-topbar-lang-th').onclick = () => switchLanguage('th');
+  if ($('btn-topbar-lang-en')) $('btn-topbar-lang-en').onclick = () => switchLanguage('en');
+  if ($('btn-topbar-lang-ja')) $('btn-topbar-lang-ja').onclick = () => switchLanguage('ja');
 
   // Settings Left Menu Navigation
   document.querySelectorAll('.settings-nav-item[data-settings-tab]').forEach((btn) => {
@@ -2883,8 +2953,9 @@ async function init() {
     vipContent?.classList.remove('hidden');
     const profiles = Array.isArray(res.profiles) ? res.profiles : [];
     const maxAcc = Math.max(1, Number(res.maxTradingAccounts || 1));
+    const pickMb3 = (thText, enText, jaText) => (currentLang === 'th' ? thText : (currentLang === 'ja' ? jaText : enText));
     if ($('badge-multi-broker-quota')) {
-      $('badge-multi-broker-quota').textContent = `${profiles.length} / ${maxAcc} หน้า`;
+      $('badge-multi-broker-quota').textContent = `${profiles.length} / ${maxAcc} ${pickMb3('หน้า', 'Accounts', '口座')}`;
     }
     const listEl = $('multi-broker-profiles-list');
     if (listEl) {
@@ -2899,8 +2970,11 @@ async function init() {
         const pnlText = `${pnlNum >= 0 ? '+' : '-'}$${Math.abs(pnlNum).toFixed(2)}`;
         const statusBadge = prof.isRunning
           ? `<span class="badge badge-ok" style="margin-left:6px; background:rgba(16,185,129,0.2); color:#6ee7b7; border:1px solid rgba(16,185,129,0.45);">🟢 ${escapeHtml(pnlText)}</span>`
-          : `<span class="badge" style="margin-left:6px; background:rgba(148,163,184,0.16); color:#cbd5e1; border:1px solid rgba(148,163,184,0.3);">⏸ หยุด</span>`;
-        info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(prof.name)} ${isActive ? '<span class="badge badge-ok" style="margin-left:4px;">ใช้งานอยู่</span>' : ''}${statusBadge}</div><div class="muted" style="font-size:11px;">Broker: ${escapeHtml(prof.brokerLabel || 'Global MT5')}</div>`;
+          : `<span class="badge" style="margin-left:6px; background:rgba(148,163,184,0.16); color:#cbd5e1; border:1px solid rgba(148,163,184,0.3);">⏸ ${escapeHtml(pickMb3('หยุด', 'Stopped', '停止中'))}</span>`;
+        const activeTag = isActive
+          ? `<span class="badge badge-ok" style="margin-left:4px;">${escapeHtml(pickMb3('ใช้งานอยู่', 'Active', '使用中'))}</span>`
+          : '';
+        info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(prof.name)} ${activeTag}${statusBadge}</div><div class="muted" style="font-size:11px;">Broker: ${escapeHtml(prof.brokerLabel || 'Global MT5')}</div>`;
         const actions = document.createElement('div');
         actions.className = 'inline-row';
         actions.style.gap = '6px';
@@ -2908,14 +2982,30 @@ async function init() {
           const btnSwitch = document.createElement('button');
           btnSwitch.type = 'button';
           btnSwitch.className = 'icon-btn btn-xs btn-primary';
-          btnSwitch.textContent = 'สลับหน้าเทรด';
+          btnSwitch.textContent = pickMb3('สลับหน้าเทรด', 'Switch', '切替');
           btnSwitch.onclick = async () => {
-            const sw = await api.switchTradingProfile?.({ profileId: prof.id });
-            if (sw?.ok) {
-              showToast(`สลับไปใช้งาน ${prof.name} แล้ว`);
-              await refreshTradingState?.().catch(() => {});
-              await loadMt5ConfigIntoForm?.().catch(() => {});
-              await renderMultiBrokerModal();
+            try {
+              const sw = await api.switchTradingProfile?.({ profileId: prof.id });
+              if (sw?.ok) {
+                showToast(pickMb3(`สลับไปใช้งาน ${prof.name} แล้ว`, `Switched to ${prof.name}`, `${prof.name} に切り替えました`));
+                // รีโหลด state ของโปรไฟล์ใหม่และอัปเดต Popup ทันที (แก้ ReferenceError — 16 ธ.ค. 2026)
+                const [st, mt5Cfg] = await Promise.all([
+                  api.getTradingState?.().catch(() => null),
+                  api.getMt5Config?.().catch(() => null)
+                ]);
+                if (st) renderTradingState(st);
+                if (mt5Cfg) {
+                  if ($('input-mt5-path')) $('input-mt5-path').value = mt5Cfg.path || '';
+                  if ($('input-mt5-login')) $('input-mt5-login').value = mt5Cfg.login || '';
+                  if ($('input-mt5-server')) $('input-mt5-server').value = mt5Cfg.server || '';
+                  if ($('chk-mt5-autolaunch')) $('chk-mt5-autolaunch').checked = mt5Cfg.autoLaunch !== false;
+                }
+                await renderMultiBrokerModal();
+              } else {
+                showToast(sw?.error || pickMb3('ไม่สามารถสลับหน้าเทรดได้', 'Failed to switch account', '口座の切り替えに失敗しました'));
+              }
+            } catch (err) {
+              showToast(err?.message || pickMb3('เกิดข้อผิดพลาดขณะสลับหน้าเทรด', 'Error switching account', '切替エラー'));
             }
           };
           actions.appendChild(btnSwitch);
@@ -2924,7 +3014,7 @@ async function init() {
           const btnDel = document.createElement('button');
           btnDel.type = 'button';
           btnDel.className = 'icon-btn btn-xs btn-danger';
-          btnDel.textContent = 'ลบ';
+          btnDel.textContent = pickMb3('ลบ', 'Delete', '削除');
           btnDel.onclick = async () => {
             await api.deleteTradingProfile?.({ profileId: prof.id });
             await renderMultiBrokerModal();
@@ -2940,6 +3030,7 @@ async function init() {
       $('btn-multi-broker-add').disabled = profiles.length >= maxAcc;
     }
   };
+  window.__refreshMultiBrokerModal = renderMultiBrokerModal;
 
   if ($('btn-toolbar-multi-broker')) {
     $('btn-toolbar-multi-broker').onclick = () => renderMultiBrokerModal();
