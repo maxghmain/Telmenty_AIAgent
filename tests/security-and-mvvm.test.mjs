@@ -8299,3 +8299,25 @@ test('Global Multi-Broker Normalizer (pipSize/tickSize/volumeStep), Official MT5
   assert.deepEqual([...te.DEFAULT_ENABLED_MARKETS], ['XAUUSD', 'BTCUSD']);
   assert.deepEqual(te.normalizeEnabledMarkets(undefined), ['XAUUSD', 'BTCUSD']);
 });
+
+test('VIP Multi-Broker Permission Gate, Quota & Real-time DB Expiry Sync (v2.210.0)', async () => {
+  const cloudSrc = fs.readFileSync(path.join(ROOT, 'electron', 'cloudClient.cjs'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(ROOT, 'electron', 'preload.cjs'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(ROOT, 'src', 'index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'app.js'), 'utf8');
+
+  assert.match(cloudSrc, /canMultiBroker/);
+  assert.match(cloudSrc, /maxTradingAccounts/);
+  assert.match(mainSrc, /trading:getProfiles/);
+  assert.match(mainSrc, /trading:addProfile/);
+  assert.match(mainSrc, /VIP_REQUIRED/);
+  assert.match(mainSrc, /QUOTA_EXCEEDED/);
+  assert.match(mainSrc, /20_000/);
+  assert.match(preloadSrc, /getTradingProfiles/);
+  assert.match(preloadSrc, /addTradingProfile/);
+  assert.match(htmlSrc, /id="btn-toolbar-multi-broker"/);
+  assert.match(htmlSrc, /id="modal-multi-broker-manager"/);
+  assert.match(htmlSrc, /id="multi-broker-vip-locked"/);
+  assert.match(appSrc, /renderMultiBrokerModal/);
+});

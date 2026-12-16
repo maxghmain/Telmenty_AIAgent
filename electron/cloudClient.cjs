@@ -35,6 +35,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     token: '',
     expiresAt: 0,
     telmentyExpiresAt: 0,
+    canMultiBroker: false,
+    maxTradingAccounts: 1,
     user: null,
     hasSubmittedKey: false,
     ownKeys: [],
@@ -88,6 +90,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
       tokenEnc: encryptToken(state.token),
       expiresAt: state.expiresAt,
       telmentyExpiresAt: Number(state.telmentyExpiresAt || 0),
+      canMultiBroker: Boolean(state.canMultiBroker),
+      maxTradingAccounts: Math.max(1, Number(state.maxTradingAccounts || 1)),
       user: state.user,
       hasSubmittedKey: state.hasSubmittedKey,
       ownKeys: state.ownKeys,
@@ -110,6 +114,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
         token: hasSession ? token : '',
         expiresAt: hasSession ? Number(parsed.expiresAt || 0) : 0,
         telmentyExpiresAt: hasSession ? Number(parsed.telmentyExpiresAt ?? parsed.user?.telmentyExpiresAt ?? 0) : 0,
+        canMultiBroker: hasSession ? Boolean(parsed.canMultiBroker ?? parsed.user?.canMultiBroker ?? false) : false,
+        maxTradingAccounts: hasSession ? Math.max(1, Number(parsed.maxTradingAccounts ?? parsed.user?.maxTradingAccounts ?? 1)) : 1,
         user: hasSession ? parsed.user : null,
         hasSubmittedKey: Boolean(hasSession && parsed.hasSubmittedKey),
         ownKeys: hasSession && Array.isArray(parsed.ownKeys) ? parsed.ownKeys : [],
@@ -129,6 +135,10 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
     const role = String(state.user?.role || 'USER').toUpperCase();
     const privileged = isPrivilegedRole(role);
     const telmentyExpiresAt = privileged ? 0 : Number(state.telmentyExpiresAt ?? state.user?.telmentyExpiresAt ?? 0);
+    const canMultiBroker = privileged ? true : Boolean(state.canMultiBroker ?? state.user?.canMultiBroker ?? false);
+    const maxTradingAccounts = privileged
+      ? Math.max(10, Number(state.maxTradingAccounts ?? state.user?.maxTradingAccounts ?? 10))
+      : Math.max(1, Number(state.maxTradingAccounts ?? state.user?.maxTradingAccounts ?? 1));
     const accountExpired = Boolean(!privileged && telmentyExpiresAt > 0 && Date.now() >= telmentyExpiresAt);
     const loggedIn = Boolean(hasToken && state.expiresAt > Date.now() && !accountExpired);
     // สมาชิกที่ Login แล้วสามารถใช้งานระบบเทรดอัตโนมัติ (ผ่าน API Pool กลาง) ได้ทันทีโดยไม่ต้องใส่ API Key ส่วนตัว
@@ -143,6 +153,8 @@ function createCloudClient({ dataRoot, safeStorage, onSessionRevoked }) {
       tradingUnlocked,
       chatUnlocked,
       telmentyExpiresAt,
+      canMultiBroker,
+      maxTradingAccounts,
       accountExpired,
       serverUrl: state.serverUrl,
       user: loggedIn ? state.user : null,
@@ -181,15 +193,23 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
       const nextExp = Number(data.expiresAt || 0);
       if (routePath === '/api/agent/auth/me') {
         const refreshedExp = Math.max(nextExp, Date.now() + 12 * 3600_000);
+        const prevTelExp = Number(state.telmentyExpiresAt || 0);
+        const prevMulti = Boolean(state.canMultiBroker);
+        const prevMaxAcc = Number(state.maxTradingAccounts || 1);
         const expChanged = refreshedExp > state.expiresAt || state.expiresAt <= Date.now();
         state.expiresAt = refreshedExp;
         state.revokedReason = '';
         if (typeof data.telmentyExpiresAt === 'number') state.telmentyExpiresAt = Number(data.telmentyExpiresAt || 0);
         else if (typeof data.user?.telmentyExpiresAt === 'number') state.telmentyExpiresAt = Number(data.user.telmentyExpiresAt || 0);
+        if (typeof data.canMultiBroker === 'boolean') state.canMultiBroker = data.canMultiBroker;
+        else if (typeof data.user?.canMultiBroker === 'boolean') state.canMultiBroker = data.user.canMultiBroker;
+        if (typeof data.maxTradingAccounts === 'number') state.maxTradingAccounts = Math.max(1, Number(data.maxTradingAccounts || 1));
+        else if (typeof data.user?.maxTradingAccounts === 'number') state.maxTradingAccounts = Math.max(1, Number(data.user.maxTradingAccounts || 1));
         if (typeof data.hasSubmittedKey === 'boolean') state.hasSubmittedKey = data.hasSubmittedKey;
         if (Array.isArray(data.ownKeys)) state.ownKeys = data.ownKeys;
         if (Array.isArray(data.poolKeys)) state.poolKeys = data.poolKeys;
-        if (expChanged) await save().catch(() => {});
+        const metaChanged = prevTelExp !== state.telmentyExpiresAt || prevMulti !== state.canMultiBroker || prevMaxAcc !== state.maxTradingAccounts;
+        if (expChanged || metaChanged) await save().catch(() => {});
       } else if (nextExp > state.expiresAt) {
         state.expiresAt = nextExp;
         await save().catch(() => {});

@@ -2850,6 +2850,100 @@ async function init() {
     };
   }
 
+  // VIP Multi-Broker / Multi-Account Manager (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-20]
+  const renderMultiBrokerModal = async () => {
+    const modal = $('modal-multi-broker-manager');
+    if (!modal) return;
+    modal.classList.remove('hidden');
+    const res = await api.getTradingProfiles?.().catch(() => null);
+    const lockedBox = $('multi-broker-vip-locked');
+    const vipContent = $('multi-broker-vip-content');
+    const fb = $('multi-broker-feedback');
+    if (fb) fb.textContent = '';
+
+    if (!res?.canMultiBroker) {
+      lockedBox?.classList.remove('hidden');
+      vipContent?.classList.add('hidden');
+      return;
+    }
+    lockedBox?.classList.add('hidden');
+    vipContent?.classList.remove('hidden');
+    const profiles = Array.isArray(res.profiles) ? res.profiles : [];
+    const maxAcc = Math.max(1, Number(res.maxTradingAccounts || 1));
+    if ($('badge-multi-broker-quota')) {
+      $('badge-multi-broker-quota').textContent = `${profiles.length} / ${maxAcc} หน้า`;
+    }
+    const listEl = $('multi-broker-profiles-list');
+    if (listEl) {
+      listEl.innerHTML = '';
+      for (const prof of profiles) {
+        const isActive = prof.id === res.activeProfileId;
+        const row = document.createElement('div');
+        row.className = 'inline-row';
+        row.style.cssText = 'justify-content:space-between; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid ' + (isActive ? 'rgba(56,189,248,0.6)' : 'rgba(148,163,184,0.18)');
+        const info = document.createElement('div');
+        info.innerHTML = `<div style="font-weight:600; font-size:12.5px;">${escapeHtml(prof.name)} ${isActive ? '<span class="badge badge-ok" style="margin-left:4px;">ใช้งานอยู่</span>' : ''}</div><div class="muted" style="font-size:11px;">Broker: ${escapeHtml(prof.brokerLabel || 'Global MT5')}</div>`;
+        const actions = document.createElement('div');
+        actions.className = 'inline-row';
+        actions.style.gap = '6px';
+        if (!isActive) {
+          const btnSwitch = document.createElement('button');
+          btnSwitch.type = 'button';
+          btnSwitch.className = 'icon-btn btn-xs btn-primary';
+          btnSwitch.textContent = 'สลับหน้าเทรด';
+          btnSwitch.onclick = async () => {
+            const sw = await api.switchTradingProfile?.({ profileId: prof.id });
+            if (sw?.ok) {
+              showToast(`สลับไปใช้งาน ${prof.name} แล้ว`);
+              await renderMultiBrokerModal();
+            }
+          };
+          actions.appendChild(btnSwitch);
+        }
+        if (prof.id !== 'default') {
+          const btnDel = document.createElement('button');
+          btnDel.type = 'button';
+          btnDel.className = 'icon-btn btn-xs btn-danger';
+          btnDel.textContent = 'ลบ';
+          btnDel.onclick = async () => {
+            await api.deleteTradingProfile?.({ profileId: prof.id });
+            await renderMultiBrokerModal();
+          };
+          actions.appendChild(btnDel);
+        }
+        row.appendChild(info);
+        row.appendChild(actions);
+        listEl.appendChild(row);
+      }
+    }
+    if ($('btn-multi-broker-add')) {
+      $('btn-multi-broker-add').disabled = profiles.length >= maxAcc;
+    }
+  };
+
+  if ($('btn-toolbar-multi-broker')) {
+    $('btn-toolbar-multi-broker').onclick = () => renderMultiBrokerModal();
+  }
+  if ($('btn-multi-broker-close')) {
+    $('btn-multi-broker-close').onclick = () => $('modal-multi-broker-manager')?.classList.add('hidden');
+  }
+  if ($('btn-multi-broker-add')) {
+    $('btn-multi-broker-add').onclick = async () => {
+      const name = ($('input-multi-broker-name')?.value || '').trim();
+      const brokerLabel = ($('input-multi-broker-label')?.value || '').trim();
+      const addRes = await api.addTradingProfile?.({ name, brokerLabel });
+      if (addRes?.ok) {
+        if ($('input-multi-broker-name')) $('input-multi-broker-name').value = '';
+        if ($('input-multi-broker-label')) $('input-multi-broker-label').value = '';
+        showToast(`เพิ่มหน้าเทรด ${addRes.profile?.name || ''} สำเร็จ`);
+        await renderMultiBrokerModal();
+      } else if ($('multi-broker-feedback')) {
+        $('multi-broker-feedback').style.color = '#fca5a5';
+        $('multi-broker-feedback').textContent = addRes?.error || 'ไม่สามารถเพิ่มหน้าเทรดได้';
+      }
+    };
+  }
+
   if ($('btn-toolbar-trading')) {
     $('btn-toolbar-trading').onclick = async () => {
       // เช็คความพร้อม Python + MetaTrader5 + MT5 Terminal ทันทีเมื่อกดเข้าหน้าเทรด: ครบเข้าได้เลย ไม่ครบเปิด Popup ติดตั้งพร้อม Progress Bar (16 ธ.ค. 2026 ผู้ใช้สั่ง)

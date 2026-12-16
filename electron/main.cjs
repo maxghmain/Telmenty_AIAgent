@@ -4147,6 +4147,101 @@ ipcMain.handle('trading:exportBacktestReport', async (_event, payload = {}) => {
   return { ok: true, filePath: saveRes.filePath, format };
 });
 
+// Multi-Account / Multi-Broker Profile Manager (เก็บใน ~/.telmenty/trading-profiles.json ตาม RULE-19) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+const TRADING_PROFILES_FILE = path.join(os.homedir(), '.telmenty', 'trading-profiles.json');
+async function readTradingProfilesStore() {
+  const defaultStore = {
+    activeProfileId: 'default',
+    profiles: [{ id: 'default', name: 'บัญชีหลัก (Default)', brokerLabel: 'Global MT5', createdAt: Date.now() }]
+  };
+  try {
+    const raw = await fs.readFile(TRADING_PROFILES_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.profiles) && parsed.profiles.length > 0) {
+      return {
+        activeProfileId: String(parsed.activeProfileId || parsed.profiles[0].id),
+        profiles: parsed.profiles
+      };
+    }
+  } catch { /* ignore */ }
+  return defaultStore;
+}
+async function writeTradingProfilesStore(store) {
+  await fs.mkdir(path.dirname(TRADING_PROFILES_FILE), { recursive: true });
+  await fs.writeFile(TRADING_PROFILES_FILE, JSON.stringify(store, null, 2), 'utf8');
+}
+
+ipcMain.handle('trading:getProfiles', async () => {
+  const pub = cloudClient.getPublicState();
+  const store = await readTradingProfilesStore();
+  return {
+    ok: true,
+    activeProfileId: store.activeProfileId,
+    profiles: store.profiles,
+    canMultiBroker: Boolean(pub.canMultiBroker),
+    maxTradingAccounts: Math.max(1, Number(pub.maxTradingAccounts || 1))
+  };
+});
+
+ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '' } = {}) => {
+  const pub = cloudClient.getPublicState();
+  const canMulti = Boolean(pub.canMultiBroker);
+  const maxAcc = Math.max(1, Number(pub.maxTradingAccounts || 1));
+  if (!canMulti) {
+    return {
+      ok: false,
+      code: 'VIP_REQUIRED',
+      error: 'ฟังก์ชันนี้เป็นสิทธิ์การใช้งานสำหรับ VIP หรือผู้ที่ได้รับอนุญาตเท่านั้น กรุณาติดต่อ Admin'
+    };
+  }
+  const store = await readTradingProfilesStore();
+  if (store.profiles.length >= maxAcc) {
+    return {
+      ok: false,
+      code: 'QUOTA_EXCEEDED',
+      error: `คุณเปิดหน้าเทรดครบโควต้าสูงสุดแล้ว (${store.profiles.length}/${maxAcc} หน้า) กรุณาติดต่อ Admin เพื่อเพิ่มสิทธิ์`
+    };
+  }
+  const id = `prof_${crypto.randomUUID().slice(0, 8)}`;
+  const profile = {
+    id,
+    name: String(name || `บัญชีเทรด #${store.profiles.length + 1}`).trim().slice(0, 60),
+    brokerLabel: String(brokerLabel || 'Global MT5').trim().slice(0, 60),
+    createdAt: Date.now()
+  };
+  store.profiles.push(profile);
+  store.activeProfileId = id;
+  await writeTradingProfilesStore(store);
+  return {
+    ok: true,
+    profile,
+    activeProfileId: store.activeProfileId,
+    profiles: store.profiles,
+    canMultiBroker: canMulti,
+    maxTradingAccounts: maxAcc
+  };
+});
+
+ipcMain.handle('trading:switchProfile', async (_event, { profileId = 'default' } = {}) => {
+  const store = await readTradingProfilesStore();
+  const target = store.profiles.find((p) => p.id === profileId);
+  if (!target) return { ok: false, error: 'ไม่พบโปรไฟล์ที่เลือก' };
+  store.activeProfileId = target.id;
+  await writeTradingProfilesStore(store);
+  return { ok: true, activeProfileId: store.activeProfileId, profiles: store.profiles };
+});
+
+ipcMain.handle('trading:deleteProfile', async (_event, { profileId = '' } = {}) => {
+  if (!profileId || profileId === 'default') return { ok: false, error: 'ไม่สามารถลบบัญชีหลักได้' };
+  const store = await readTradingProfilesStore();
+  store.profiles = store.profiles.filter((p) => p.id !== profileId);
+  if (store.activeProfileId === profileId) {
+    store.activeProfileId = store.profiles[0]?.id || 'default';
+  }
+  await writeTradingProfilesStore(store);
+  return { ok: true, activeProfileId: store.activeProfileId, profiles: store.profiles };
+});
+
 ipcMain.handle('trading:checkMt5Prerequisites', async (_event, { forceRefresh = false } = {}) => {
   return await checkMt5Prerequisites({ forceRefresh: Boolean(forceRefresh) });
 });
@@ -4422,21 +4517,27 @@ app.whenReady().then(async () => {
     });
   }
 
-  // แยก Heartbeat (ทุก 60s ป้องกันชน Rate Limit) ออกจาก Local-AI Worker Poller (ทุก 8s) และ Auto-Resume เมื่อสิทธิ์กลับมา (9 ธ.ค. 2026)
+  // Heartbeat ทุก 20s ซิงค์ระยะเวลาการใช้งาน (telmentyExpiresAt) และสิทธิ์ VIP Multi-Broker จาก DB แบบเรียลไทม์ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const hbTimer = setInterval(async () => {
     const prevPub = cloudClient.getPublicState();
     if (!prevPub.hasToken) return;
     const hb = await cloudClient.refreshSessionHeartbeat().catch(() => null);
     if (hb?.ok) {
       const nextPub = cloudClient.getPublicState();
+      const metaChanged = prevPub.telmentyExpiresAt !== nextPub.telmentyExpiresAt
+        || prevPub.canMultiBroker !== nextPub.canMultiBroker
+        || prevPub.maxTradingAccounts !== nextPub.maxTradingAccounts
+        || prevPub.tradingUnlocked !== nextPub.tradingUnlocked;
       if (nextPub.tradingUnlocked && (!prevPub.tradingUnlocked || (tradingEngine?.ledger?.autoEnabled && !tradingEngine?.loopActive))) {
         syncEngineWithCloudAuth();
+      }
+      if (metaChanged) {
         for (const w of BrowserWindow.getAllWindows()) {
           if (!w.isDestroyed()) w.webContents.send('cloud:stateChanged', nextPub);
         }
       }
     }
-  }, 60_000);
+  }, 20_000);
   hbTimer.unref?.();
   appTimers.push(hbTimer);
 
