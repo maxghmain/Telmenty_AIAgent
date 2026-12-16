@@ -77,6 +77,25 @@ def _get_mt5_pids() -> set[int]:
     return pids
 
 
+def _start_hide_mt5_guard(duration_sec: float = 10.0, interval_sec: float = 0.15) -> None:
+    """เธรดเบื้องหลังคอยซ่อนหน้าต่าง MT5 (SW_HIDE) ระหว่างที่ mt5.initialize() กำลังบูต เพื่อไม่ให้ UI เด้งบนเครื่องใหม่ (16 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    if sys.platform != "win32":
+        return
+    try:
+        import threading
+
+        def _guard_loop() -> None:
+            deadline = time.monotonic() + max(1.0, float(duration_sec))
+            while time.monotonic() < deadline:
+                _hide_mt5_windows()
+                time.sleep(max(0.05, float(interval_sec)))
+
+        t = threading.Thread(target=_guard_loop, daemon=True)
+        t.start()
+    except Exception:
+        pass
+
+
 def _hide_mt5_windows() -> int:
     """บังคับซ่อนหน้าต่าง MetaTrader 5 (SW_HIDE = 0) ตาม PID และ Class เพื่อไม่ให้เด้งโชว์บนหน้าจอ (1 ธ.ค. อัปเกรด)"""
     if sys.platform != "win32":
@@ -412,10 +431,12 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             except Exception:
                 pass
         just_launched = False
-        if mt5_path and not _get_mt5_pids() and (has_credentials or action != "ping" or allow_launch):
+        # เปิด terminal64.exe บน Hidden Virtual Desktop ก่อนเสมอ เพื่อไม่ให้ mt5.initialize() แอบเปิด GUI บนหน้าจอหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if mt5_path and not _get_mt5_pids():
             _launch_mt5_on_hidden_desktop(mt5_path)
             just_launched = True
             _hide_mt5_windows()
+        _start_hide_mt5_guard(10.0, 0.15)
         initialized = False
         max_attempts = 4 if (just_launched or has_credentials) else 3
         if just_launched:
@@ -423,6 +444,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
         global _last_zombie_kill_ts
         for attempt in range(max_attempts):
             initialized = mt5.initialize(**init_kwargs)
+            _hide_mt5_windows()
             if initialized:
                 break
             last_err = mt5.last_error()

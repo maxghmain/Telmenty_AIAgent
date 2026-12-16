@@ -190,7 +190,9 @@ function suppressMt5WindowLoop(durationMs = 6000, intervalMs = 350) {
       }
       return;
     }
-    if (inFlight || mt5DaemonActive || mt5DaemonQueue.length > 0) return;
+    // ตรวจสถานะคิวจากทุกโปรไฟล์ใน mt5Daemons Map (แก้ ReferenceError ตัวแปรคิวเดิม — 16 ธ.ค. 2026)
+    const anyDaemonBusy = Array.from(mt5Daemons.values()).some((slot) => slot.active || slot.queue.length > 0);
+    if (inFlight || anyDaemonBusy) return;
     inFlight = true;
     runMt5BridgeCommand({ action: 'hide_mt5' }, 2500)
       .catch(() => {})

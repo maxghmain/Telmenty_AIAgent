@@ -8378,3 +8378,14 @@ test('Multi-Broker Switch ReferenceError Fix & Topbar 3-Language Switcher (v2.21
   assert.match(indexHtml, /id="btn-topbar-lang-ja"/, 'Topbar must include JP language button');
   assert.match(appJs, /btn-topbar-lang-th.*switchLanguage\('th'\)/, 'Topbar TH button must call switchLanguage');
 });
+
+test('Silent Background MT5 Launch & Window Suppressor ReferenceError Fix (v2.215.0)', () => {
+  const bridgeCjs = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.cjs'), 'utf8');
+  const bridgePy = fs.readFileSync(path.join(ROOT, 'electron', 'mt5Bridge.py'), 'utf8');
+
+  assert.doesNotMatch(bridgeCjs, /\bmt5DaemonActive\b/, 'Must not reference removed mt5DaemonActive');
+  assert.doesNotMatch(bridgeCjs, /\bmt5DaemonQueue\b/, 'Must not reference removed mt5DaemonQueue');
+  assert.match(bridgeCjs, /Array\.from\(mt5Daemons\.values\(\)\)\.some/, 'suppressMt5WindowLoop must check mt5Daemons map');
+  assert.match(bridgePy, /def _start_hide_mt5_guard\(/, 'mt5Bridge.py must define background hide guard thread');
+  assert.match(bridgePy, /_start_hide_mt5_guard\(10\.0, 0\.15\)/, 'mt5Bridge.py must start hide guard before mt5.initialize');
+});
