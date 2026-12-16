@@ -3489,24 +3489,13 @@ async function ensureIsolatedProfileMt5Path(profileId, brokerId = 'global') {
       if (inst?.ok && inst.terminalPath) brokerExe = inst.terminalPath;
     }
     if (brokerExe && fsSync.existsSync(brokerExe)) {
-      const mt5Dir = path.dirname(own);
-      const srcDir = path.dirname(brokerExe);
-      try {
-        await fs.mkdir(mt5Dir, { recursive: true });
-        await fs.copyFile(brokerExe, own).catch(() => {});
-        const entries = await fs.readdir(srcDir, { withFileTypes: true }).catch(() => []);
-        for (const ent of entries) {
-          if (!ent.isFile() || !/\.(dll|dat|ico)$/i.test(ent.name)) continue;
-          await fs.copyFile(path.join(srcDir, ent.name), path.join(mt5Dir, ent.name)).catch(() => {});
-        }
-        const srcCfg = path.join(srcDir, 'Config');
-        if (fsSync.existsSync(srcCfg)) {
-          await fs.cp(srcCfg, path.join(mt5Dir, 'Config'), { recursive: true, force: false }).catch(() => {});
-        }
-        if (fsSync.existsSync(own)) return own;
-      } catch {
-        // fallback below
-      }
+      const prov = await mt5Profile.provisionProfileMt5({
+        home: os.homedir(),
+        profileId: pid,
+        sourceExe: brokerExe,
+        replace: false
+      });
+      if (prov.ok && fsSync.existsSync(own)) return own;
     }
   }
   const res = await provisionMt5ForProfile(pid);
@@ -4098,6 +4087,25 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   const pid = activeTradingProfileId;
   const vaultFile = getMt5VaultFile(pid);
   const existing = await readMt5VaultRaw(pid);
+  const cleanServer = String(server || '').trim();
+  // Auto-Heal หน้าเสริม: หากผู้ใช้กรอก Server (เช่น XMGlobal-MT5 10) ให้ตรวจและสับเปลี่ยนไฟล์ MT5 + Config/servers.dat ของโบรกเกอร์นั้นเข้ามาให้ตรงกันอัตโนมัติ (แก้กรณีหน้าเดิมเคยได้ FBS มาแทน XM) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  if (pid !== 'default' && cleanServer) {
+    let matchedBrokerExe = findBrokerMt5TerminalPath(cleanServer);
+    if (!matchedBrokerExe) {
+      const inst = await downloadAndInstallBrokerMt5(cleanServer).catch(() => null);
+      if (inst?.ok && inst.terminalPath) matchedBrokerExe = inst.terminalPath;
+    }
+    if (matchedBrokerExe && fsSync.existsSync(matchedBrokerExe)) {
+      try { stopMt5Daemon('MT5_BROKER_HEAL', { profileId: pid }); } catch { /* ignore */ }
+      await new Promise((r) => setTimeout(r, 400));
+      await mt5Profile.provisionProfileMt5({
+        home: os.homedir(),
+        profileId: pid,
+        sourceExe: matchedBrokerExe,
+        replace: true
+      }).catch(() => {});
+    }
+  }
   // Path ของแต่ละหน้าห้ามชนกัน: หน้าเสริมได้ Path ในโฟลเดอร์ตัวเอง (เลือกไฟล์โบรกเกอร์ = copy เข้ามา) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   const resolved = await mt5Profile.resolvePathForSave({
     home: os.homedir(),
@@ -4109,7 +4117,7 @@ ipcMain.handle('trading:saveMt5Config', async (_event, { path: mt5Path = '', log
   const next = {
     path: resolved.path,
     login: String(login || '').trim(),
-    server: String(server || '').trim(),
+    server: cleanServer,
     autoLaunch: Boolean(autoLaunch)
   };
   if (password) {

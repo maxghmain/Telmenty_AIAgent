@@ -1202,12 +1202,53 @@ async function downloadAndInstallExnessMt5(downloadDir = path.join(os.homedir(),
 }
 
 /**
- * ค้นหา terminal64.exe ของ Broker ที่ระบุบนเครื่อง (เช่น XM Global, Exness, FBS) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * จับคู่ชื่อ Broker / Server / Label (เช่น "XM Global MT5 (Installed)", "XMGlobal-MT5 10", "xm")
+ * เข้ากับ BROKER_MT5_CATALOG เพื่อป้องกันการ Fallback ผิดไปหยิบโบรกเกอร์อื่นเช่น FBS (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function resolveBrokerCatalogEntry(brokerIdOrLabel = '') {
+  const raw = String(brokerIdOrLabel || '').trim().toLowerCase();
+  if (!raw || raw === 'global' || raw === 'global mt5') return BROKER_MT5_CATALOG.global;
+  if (BROKER_MT5_CATALOG[raw]) return BROKER_MT5_CATALOG[raw];
+  const compact = raw.replace(/[^a-z0-9]/g, '');
+  if (BROKER_MT5_CATALOG[compact]) return BROKER_MT5_CATALOG[compact];
+  for (const entry of Object.values(BROKER_MT5_CATALOG)) {
+    if (entry.id === 'global') continue;
+    const idClean = entry.id.toLowerCase();
+    if (compact.startsWith(idClean) || raw.includes(idClean)) return entry;
+    const kws = Array.isArray(entry.folderKeywords) ? entry.folderKeywords : [];
+    for (const kw of kws) {
+      const kwClean = kw.toLowerCase().trim();
+      if (!kwClean || kwClean === 'metatrader 5' || kwClean === 'mt5') continue;
+      if (raw.includes(kwClean) || compact.includes(kwClean.replace(/[^a-z0-9]/g, ''))) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * ค้นหา terminal64.exe ของ Broker ที่ระบุบนเครื่อง (เช่น XM Global, Exness, FBS)
+ * ห้าม Fallback ไปหยิบโบรกเกอร์อื่นแบบสุ่มเมื่อชื่อไม่ตรง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
 function findBrokerMt5TerminalPath(brokerId = 'global') {
-  const key = String(brokerId || 'global').trim().toLowerCase();
-  const entry = BROKER_MT5_CATALOG[key] || BROKER_MT5_CATALOG.global;
-  const keywords = Array.isArray(entry.folderKeywords) ? entry.folderKeywords : [];
+  const raw = String(brokerId || 'global').trim().toLowerCase();
+  const entry = resolveBrokerCatalogEntry(raw);
+  const isGenericGlobal = raw === 'global' || raw === 'global mt5' || raw === '' || entry?.id === 'global';
+  let keywords = [];
+  if (entry && entry.id !== 'global') {
+    keywords = Array.isArray(entry.folderKeywords) ? entry.folderKeywords : [entry.id];
+  } else if (!isGenericGlobal) {
+    // สกัดคำสำคัญจากชื่อ Broker/Server ที่ผู้ใช้พิมพ์ (เช่น "XMGlobal-MT5 10" -> ["xmglobal", "xm"])
+    const stopWords = new Set(['mt5', 'metatrader', 'global', 'installed', 'official', 'other', 'brokers', 'demo', 'live', 'real', 'trial', 'server', 'markets', 'group', 'limited', 'ltd', 'inc']);
+    keywords = raw
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2 && !stopWords.has(t));
+  } else {
+    keywords = ['metatrader 5', 'mt5'];
+  }
+  if (keywords.length === 0) return '';
+
   const roots = [
     process.env.ProgramFiles || 'C:\\Program Files',
     process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
@@ -1221,7 +1262,12 @@ function findBrokerMt5TerminalPath(brokerId = 'global') {
       for (const d of dirs) {
         if (!d.isDirectory()) continue;
         const lower = d.name.toLowerCase();
-        if (keywords.length > 0 && !keywords.some((kw) => lower.includes(kw))) continue;
+        if (isGenericGlobal) {
+          // สำหรับ Global MT5 ให้เลือกโฟลเดอร์กลาง "MetaTrader 5" ก่อน ไม่หยิบโฟลเดอร์เฉพาะโบรกเกอร์อื่น
+          if (lower !== 'metatrader 5') continue;
+        } else if (!keywords.some((kw) => lower.includes(kw))) {
+          continue;
+        }
         const candidate = path.join(root, d.name, 'terminal64.exe');
         if (fs.existsSync(candidate)) return candidate;
       }
@@ -1236,9 +1282,8 @@ function findBrokerMt5TerminalPath(brokerId = 'global') {
  * ดาวน์โหลดและติดตั้งตัว MT5 Official ของ Broker ที่เลือกแบบอัตโนมัติ (/auto) (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
  */
 async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = path.join(os.homedir(), '.telmenty', 'trading', 'installers')) {
-  const key = String(brokerId || 'global').trim().toLowerCase();
-  const entry = BROKER_MT5_CATALOG[key] || BROKER_MT5_CATALOG.global;
-  const existing = findBrokerMt5TerminalPath(key);
+  const entry = resolveBrokerCatalogEntry(brokerId) || BROKER_MT5_CATALOG.global;
+  const existing = findBrokerMt5TerminalPath(brokerId);
   if (existing) {
     return { ok: true, alreadyInstalled: true, terminalPath: existing, broker: entry };
   }
@@ -1261,7 +1306,7 @@ async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = pa
     const deadline = Date.now() + 75_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 2500));
-      const found = findBrokerMt5TerminalPath(key);
+      const found = findBrokerMt5TerminalPath(brokerId);
       if (found) {
         return { ok: true, installed: true, terminalPath: found, broker: entry };
       }
