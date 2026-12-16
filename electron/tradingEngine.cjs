@@ -5643,6 +5643,19 @@ class AutoTradingEngine {
 
   async refreshMt5Health({ allowLaunch = true } = {}) {
     const auth = await this.getMt5Auth().catch(() => ({}));
+    // โปรไฟล์เสริมที่ยังไม่ได้กรอก Login/Password ต้องเป็น Offline เสมอ ห้ามไปเกาะสถานะ Online ของหน้าหลัก (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (auth?.profileId && auth.profileId !== 'default' && !String(auth.login || '').trim()) {
+      this.ledger.mt5Status = {
+        ok: false,
+        connected: false,
+        balance: 0,
+        equity: 0,
+        error: 'ยังไม่ได้ตั้งค่าบัญชี MT5 (กรุณากรอก Login / Password / Server แล้วกด Save & Connect)',
+        checkedAt: new Date().toISOString()
+      };
+      this.onStateUpdate(this.getState());
+      return this.ledger.mt5Status;
+    }
     const effectiveLaunch = Boolean(allowLaunch && auth?.autoLaunch !== false);
     const res = await checkMt5Status(auth, { allowLaunch: effectiveLaunch });
     this.ledger.mt5Status = { ...res, checkedAt: new Date().toISOString() };
@@ -7288,6 +7301,16 @@ class AutoTradingEngine {
         } else {
           // ถ้าขาดการเชื่อมต่อ ให้ลอง Auto-Recover แบบมี Cooldown 30 วินาที เพื่อให้ AI Agent ทำงานต่อเนื่องได้เอง (3 ธ.ค. อัปเกรดความต่อเนื่อง)
           const nowMs = Date.now();
+        if (mt5Auth?.profileId && mt5Auth.profileId !== 'default' && !String(mt5Auth.login || '').trim()) {
+          this.ledger.mt5Status = {
+            ok: false,
+            connected: false,
+            balance: 0,
+            equity: 0,
+            error: 'ยังไม่ได้ตั้งค่าบัญชี MT5 (กรุณากรอก Login / Password / Server แล้วกด Save & Connect)',
+            checkedAt: new Date().toISOString()
+          };
+        } else {
           const canRecover = mt5Auth?.autoLaunch !== false && (nowMs - (this.lastMt5AutoRecoverAt || 0)) >= 30_000;
           if (canRecover) this.lastMt5AutoRecoverAt = nowMs;
           const healthRes = await checkMt5Status(mt5Auth, { allowLaunch: canRecover }).catch(() => null);
@@ -7300,6 +7323,7 @@ class AutoTradingEngine {
             liveMt5Positions = posRes.positions;
             mt5PositionsSynced = true;
           }
+        }
         }
       }
 

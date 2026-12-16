@@ -3449,6 +3449,41 @@ async function readMt5VaultRaw(profileId = activeTradingProfileId) {
   }
 }
 
+/**
+ * สร้างโฟลเดอร์ MT5 แยกอัตโนมัติสำหรับโปรไฟล์เสริมใต้ ~/.telmenty/trading/profiles/<profileId>/mt5/ (RULE-19)
+ * คัดลอก terminal64.exe และไฟล์ runtime ที่จำเป็นจาก MT5 ต้นทางในเครื่อง เพื่อให้เทรดหลาย Broker พร้อมกันได้โดยไม่ต้องเลือกโฟลเดอร์เอง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+async function ensureIsolatedProfileMt5Path(profileId) {
+  const pid = normalizeProfileId(profileId);
+  if (pid === 'default') return findMt5TerminalPath();
+  const mt5Dir = path.join(getProfileDataDir(pid), 'mt5');
+  const targetExe = path.join(mt5Dir, 'terminal64.exe');
+  try {
+    await fs.mkdir(mt5Dir, { recursive: true });
+    const existsTarget = await fs.access(targetExe).then(() => true).catch(() => false);
+    if (!existsTarget) {
+      const srcExe = findMt5TerminalPath();
+      if (srcExe) {
+        const srcDir = path.dirname(srcExe);
+        await fs.copyFile(srcExe, targetExe).catch(() => {});
+        const entries = await fs.readdir(srcDir, { withFileTypes: true }).catch(() => []);
+        for (const ent of entries) {
+          if (!ent.isFile()) continue;
+          if (!/\.(dll|dat|ico)$/i.test(ent.name)) continue;
+          const dst = path.join(mt5Dir, ent.name);
+          const dstExists = await fs.access(dst).then(() => true).catch(() => false);
+          if (!dstExists) {
+            await fs.copyFile(path.join(srcDir, ent.name), dst).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore copy errors and still return isolated path
+  }
+  return targetExe;
+}
+
 async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
   const pid = normalizeProfileId(profileId);
   const vault = await readMt5VaultRaw(pid);
@@ -3469,9 +3504,12 @@ async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
   } else if (vault.plainPassword) {
     password = vault.plainPassword;
   }
+  const resolvedPath = pid === 'default'
+    ? (vault.path || findMt5TerminalPath())
+    : (vault.path || await ensureIsolatedProfileMt5Path(pid));
   return {
     profileId: pid,
-    path: vault.path || findMt5TerminalPath(),
+    path: resolvedPath,
     login: vault.login || '',
     password,
     passwordDecryptFailed,
@@ -4295,9 +4333,18 @@ ipcMain.handle('trading:addProfile', async (_event, { name = '', brokerLabel = '
   activeTradingProfileId = id;
   await writeTradingProfilesStore(store);
   // สร้าง Engine แยกสำหรับโปรไฟล์ใหม่โดยไม่หยุดโปรไฟล์เดิมที่กำลังเทรดอยู่เบื้องหลัง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // สร้างโฟลเดอร์ MT5 แยกอัตโนมัติให้โปรไฟล์ใหม่และบันทึก path ลง mt5-vault.json ทันที (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const isolatedMt5Path = await ensureIsolatedProfileMt5Path(id);
+  await writeMt5VaultRaw({
+    path: isolatedMt5Path,
+    login: '',
+    server: '',
+    encryptedPassword: '',
+    autoLaunch: true
+  }, id).catch(() => {});
   const newEng = ensureTradingEngine(id);
   await newEng.init().catch((err) => logAppError('trading:addProfileInit', err));
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (activeTradingProfileId === id && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('trading:stateUpdated', { ...newEng.getState(), profileId: id });
   }
   return {

@@ -8400,3 +8400,12 @@ test('Multi-Broker Realtime Poll, scheduleTradingRender Fix, Local-Quant AI Fall
   assert.match(appJs, /input-multi-broker-name.*placeholder/, 'applyLanguage must translate Multi-Broker input placeholders');
   assert.match(engineCjs, /modelUsed:\s*'Local-Quant'/, 'tradingEngine must provide Local-Quant AI fallback instead of sticking at 90s');
 });
+
+test('Auto-Isolated MT5 Profile Folder & Unconfigured Profile Offline Guard (v2.217.0)', () => {
+  const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
+  const engineCjs = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
+
+  assert.match(mainCjs, /async function ensureIsolatedProfileMt5Path\(profileId\)/, 'main.cjs must auto-provision isolated MT5 folder per profile');
+  assert.match(mainCjs, /const isolatedMt5Path = await ensureIsolatedProfileMt5Path\(id\)/, 'trading:addProfile must save isolated MT5 path automatically');
+  assert.match(engineCjs, /auth\?\.profileId && auth\.profileId !== 'default' && !String\(auth\.login \|\| ''\)\.trim\(\)/, 'Unconfigured extra profile must remain Offline until login is set');
+});
