@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Hub Trader (electron/hubTrader.cjs) — v2.250.0
+ * Hub Trader (electron/hubTrader.cjs) — v2.250.1
  * ============================================================================
  * บริบททางธุรกิจ:
  *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
@@ -475,7 +475,8 @@ function createHubTrader({
   }
 
   async function closeEverything(id) {
-    engineFor(id).stopLoop();
+    // รอรอบสแกนที่ค้างจบก่อน ไม่เช่นนั้นบอทอาจเปิดไม้ใหม่ตามหลังการปิดทุกไม้ (17 ธ.ค. 2026 แก้จากรีวิว)
+    await stopEngine(id);
     const auth = await getMt5Auth(profileIdForSession(id));
     const before = await bridge.snapshot(auth);
     if (!before?.ok) throw new Error(before?.error || 'ติดต่อ MT5 ไม่ได้');
@@ -588,8 +589,9 @@ function createHubTrader({
           enqueue(id, async () => {
             try {
               await refreshSnapshot(id);
-              // บอทหยุดอยู่แต่ยังมีไม้ของบอทวางรอ (เช่น ยกเลิกรอบก่อนไม่สำเร็จ) เก็บให้หมด
-              if (eng.initialized && !eng.getState().isRunning && s.snapshot.connected) {
+              // บอทถูกสั่งหยุดแต่ยังมีไม้ของบอทวางรอ (เช่น ยกเลิกรอบก่อนไม่สำเร็จ) เก็บให้หมด
+              // ดู autoEnabled ไม่ใช่ isRunning: ตอนเพิ่งรีสตาร์ทหรือพักรอ Token บอทยังไม่วิ่ง แต่ไม้สวนของมันต้องอยู่ (17 ธ.ค. 2026 แก้จากรีวิว)
+              if (eng.initialized && eng.ledger?.autoEnabled === false && s.snapshot.connected) {
                 await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
               }
               report(id, 'READY');
@@ -721,7 +723,15 @@ function createHubTrader({
     timer = null;
     for (const [id, s] of runtime) {
       // preserveAutoEnabled: เปิดโหมดอีกครั้งแล้วบอทของ User ที่เปิดค้างไว้จะทำต่อ
-      s.engine?.stopLoop({ preserveAutoEnabled: true });
+      const eng = s.engine;
+      eng?.stopLoop({ preserveAutoEnabled: true });
+      // ปิดโหมดแล้วไม่มีใครดูแลไม้ที่บอทวางรอไว้ จึงยกเลิกก่อน เปิดโหมดใหม่บอทจะวางให้เอง (17 ธ.ค. 2026 แก้จากรีวิว)
+      if (cfg.sessions[id]?.ready) {
+        await enqueue(id, async () => {
+          for (let i = 0; eng?.scanning && i < 50; i += 1) await new Promise((r) => setTimeout(r, 200));
+          await cancelBotPending(id);
+        });
+      }
       s.engine = null;
       stopDaemon(profileIdForSession(id));
     }

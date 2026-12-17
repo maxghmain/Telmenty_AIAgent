@@ -601,6 +601,9 @@ def _hub_account_error(mt5: Any, payload: Dict[str, Any]) -> Optional[Dict[str, 
     mode = int(getattr(acc, "trade_mode", -1))
     if mode == 0 or (mode == 2 and payload.get("hubAllowReal") is True):
         return None
+    # ถอนสิทธิ์บัญชีจริงแล้วยังต้องดูไม้ ปิดไม้ และยกเลิกไม้ที่วางรอได้ ห้ามเฉพาะการเปิด/วางใหม่ (17 ธ.ค. 2026 แก้จากรีวิว)
+    if mode == 2 and str(payload.get("action", "")) in ("order_manager_snapshot", "positions_get", "cancel_pending_order", "close_position"):
+        return None
     return {"ok": False, "code": "HUB_DEMO_ONLY", "error": "บัญชีนี้ไม่ใช่ Demo และยังไม่ได้รับสิทธิ์เทรดบัญชีเงินจริง กรุณาติดต่อ Admin"}
 
 

@@ -31,7 +31,7 @@ async function browserEncrypt(spkiB64, userId, cred) {
 
 function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-test-'));
-  const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [] };
+  const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [], engines: [] };
   let response = { ok: true, sessions: [], commands: [] };
   const live = { ok: true, balance: 1000, equity: 1000, currency: 'USD', positions: [], pendingOrders: [], ...snapshot };
   const hub = createHubTrader({
@@ -62,17 +62,20 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
     },
     createEngine: () => {
       const st = { isRunning: false, enabledMarkets: [], minLot: 0.01, maxLot: 0.01, mt5Status: health };
-      return {
+      const eng = {
         initialized: false,
+        ledger: { autoEnabled: true },
         async ensureInitialized() { this.initialized = true; },
         getState: () => st,
         async setStrategyConfig({ minLot, maxLot }) { st.minLot = minLot; st.maxLot = maxLot; },
         async setEnabledMarkets(m) { st.enabledMarkets = m; },
         async setExecutionMode() {},
         async refreshMt5Health() { return health; },
-        startLoop() { st.isRunning = true; calls.started += 1; },
-        stopLoop() { st.isRunning = false; calls.stopped += 1; }
+        startLoop() { st.isRunning = true; this.ledger.autoEnabled = true; calls.started += 1; },
+        stopLoop({ preserveAutoEnabled = false } = {}) { st.isRunning = false; if (!preserveAutoEnabled) this.ledger.autoEnabled = false; calls.stopped += 1; }
       };
+      calls.engines.push(eng);
+      return eng;
     },
     getMt5Auth: async (pid) => ({ profileId: pid }),
     bridge: {
@@ -530,4 +533,73 @@ print(json.dumps([
 `;
   const out = execFileSync(py.cmd, [...py.prefixArgs, '-B', '-c', script, path.resolve('electron')], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(out.trim()), ['HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'OK', 'HUB_DEMO_ONLY', 'OK', 0.01, 0.1, 'HUB_LOT_CAP']);
+});
+
+// v2.250.1 รีวิวซ้ำ: จังหวะรีสตาร์ท, ปิดทุกไม้ระหว่างสแกน, ปิดโหมด Hub (17 ธ.ค. 2026 ผู้ใช้สั่งทบทวนตามกฎ)
+const nextSnapshotRound = async (s, t) => {
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  await s.step({});
+  await new Promise((r) => setTimeout(r, 5100));
+  await s.step({ sessions: [{ ...(await s.remote('READY')), credEnc: '' }] });
+};
+
+test('a bot that is about to resume, or paused for a moment, keeps its pending orders', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  const eng = s.calls.engines.at(-1);
+  eng.startLoop();
+  eng.stopLoop({ preserveAutoEnabled: true });
+  s.live.pendingOrders = pending();
+  await nextSnapshotRound(s, t);
+  assert.deepEqual(s.calls.cancelled, []);
+});
+
+test('a bot the user stopped has any leftover pending order cleaned up later', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  s.live.pendingOrders = pending();
+  await nextSnapshotRound(s, t);
+  assert.deepEqual(s.calls.cancelled, [21]);
+});
+
+test('close all waits for a scan that is still running, so the trade it opens is closed too', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  const eng = s.calls.engines.at(-1);
+  eng.startLoop();
+  eng.scanning = true;
+  setTimeout(() => { s.live.positions.push({ ticket: 99 }); eng.scanning = false; }, 500);
+  await s.step({ commands: [command('c', 'CLOSE_ALL')] });
+  assert.deepEqual(s.calls.closed, [99]);
+});
+
+test('turning hub mode off cancels the bot pending orders of its users', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  s.calls.engines.at(-1).startLoop();
+  s.live.pendingOrders = pending();
+  await s.hub.setEnabled(false);
+  assert.deepEqual(s.calls.cancelled, [21]);
+});
+
+test('bridge guard: without the real-account permission, closing and cancelling still work', (t) => {
+  const { resolvePythonExecutable } = require('../electron/mt5Bridge.cjs');
+  const py = resolvePythonExecutable();
+  if (!py) return t.skip('no python');
+  const script = `
+import json, os, sys, tempfile, types
+sys.path.insert(0, sys.argv[1])
+import mt5Bridge as b
+p = os.path.join(tempfile.mkdtemp(), 'terminal64.exe')
+fake = types.SimpleNamespace(
+    terminal_info=lambda: types.SimpleNamespace(path=os.path.dirname(p)),
+    account_info=lambda: types.SimpleNamespace(login=123, trade_mode=2))
+def run(action, login='123'):
+    e = b._hub_account_error(fake, {'path': p, 'login': login, 'action': action})
+    return e['code'] if e else 'OK'
+print(json.dumps([run(a) for a in ['cancel_pending_order', 'close_position', 'order_manager_snapshot', 'order_send', 'send_pending_order', 'modify_pending_order', 'ping']] + [run('close_position', '999')]))
+`;
+  const out = execFileSync(py.cmd, [...py.prefixArgs, '-B', '-c', script, path.resolve('electron')], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out.trim()), ['OK', 'OK', 'OK', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_WRONG_ACCOUNT']);
 });
