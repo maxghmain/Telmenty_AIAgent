@@ -7365,10 +7365,6 @@ class AutoTradingEngine {
       timer.unref?.();
     });
     const call = Promise.resolve().then(() => this.askAiAnalyst({ name: marketId, ...snapshot, marketId }, {
-      balance: Number(this.ledger.mt5Status?.balance) || Number(this.ledger.balanceUsd || 0),
-      currency: this.ledger.mt5Status?.currency || this.ledger.accountCurrency || 'USD',
-      openPositionsCount: (this.ledger.openPositions || []).length,
-      sameMarketCount: (this.ledger.openPositions || []).filter((p) => p.marketId === marketId).length,
       aiMemorySummary: this.getAiMemorySummary(marketId)
     }));
     return Promise.race([call, timeout]).then((res) => {

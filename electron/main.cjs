@@ -3561,7 +3561,7 @@ async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
 }
 
 async function askTradingAiAnalyst(analysis, accountInfo = {}) {
-  // ส่งข้อมูลตลาด ข่าววันนี้ โซนเวลา วันก่อน จิตวิทยา และ Balance ให้ AI คิดวิเคราะห์เหมือนเทรดเดอร์มืออาชีพ (1 ธ.ค. ผู้ใช้สั่ง)
+  // ส่งเฉพาะข้อมูลตลาดให้ AI ห้ามใส่ Balance หรือจำนวนไม้ เพราะคำตอบถูกแชร์ให้ผู้ใช้คนอื่นผ่าน Cache กลาง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-5, RULE-17]
   const cloudState = cloudClient.getPublicState();
   const entries = await readKeyVault().catch(() => []);
   const now = Date.now();
@@ -3576,12 +3576,9 @@ async function askTradingAiAnalyst(analysis, accountInfo = {}) {
   }
 
   const sc = analysis.sessionContext || {};
-  const balText = accountInfo?.balance ? `${accountInfo.balance} ${accountInfo.currency || 'USD'}` : 'ไม่ระบุ';
-  const openCnt = Number(accountInfo?.openPositionsCount || 0);
-  const sameCnt = Number(accountInfo?.sameMarketCount || 0);
   const prompt = [
     `สมมติคุณเป็นเทรดเดอร์มืออาชีพที่นั่งเฝ้าหน้าจอ ${analysis.name} (${analysis.marketId}) อยู่ตอนนี้ ลองถามตัวเองและวิเคราะห์แบบคนเทรดจริงๆ:`,
-    `1. ตอนนี้ราคาอยู่ที่ ${analysis.price} (อยู่โซน ${analysis.zoneStatus} | แนวรับ ${analysis.supportLevel} / แนวต้าน ${analysis.resistanceLevel}) — ราคานี้คุ้มเสี่ยงไหมสำหรับพอร์ต Balance ${balText} (ตอนนี้เปิดค้างอยู่ ${openCnt} ไม้, คู่นี้ ${sameCnt} ไม้)?`,
+    `1. ตอนนี้ราคาอยู่ที่ ${analysis.price} (อยู่โซน ${analysis.zoneStatus} | แนวรับ ${analysis.supportLevel} / แนวต้าน ${analysis.resistanceLevel}) — ราคานี้คุ้มเสี่ยงไหม?`,
     `2. ตอนนี้เป็นโซนเวลาตลาดไหน: ${sc.sessionName || '-'} (${sc.marketRegion || '-'}, เวลาไทย ${sc.ictHour || '-'}) — ${sc.sessionTrait || ''}`,
     `3. เมื่อวานช่วงเวลาเดียวกันนี้ตลาดวิ่งยังไง: ${sc.yesterdaySummary || '-'} — วันนี้มีโอกาสซ้ำรอยหรือกลับทางหลอกกิน Stop?`,
     `4. ข่าววันนี้มีอะไรบ้าง: ${(analysis.headlines || []).join(' | ') || 'ยังไม่มีข่าวใหญ่'} — ข่าวนี้ทำให้คนส่วนใหญ่ในตลาดกำลังกลัว (Panic) หรือโลภ (FOMO)?`,
