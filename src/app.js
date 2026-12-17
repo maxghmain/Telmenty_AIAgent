@@ -2326,7 +2326,24 @@ let tradingRenderRaf = null;
 let pendingTradingState = null;
 let lastTradingRenderSig = '';
 let isUserScrollingTrading = false;
+// ระหว่างกดเมาส์ค้างบนหน้าเทรดห้ามวาดใหม่ ไม่งั้นปุ่มถูกแทนที่ก่อนปล่อยเมาส์และคลิกหาย (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+let isUserPressingTrading = false;
+document.addEventListener('pointerdown', (ev) => {
+  if (ev.target?.closest?.('#trading-positions-list, #trading-market-toggles')) isUserPressingTrading = true;
+}, true);
+function releaseTradingPress() {
+  if (!isUserPressingTrading) return;
+  // รอให้ event click ทำงานก่อน แล้วค่อยวาด State ล่าสุดที่ค้างไว้
+  setTimeout(() => {
+    isUserPressingTrading = false;
+    if (pendingTradingState) scheduleTradingRender(pendingTradingState);
+  }, 0);
+}
+document.addEventListener('pointerup', releaseTradingPress, true);
+document.addEventListener('pointercancel', releaseTradingPress, true);
+window.addEventListener('blur', releaseTradingPress);
 let tradingScrollResumeTimer = null;
+const closingPositionIds = new Set();
 
 function markTradingScrolling() {
   isUserScrollingTrading = true;
@@ -2383,11 +2400,11 @@ function scheduleTradingRender(state) {
     statusBadge.className = `badge ${state.isRunning ? 'badge-ok' : 'badge-warn'}`;
   }
   pendingTradingState = state;
-  if (isUserScrollingTrading) return;
+  if (isUserScrollingTrading || isUserPressingTrading) return;
   if (tradingRenderRaf) return;
   tradingRenderRaf = requestAnimationFrame(() => {
     tradingRenderRaf = null;
-    if (isUserScrollingTrading) return;
+    if (isUserScrollingTrading || isUserPressingTrading) return;
     const target = pendingTradingState;
     pendingTradingState = null;
     if (target) renderTradingMonitor(target);
@@ -2783,14 +2800,29 @@ function renderTradingMonitor(state) {
             <div class="trading-ledger-row">
               <span>${modeBadge} <strong>${escapeHtml(p.marketId)}</strong> ${escapeHtml(p.side)} @ ${p.entryPrice} (SL ${p.stopLoss} / TP ${p.takeProfit})</span>
               <span style="color:${upnl >= 0 ? '#34d399' : '#f87171'}">${upnl >= 0 ? '+' : ''}${fmtMoney(upnl)}</span>
-              <button type="button" class="icon-btn btn-xs btn-close-pos" data-pos-id="${escapeHtml(p.id)}" data-tip="ปิดออเดอร์นี้ทันที">✕</button>
+              <button type="button" class="icon-btn btn-xs btn-close-pos" data-pos-id="${escapeHtml(p.id)}" data-tip="${closingPositionIds.has(p.id) ? 'กำลังปิด...' : 'ปิดออเดอร์นี้ทันที'}" ${closingPositionIds.has(p.id) ? 'disabled' : ''}>${closingPositionIds.has(p.id) ? '⏳' : '✕'}</button>
             </div>
           `;
         }).join('');
     posList.querySelectorAll('.btn-close-pos').forEach((btn) => {
       btn.onclick = async () => {
-        const res = await api.closeTradingPosition?.({ positionId: btn.dataset.posId });
-        if (res?.state) renderTradingMonitor(res.state);
+        const posId = btn.dataset.posId;
+        if (closingPositionIds.has(posId)) return;
+        closingPositionIds.add(posId);
+        btn.disabled = true;
+        btn.textContent = '⏳';
+        let res = null;
+        try {
+          res = await api.closeTradingPosition?.({ positionId: posId });
+        } catch (err) {
+          res = { ok: false, error: err?.message };
+        } finally {
+          closingPositionIds.delete(posId);
+        }
+        if (res?.ok) showToast(currentLang === 'th' ? 'ปิดออเดอร์แล้ว' : (currentLang === 'ja' ? '注文を決済しました' : 'Order closed'));
+        else showToast(res?.error || (currentLang === 'th' ? 'ปิดออเดอร์ไม่สำเร็จ' : (currentLang === 'ja' ? '決済できませんでした' : 'Could not close the order')));
+        lastTradingRenderSig = ''; // ปุ่มต้องกลับจาก ⏳ แม้รายการไม้ไม่เปลี่ยน
+        renderTradingMonitor(res?.state || latestTradingState);
       };
     });
   }

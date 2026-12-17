@@ -543,6 +543,44 @@ def _resolve_exness_symbol(mt5: Any, base_symbol: str, is_cent: bool = False) ->
     return _resolve_broker_symbol(mt5, base_symbol, is_cent=is_cent)
 
 
+def _pending_order_row(o: Any) -> Dict[str, Any]:
+    """Pending Order 1 รายการ — ต้องมี orderType และ magic เพราะ Engine ใช้หา Stop Order ของบอทเพื่อยกเลิก (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    kind = {2: "BUY_LIMIT", 3: "SELL_LIMIT", 4: "BUY_STOP", 5: "SELL_STOP", 6: "BUY_STOP_LIMIT", 7: "SELL_STOP_LIMIT"}
+    return {
+        "ticket": int(o.ticket),
+        "symbol": str(o.symbol),
+        "type": int(o.type),
+        "orderType": kind.get(int(o.type), ""),
+        "volume": float(o.volume_current),
+        "priceOpen": float(o.price_open),
+        "sl": float(o.sl),
+        "tp": float(o.tp),
+        "magic": int(getattr(o, "magic", 0) or 0),
+    }
+
+
+def _send_close_order(mt5: Any, pos: Any, ticket: int, close_price: float) -> Any:
+    """ปิดไม้ด้วย Filling Mode ที่โบรกเกอร์รองรับ ลองแบบถัดไปเฉพาะเมื่อตอบ 10030 เหมือนตอนเปิดไม้ (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    res = None
+    for fm in _get_supported_filling_modes(mt5, mt5.symbol_info(pos.symbol)):
+        res = mt5.order_send({
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": pos.symbol,
+            "volume": float(pos.volume),
+            "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
+            "position": ticket,
+            "price": close_price,
+            "deviation": 30,
+            "magic": 20261130,
+            "comment": "TelmentyAI_Close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": fm,
+        })
+        if getattr(res, "retcode", None) != 10030:
+            break
+    return res
+
+
 def _get_supported_filling_modes(mt5: Any, sym_info: Any) -> List[int]:
     """อ่าน Filling Mode ที่ Symbol ของโบรกเกอร์นั้นรองรับจริง (ป้องกัน Error 10030 Unsupported filling mode) (14 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     f_mask = int(getattr(sym_info, "filling_mode", 0) or 0)
@@ -987,15 +1025,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 markets_out[str(base_sym)] = {"symbol": sym, "livePrice": live_p, "candles": c_list, "mtfCandles": mtf_candles, "brokerCap": broker_cap}
 
             orders = mt5.orders_get() or []
-            pending_items = [{
-                "ticket": int(o.ticket),
-                "symbol": str(o.symbol),
-                "type": int(o.type),
-                "volume": float(o.volume_current),
-                "priceOpen": float(o.price_open),
-                "sl": float(o.sl),
-                "tp": float(o.tp),
-            } for o in orders]
+            pending_items = [_pending_order_row(o) for o in orders]
 
             return {
                 "ok": True,
@@ -1064,16 +1094,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                     "openTime": int(p.time),
                 })
             orders = mt5.orders_get() or []
-            pend_out = [{
-                "ticket": int(o.ticket),
-                "symbol": str(o.symbol),
-                "type": int(o.type),
-                "volume": float(o.volume_current),
-                "priceOpen": float(o.price_open),
-                "sl": float(o.sl),
-                "tp": float(o.tp),
-                "magic": int(getattr(o, "magic", 0) or 0),
-            } for o in orders]
+            pend_out = [_pending_order_row(o) for o in orders]
             return {
                 "ok": True,
                 "tradeMode": int(getattr(acc, "trade_mode", -1)) if acc else -1,
@@ -1387,22 +1408,10 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 return {"ok": False, "code": "POSITION_NOT_FOUND", "error": f"ไม่พบ Ticket #{ticket}"}
             pos = pos_list[0]
             tick = mt5.symbol_info_tick(pos.symbol)
-            is_buy = pos.type == 0
-            close_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
-            close_price = float(tick.bid if is_buy else tick.ask)
-            res = mt5.order_send({
-                "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": pos.symbol,
-                "volume": float(pos.volume),
-                "type": close_type,
-                "position": ticket,
-                "price": close_price,
-                "deviation": 30,
-                "magic": 20261130,
-                "comment": "TelmentyAI_Close",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
-            })
+            if tick is None:
+                return {"ok": False, "code": "CLOSE_REJECTED", "error": f"ไม่มีราคาของ {pos.symbol} ตอนนี้ (ตลาดอาจปิดอยู่)"}
+            close_price = float(tick.bid if pos.type == 0 else tick.ask)
+            res = _send_close_order(mt5, pos, ticket, close_price)
             if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
                 return {"ok": False, "code": "CLOSE_REJECTED", "error": getattr(res, "comment", "Close rejected")}
             return {"ok": True, "ticket": ticket, "closePrice": float(res.price or close_price)}

@@ -5477,20 +5477,47 @@ class AutoTradingEngine {
     return closed;
   }
 
+  /**
+   * ผู้ใช้กดปิดไม้เอง: ลบออกจากรายการเมื่อ MT5 ปิดให้จริงเท่านั้น และยกเลิก Stop Order สวนทางของไม้นั้นด้วย
+   * ระหว่างปิดจะรอรอบสแกนที่ค้างอยู่ให้จบ ไม่งั้นรอบสแกนเขียนไม้เดิมกลับเข้ามา (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
   async manualClosePosition(positionId) {
-    const idx = this.ledger.openPositions.findIndex((p) => p.id === positionId);
-    if (idx === -1) return { ok: false, error: 'ไม่พบ Position ที่ระบุ' };
-    const pos = this.ledger.openPositions[idx];
-    if (pos.mt5Ticket) {
-      const mt5Auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
-      await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => {});
+    this.manualCloseBusy = Number(this.manualCloseBusy || 0) + 1;
+    try {
+      if (this.scanning) this.scanAbortRequested = true;
+      for (let i = 0; this.scanning && i < 240; i += 1) await new Promise((r) => setTimeout(r, 250));
+      if (this.scanning) return { ok: false, error: 'บอทกำลังรอ MT5 ตอบอยู่ กรุณากดปิดอีกครั้ง' };
+      const pos = this.ledger.openPositions.find((p) => p.id === positionId);
+      if (!pos) return { ok: false, error: 'ไม่พบ Position ที่ระบุ (อาจปิดไปแล้ว)', state: this.getState() };
+      let exitPx = this.ledger.latestAnalyses?.[pos.marketId]?.price || pos.entryPrice;
+      let exactPnl = null;
+      if (pos.mt5Ticket) {
+        const mt5Auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
+        const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {})
+          .catch((err) => ({ ok: false, error: err?.message }));
+        if (!res?.ok && res?.code !== 'POSITION_NOT_FOUND') {
+          const reason = String(res?.error || res?.code || 'MT5 ไม่ตอบ');
+          this.pushActivity('MT5_ERROR', pos.marketId, `ปิดไม้ #${pos.mt5Ticket} ไม่สำเร็จ: ${reason}`);
+          this.onStateUpdate(this.getState());
+          return { ok: false, error: `MT5 ปิดไม้ #${pos.mt5Ticket} ไม่สำเร็จ: ${reason}`, state: this.getState() };
+        }
+        const fill = await this.resolveMt5CloseFill(pos, exitPx, mt5Auth);
+        exitPx = fill.exitPx;
+        exactPnl = fill.exactPnl;
+        const stopTicket = Number(pos.slReversePending?.ticket || 0);
+        if (stopTicket > 0) {
+          const cRes = await cancelMt5PendingOrder(stopTicket, mt5Auth || {}).catch(() => ({ ok: false }));
+          if (!cRes?.ok) this.pushActivity('MT5_ERROR', pos.marketId, `ปิดไม้แล้ว แต่ยกเลิก Stop Order สวนทาง #${stopTicket} ไม่สำเร็จ กรุณาตรวจใน MT5`);
+        }
+      }
+      this.ledger.openPositions = this.ledger.openPositions.filter((p) => p.id !== positionId);
+      const closed = this.closePositionRecord(pos, exitPx, 'MANUAL_CLOSE', { exactPnlUsd: exactPnl });
+      await this.saveLedger();
+      this.onStateUpdate(this.getState());
+      return { ok: true, closed, state: this.getState() };
+    } finally {
+      this.manualCloseBusy -= 1;
     }
-    const curPrice = this.ledger.latestAnalyses?.[pos.marketId]?.price || pos.entryPrice;
-    this.ledger.openPositions.splice(idx, 1);
-    const closed = this.closePositionRecord(pos, curPrice, 'MANUAL_CLOSE');
-    await this.saveLedger();
-    this.onStateUpdate(this.getState());
-    return { ok: true, closed, state: this.getState() };
   }
 
   /**
@@ -5801,7 +5828,16 @@ class AutoTradingEngine {
    */
   async setEnabledMarkets(markets = []) {
     const clean = normalizeEnabledMarkets(markets);
+    const turnedOff = normalizeEnabledMarkets(this.ledger.enabledMarkets).filter((m) => !clean.includes(m));
     this.ledger.enabledMarkets = clean;
+    // ปิดคู่เงิน = Stop Order ที่บอทวางรอไว้ของคู่นั้นต้องหายด้วย ไม่งั้นมันเปิดไม้ใหม่เองทีหลัง แม้บอทหยุดอยู่ (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (turnedOff.length > 0 && this.ledger.executionMode === 'MT5_LOCAL') {
+      const auth = (await this.getMt5Auth().catch(() => ({}))) || {};
+      const snap = await getMt5Positions(auth).catch(() => null);
+      if (snap?.ok) {
+        for (const m of turnedOff) await this.cancelStaleStopOrdersForMarket(m, 0, auth, snap.pendingOrders || []);
+      }
+    }
     this.pushActivity(
       'MARKETS_FILTER_UPDATED',
       'SYSTEM',
@@ -5919,6 +5955,8 @@ class AutoTradingEngine {
       if (!moTicket || (keepNum > 0 && moTicket === keepNum)) continue;
       const moType = String(mo?.orderType || '').toUpperCase();
       if (moType !== 'BUY_STOP' && moType !== 'SELL_STOP') continue;
+      // ยกเลิกเฉพาะ Order ที่บอทวางเอง (magic 20261130) ไม่แตะ Order ที่ผู้ใช้วางมือใน MT5
+      if (mo.magic !== undefined && Number(mo.magic) !== 20261130) continue;
       const moSym = String(mo?.symbol || '').toUpperCase();
       const symMatch = moSym.startsWith(normMarket) || (mappedBrokerSym && moSym === mappedBrokerSym);
       if (!symMatch) continue;
@@ -6079,7 +6117,8 @@ class AutoTradingEngine {
       // - ใช้ modifyMt5PendingOrder (TRADE_ACTION_MODIFY) เลื่อนราคาแบบ In-Place ก่อนเสมอ ลดโอกาสลบแล้วสร้างใหม่ไม่ผ่าน
       // - หาก SL ล็อกกำไรสุทธิพ้นระยะ Slippage Buffer แล้ว → ยกเลิก Stop Order ทันที ไม่ให้เปิดไม้สวนเมื่อปิดกำไร
       if (!this.m1RevSyncErrAt) this.m1RevSyncErrAt = {};
-      if (isMt5 && mt5PositionsSynced) {
+      if (!isMarketEnabled) pos.slReversePending = null;
+      if (isMt5 && mt5PositionsSynced && isMarketEnabled) {
         const expectedType = pos.side === 'BUY' ? 'SELL_STOP' : 'BUY_STOP';
         const mappedBrokerSym = String(this.ledger.mt5Status?.symbols?.[marketId] || '').toUpperCase();
         const curTicket = Number(pos.slReversePending?.ticket || 0);
@@ -6088,6 +6127,7 @@ class AutoTradingEngine {
           : null;
         if (!matchedLivePend) {
           matchedLivePend = liveMt5PendingOrders.find((mo) => {
+            if (mo.magic !== undefined && Number(mo.magic) !== 20261130) return false; // ไม่ดึง Stop Order ที่ผู้ใช้วางมือมาเป็นของบอท
             const moSym = String(mo.symbol || '').toUpperCase();
             const symMatch = moSym.startsWith(marketId) || (mappedBrokerSym && moSym === mappedBrokerSym);
             return symMatch && String(mo.orderType || '').toUpperCase() === expectedType;
@@ -6125,7 +6165,7 @@ class AutoTradingEngine {
         );
       }
       const lastRevErr = Number(this.m1RevSyncErrAt[pos.id] || 0);
-      if (SL_RECOVERY_CONFIG.enabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
+      if (SL_RECOVERY_CONFIG.enabled && isMarketEnabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
         const revSync = evaluateSlZoneReverseSync({
           pos,
           newSl: pos.stopLoss,
@@ -6314,7 +6354,7 @@ class AutoTradingEngine {
           this.closePositionRecord(pos, hitSL ? Number(pos.stopLoss) : Number(pos.takeProfit), reason);
           // หากโดน SL ขาดทุนและมี Pending Stop-Reverse ที่วางไว้ตรงโซน SL + ยังไม่เกิน Safety Cap -> เปิดไม้สวนทันที
           const afterRec = this.ledger.recoveryLedger?.[marketId];
-          if (hitSL && pos.slReversePending && afterRec?.active && !afterRec?.capped) {
+          if (hitSL && isMarketEnabled && pos.slReversePending && afterRec?.active && !afterRec?.capped) {
             const rev = pos.slReversePending;
             const nextRevSetup = computeSlZoneReverseSetup({
               side: rev.side,
@@ -6575,6 +6615,8 @@ class AutoTradingEngine {
       : 0;
     let mt5Ticket = null;
     let brokerSymbol = marketId;
+    // ผู้ใช้อาจเพิ่งกดปิดคู่นี้ระหว่างรอบสแกน: เช็คค่าล่าสุดอีกครั้งก่อนส่ง Order
+    if (!normalizeEnabledMarkets(this.ledger.enabledMarkets).includes(marketId)) return;
     if (isMt5) {
       const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
@@ -7518,6 +7560,8 @@ class AutoTradingEngine {
     }
     // บอท PAUSED = อ่านอย่างเดียว: ปุ่ม Scan / เปิดหน้าเทรด ได้กราฟ ยอดเงิน และไม้สด แต่ห้ามส่ง แก้ หรือปิดออเดอร์ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (!this.loopActive || !this.ledger.autoEnabled) return this.refreshLiveViewReadOnly();
+    // ผู้ใช้กำลังกดปิดไม้อยู่: รอให้ปิดเสร็จก่อนค่อยสแกนรอบใหม่
+    if (this.manualCloseBusy > 0) return this.getState();
     // ห้าม Scan ซ้อนกัน: คำสั่ง MT5 หนึ่งคำสั่งรอได้ถึง 45 วิ จึงปลดล็อกเองเฉพาะเมื่อค้างเกิน 10 นาที (กันออเดอร์ซ้ำ) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (this.scanning && (Date.now() - Number(this.scanningStartedAt || 0)) < 600_000) return this.getState();
     this.scanning = true;
@@ -7635,6 +7679,10 @@ class AutoTradingEngine {
       for (const marketId of Object.keys(TRADING_MARKETS)) {
         if (this.scanAbortRequested) break;
         const isMarketEnabled = enabledMarketsSet.has(marketId);
+        // คู่ที่ปิดอยู่: เก็บกวาด Stop Order ของบอทที่ยังค้างบน MT5 (รวมของค้างจากเวอร์ชันก่อน)
+        if (!isMarketEnabled && liveMt5PendingOrders.length > 0) {
+          await this.cancelStaleStopOrdersForMarket(marketId, 0, mt5Auth, liveMt5PendingOrders);
+        }
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
           || (this.ledger.pendingOrders || []).some((p) => p.marketId === marketId);
         if (!isMarketEnabled && !hasExistingExposure) {
