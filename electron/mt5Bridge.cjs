@@ -753,6 +753,49 @@ function stopSingleDaemonSlot(slot, reason = 'STOP') {
   }
 }
 
+/**
+ * ปิดเฉพาะ MT5 ที่ Telmenty เป็นคนเปิด (17 ธ.ค. 2026 ผู้ใช้สั่ง) — MT5 ที่ผู้ใช้เปิดเองหรือมี EA อื่นรันอยู่ห้ามแตะ
+ * นับว่าเป็นของ Telmenty เมื่อ
+ *   1) รันจากโฟลเดอร์ MT5 ของหน้าเทรดเสริม (~/.telmenty/trading/profiles/) หรือ
+ *   2) mt5Bridge.py จดไว้ตอนเปิด (~/.telmenty/trading/mt5-owned/<pid>.json) และ Path + เวลาเริ่ม Process ยังตรง กัน PID ถูกใช้ซ้ำ
+ * อ่านรายชื่อ Process ไม่ได้ = ไม่ปิดอะไรเลย
+ */
+function killOwnedMt5Terminals() {
+  const tradingDir = path.join(os.homedir(), '.telmenty', 'trading');
+  const ownedDir = path.join(tradingDir, 'mt5-owned');
+  const profilesRoot = path.join(tradingDir, 'profiles').toLowerCase() + path.sep;
+  const owned = new Map();
+  try {
+    for (const name of fs.readdirSync(ownedDir)) {
+      if (!/^\d+\.json$/.test(name)) continue;
+      try {
+        const rec = JSON.parse(fs.readFileSync(path.join(ownedDir, name), 'utf8'));
+        owned.set(Number.parseInt(name, 10), { exe: String(rec.exe || '').toLowerCase(), created: BigInt(rec.created) });
+      } catch { /* ไฟล์เสีย = ไม่นับว่าเป็นของเรา */ }
+    }
+  } catch { /* ยังไม่เคยเปิด MT5 */ }
+  if (owned.size === 0 && !fs.existsSync(profilesRoot)) return;
+  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process -Filter \"Name='terminal64.exe' OR Name='MetaEditor64.exe' OR Name='metatester64.exe'\" -ErrorAction Stop | Where-Object { $_.ExecutablePath } | ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)|$($_.CreationDate.ToFileTimeUtc())\" }"
+  ], { windowsHide: true, timeout: 8000, encoding: 'utf8' });
+  if (!res || res.status !== 0) return;
+  for (const line of String(res.stdout || '').split(/\r?\n/)) {
+    const [pidText, exe, createdText] = line.trim().split('|');
+    const pid = Number(pidText);
+    if (!(pid > 0) || !exe || !/^\d+$/.test(createdText || '')) continue;
+    const exeKey = path.resolve(exe).toLowerCase();
+    const rec = owned.get(pid);
+    const drift = rec ? BigInt(createdText) - rec.created : 0n;
+    // ยอมให้เวลาเริ่มต่างกันไม่เกิน 1 วินาที (หน่วย FILETIME = 100ns)
+    const launchedByUs = Boolean(rec) && rec.exe === exeKey && drift < 10_000_000n && drift > -10_000_000n;
+    if (!launchedByUs && !exeKey.startsWith(profilesRoot)) continue;
+    spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
+  }
+  for (const pid of owned.keys()) {
+    try { fs.rmSync(path.join(ownedDir, `${pid}.json`), { force: true }); } catch { /* ignore */ }
+  }
+}
+
 function stopMt5Daemon(reason = 'STOP', { killMt5Terminal = false, profileId = '' } = {}) {
   if (profileId) {
     const key = String(profileId).trim() || 'default';
@@ -775,13 +818,12 @@ function stopMt5Daemon(reason = 'STOP', { killMt5Terminal = false, profileId = '
   if (reason === 'APP_QUIT' || reason === 'TEST_SUITE_END') {
     mt5Daemons.clear();
   }
-  // เมื่อผู้ใช้ออกจากโปรแกรม ต้องปิด MetaTrader / Exness MT5 ที่เกี่ยวข้องทั้งหมดทันทีไม่ให้ค้างใน Process (7 ธ.ค. 2026 ผู้ใช้สั่ง)
+  // ออกจากโปรแกรม: ปิด MT5 ที่ Telmenty เปิดเองไม่ให้ค้าง (7 ธ.ค.) แต่ห้ามปิดตามชื่อไฟล์ เพราะจะโดน MT5 ของผู้ใช้ด้วย (17 ธ.ค. 2026 ผู้ใช้สั่ง)
   if (process.platform === 'win32' && (reason === 'APP_QUIT' || killMt5Terminal)) {
-    for (const exeName of ['terminal64.exe', 'metatester64.exe', 'mt5Bridge.exe']) {
-      try {
-        spawnSync('taskkill', ['/F', '/IM', exeName], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
-      } catch { /* ignore */ }
-    }
+    try { killOwnedMt5Terminals(); } catch { /* ignore */ }
+    try {
+      spawnSync('taskkill', ['/F', '/IM', 'mt5Bridge.exe'], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
+    } catch { /* ignore */ }
   }
 }
 

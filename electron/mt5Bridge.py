@@ -310,6 +310,37 @@ def _enable_algo_trading_via_win32(mt5: Any) -> bool:
     return bool(getattr(ti, "trade_allowed", False)) if ti is not None else False
 
 
+def _record_owned_terminal(pid: int, terminal_path: str) -> None:
+    """จดว่า Telmenty เป็นคนเปิด terminal64.exe ตัวนี้ เพื่อให้ตอนออกจากโปรแกรมปิดเฉพาะตัวนี้ ไม่โดน MT5 ของผู้ใช้ (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    if sys.platform != "win32" or pid <= 0 or not terminal_path:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return
+        finally:
+            kernel32.CloseHandle(handle)
+        created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        owned_dir = os.path.join(os.path.expanduser("~"), ".telmenty", "trading", "mt5-owned")
+        os.makedirs(owned_dir, exist_ok=True)
+        with open(os.path.join(owned_dir, f"{int(pid)}.json"), "w", encoding="utf-8") as fh:
+            json.dump({"exe": os.path.abspath(terminal_path), "created": str(created)}, fh)
+    except Exception:
+        pass
+
+
 def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
     """เปิด terminal64.exe แบบ Minimized+Hide บน Desktop ปกติ เพื่อให้ MetaTrader5 Python IPC เชื่อมต่อบน Windows Server/RDP ได้ (3 ธ.ค. แก้ TIMEOUT_KILL)"""
     if not terminal_path:
@@ -332,6 +363,7 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
             creationflags=0x00000008,  # DETACHED_PROCESS
             close_fds=True,
         )
+        _record_owned_terminal(int(proc.pid), terminal_path)
         _hide_mt5_windows()
         return {"ok": True, "pid": int(proc.pid), "mode": "minimized_hidden"}
     except Exception as exc:
@@ -537,7 +569,12 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             time.sleep(2.5)
         global _last_zombie_kill_ts
         for attempt in range(max_attempts):
+            pids_before_init = _get_mt5_pids()
             initialized = mt5.initialize(**init_kwargs)
+            # initialize() เปิด Terminal เองได้ถ้ายังไม่มีตัวรันอยู่ ตัวที่เพิ่งโผล่ที่ Path นี้นับว่า Telmenty เปิด
+            if mt5_path and "path" in init_kwargs:
+                for new_pid in _mt5_pids_for_path(mt5_path) - pids_before_init:
+                    _record_owned_terminal(new_pid, mt5_path)
             _hide_mt5_windows()
             if initialized:
                 break
