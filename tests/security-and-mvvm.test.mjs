@@ -8107,24 +8107,12 @@ test('Realistic Backtest AI Direction Veto & Dynamic Strategy Version (v2.202.0)
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.match(pkg.version, /^2\.(20[2-9]|2[1-9]\d|[3-9]\d\d)\./);
 
-  const { simulateBacktestAiAnalysis, evaluateAiDirectionVeto } = require(path.join(ROOT, 'electron/tradingEngine.cjs'));
-  assert.equal(typeof simulateBacktestAiAnalysis, 'function');
-
-  // สร้างแท่งเทียนขาขึ้นแรงจน RSI-14 = 100 (>= 74) → สัญญาณ BUY ต้องโดน AI Veto บล็อกจริง
-  const overboughtSlice = Array.from({ length: 25 }, (_, i) => ({
-    open: 3700 + i * 1.0,
-    close: 3700 + i * 1.0 + 0.8
-  }));
-  const aiRes = simulateBacktestAiAnalysis({
-    slice: overboughtSlice,
-    signal: 'BUY',
-    htfAllowedSide: 'BUY',
-    marketId: 'XAUUSD'
-  });
-  assert.equal(aiRes.aiSignal, 'SELL');
-  assert.ok(aiRes.aiConfidence >= 70);
-  const veto = evaluateAiDirectionVeto({ signal: 'BUY', aiData: aiRes, minConfidence: 70 });
-  assert.equal(veto.blocked, true);
+  // v2.249.0: Backtest ต้องไม่มีตัวจำลอง AI Veto ของตัวเอง เพราะ Live ส่งทิศของสัญญาณ M1 เข้า Veto จึงไม่บล็อกไม้
+  const engMod = require(path.join(ROOT, 'electron/tradingEngine.cjs'));
+  assert.equal(engMod.simulateBacktestAiAnalysis, undefined);
+  for (const signal of ['BUY', 'SELL']) {
+    assert.equal(engMod.evaluateAiDirectionVeto({ signal, aiData: { signal, confidence: 85 }, minConfidence: 70 }).blocked, false);
+  }
 
   // strategyVersion ต้องดึงเวอร์ชันอัตโนมัติจาก package.json ไม่ hardcode v2.199.0
   const engSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
@@ -8500,7 +8488,8 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
     assert.ok(phases.includes('LOAD') && phases.includes('RUN') && phases.includes('DONE'));
     assert.equal(rep.approximate, false);
     // v2.248.0: ต้องไม่มีการพักเทรดตามกำไรรายวัน (ผู้ใช้สั่งให้เทรด 24 ชม.)
-    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['impulse', 'slCooldown']);
+    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['brainRest', 'impulse', 'slCooldown']);
+    assert.equal(rep.aiVetoBlocked, 0);
     const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
     assert.doesNotMatch(engineSrc, /evaluateDailyProfitLock|DAILY_PROFIT_LOCKED/);
 

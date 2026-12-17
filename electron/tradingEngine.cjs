@@ -9166,7 +9166,7 @@ class AutoTradingEngine {
     };
     let approximate = false;
     let doneBars = 0;
-    let gateCounts = { slCooldown: 0, impulse: 0 };
+    let gateCounts = { slCooldown: 0, impulse: 0, brainRest: 0 };
     // บัญชีเดียวใช้ร่วมกันทุกคู่: Free Margin และ Stop-Out ต้องนับไม้ที่เปิดค้างของคู่อื่นด้วย
     const openBook = new Map();
     const readAccount = () => {
@@ -9781,20 +9781,14 @@ class AutoTradingEngine {
             // ซิงค์การพักรูปแบบขาดทุนเรื้อรังกับ Live โดยใช้สมอง ณ ปัจจุบัน [RULE-28] (17 ธ.ค. 2026 ผู้ใช้สั่ง)
             const btBucket = this.aiMemory?.buckets?.[`${mId}__${M1_ENGULF_BOUNCE_PLAN_ID}__${get4HourSessionWindow([], new Date(barTime).getTime()).label}`];
             if (isChronicLosingBucket(btBucket)) {
-              mAiVetoBlocked += 1;
+              gateCounts.brainRest += 1;
               continue;
             }
-            // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (วิเคราะห์จาก RSI-14 Exhaustion + EMA Momentum + AI Brain Memory จริง แทนการคัดลอก HTF) (v2.202.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
-            const simAiData = simulateBacktestAiAnalysis({
-              slice: valid.slice(Math.max(0, idx - 50), idx + 1),
-              signal: m1Eval.signal,
-              htfAllowedSide,
-              brainBuckets: this.aiMemory?.buckets || null,
-              marketId: mId
-            });
+            // AI Veto เรียกแบบเดียวกับ Live: Cloud AI ใช้แสดงผลอย่างเดียว ค่าที่ Veto ได้รับจึงเป็น Local-Quant ซึ่งทิศเดียวกับสัญญาณ M1
+            // เดิม Backtest ใช้ตัวจำลอง AI แยกที่บล็อกไม้ซึ่งบอทจริงไม่ได้บล็อก (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
             const btAiVeto = evaluateAiDirectionVeto({
               signal: m1Eval.signal,
-              aiData: simAiData,
+              aiData: { signal: m1Eval.signal, confidence: Math.max(50, Math.min(85, Math.round(Number(m1Eval.score || 60)))) },
               minConfidence: 70
             });
             if (btAiVeto.blocked) {
@@ -10027,70 +10021,6 @@ function isChronicLosingBucket(bucket, nowMs = Date.now()) {
   const raw = bucket.updatedAt;
   const updatedMs = typeof raw === 'number' ? raw : Date.parse(raw || '');
   return !Number.isFinite(updatedMs) || (nowMs - updatedMs) < CHRONIC_LOSS_RULE.restMs;
-}
-
-function simulateBacktestAiAnalysis({ slice = [], signal = 'HOLD', htfAllowedSide = 'HOLD', brainBuckets = null, marketId = '' } = {}) {
-  const sig = String(signal || 'HOLD').toUpperCase();
-  const baseSignal = htfAllowedSide === 'BUY' ? 'BUY' : (htfAllowedSide === 'SELL' ? 'SELL' : 'HOLD');
-  const baseConf = (baseSignal === 'BUY' || baseSignal === 'SELL') ? 78 : 50;
-  if ((sig !== 'BUY' && sig !== 'SELL') || !Array.isArray(slice) || slice.length < 20) {
-    return { aiSignal: baseSignal, aiConfidence: baseConf, reason: 'INSUFFICIENT_BARS' };
-  }
-
-  // 1) คำนวณ RSI-14 จากแท่งเทียนล่าสุด 15 แท่ง
-  const recent15 = slice.slice(-15);
-  let gainSum = 0;
-  let lossSum = 0;
-  for (let i = 1; i < recent15.length; i++) {
-    const diff = Number(recent15[i].close) - Number(recent15[i - 1].close);
-    if (diff > 0) gainSum += diff;
-    else lossSum += Math.abs(diff);
-  }
-  const avgGain = gainSum / 14;
-  const avgLoss = lossSum / 14;
-  const rsi14 = avgLoss === 0 ? 100 : (100 - (100 / (1 + (avgGain / avgLoss))));
-
-  // 2) คำนวณ SMA20 / SMA50 และแรงแท่งเทียน Impulse ล่าสุด
-  const closes20 = slice.slice(-20).map((b) => Number(b.close));
-  const ma20 = closes20.reduce((a, b) => a + b, 0) / closes20.length;
-  const closes50 = slice.slice(-Math.min(50, slice.length)).map((b) => Number(b.close));
-  const ma50 = closes50.reduce((a, b) => a + b, 0) / closes50.length;
-  const lastBar = slice[slice.length - 1];
-  const lastBody = Math.abs(Number(lastBar.close) - Number(lastBar.open));
-  const avgBody = slice.slice(-10).reduce((s, b) => s + Math.abs(Number(b.close) - Number(b.open)), 0) / 10;
-  const strongImpulse = avgBody > 0 && lastBody >= (avgBody * 1.5);
-
-  // 3) ตรวจ AI Brain Memory (หากคู่เงินนั้นมี Bucket ที่โดน Quarantine หรือคะแนนติดลบหนัก)
-  let brainWarn = false;
-  if (brainBuckets && marketId) {
-    const prefix = `${String(marketId).toUpperCase()}__`;
-    for (const [k, b] of Object.entries(brainBuckets)) {
-      if (k.startsWith(prefix) && (b?.quarantined || Number(b?.learnedBonus || 0) <= -8)) {
-        brainWarn = true;
-        break;
-      }
-    }
-  }
-
-  if (sig === 'BUY') {
-    if (rsi14 >= 92 || (rsi14 >= 75 && Number(lastBar.close) < Number(lastBar.open))) {
-      return { aiSignal: 'SELL', aiConfidence: 76, reason: 'RSI_OVERBOUGHT_VETO' };
-    }
-    if (Number(lastBar.close) < ma20 && ma20 < ma50 && Number(lastBar.close) < Number(lastBar.open) && strongImpulse) {
-      return { aiSignal: 'SELL', aiConfidence: 74, reason: 'MOMENTUM_BEAR_CONFLICT_VETO' };
-    }
-    if (brainWarn && rsi14 >= 70) return { aiSignal: 'SELL', aiConfidence: 72, reason: 'BRAIN_MEMORY_CAUTION_VETO' };
-  } else if (sig === 'SELL') {
-    if (rsi14 <= 8 || (rsi14 <= 25 && Number(lastBar.close) > Number(lastBar.open))) {
-      return { aiSignal: 'BUY', aiConfidence: 76, reason: 'RSI_OVERSOLD_VETO' };
-    }
-    if (Number(lastBar.close) > ma20 && ma20 > ma50 && Number(lastBar.close) > Number(lastBar.open) && strongImpulse) {
-      return { aiSignal: 'BUY', aiConfidence: 74, reason: 'MOMENTUM_BULL_CONFLICT_VETO' };
-    }
-    if (brainWarn && rsi14 <= 30) return { aiSignal: 'BUY', aiConfidence: 72, reason: 'BRAIN_MEMORY_CAUTION_VETO' };
-  }
-
-  return { aiSignal: baseSignal, aiConfidence: baseConf, reason: 'AI_ALIGNED' };
 }
 
 function evaluateAiDirectionVeto({ signal = 'HOLD', aiData = null, minConfidence = 70 } = {}) {
@@ -11125,7 +11055,6 @@ module.exports = {
   normalizeMt5SymbolToMarketId,
   syncLiveMt5PositionsToLedger,
   evaluateAiDirectionVeto,
-  simulateBacktestAiAnalysis,
   buildBacktestMarketChartSvg,
   computeRequiredMarginUsd,
   getHardTpMultiplier,
