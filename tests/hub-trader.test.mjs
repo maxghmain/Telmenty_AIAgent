@@ -436,3 +436,98 @@ test('the bot stops when the user time runs out, even before the web says so', a
   const res = s.calls.sync.flatMap((b) => b.results).find((r) => r.id === 'c2');
   assert.equal(res.ok, false);
 });
+
+// v2.250.0 บัญชีเงินจริงรายคน, Lot สูงสุด และการยกเลิกไม้ที่วางรอ (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+const vaultOf = (home) => JSON.parse(fs.readFileSync(path.join(profileDir(home), 'mt5-vault.json'), 'utf8'));
+const command = (id, type, payload = {}) => ({ id, sessionId: SID, type, payload, expiresAt: Date.now() + 30_000 });
+const pending = () => [{ ticket: 21, magic: 20261130 }, { ticket: 22, magic: 0 }];
+
+test('a new user has no real-account permission and a 0.01 lot cap', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  assert.equal(vaultOf(s.home).hubAllowReal, false);
+  assert.equal(vaultOf(s.home).hubMaxLot, 0.01);
+  await s.step({ commands: [command('c', 'SET_CONFIG', { markets: ['XAUUSD'], minLot: 0.5, maxLot: 5 })] });
+  await s.step({});
+  const snap = s.calls.sync.at(-1).sessions.find((x) => x.id === SID).snapshot;
+  assert.equal(snap.minLot, 0.01);
+  assert.equal(snap.maxLot, 0.01);
+  assert.equal(snap.lotCap, 0.01);
+});
+
+test('admin changes to real-account permission and lot cap reach the vault', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  await s.step({ sessions: [{ ...(await s.remote('READY')), credEnc: '', allowReal: true, maxLot: 0.2 }] });
+  assert.equal(vaultOf(s.home).hubAllowReal, true);
+  assert.equal(vaultOf(s.home).hubMaxLot, 0.2);
+  assert.ok(vaultOf(s.home).encryptedPassword);
+});
+
+test('connect-and-start starts the bot as soon as MT5 is ready', async (t) => {
+  const s = setup(t);
+  await s.hub.setEnabled(true);
+  await s.step({ sessions: [{ ...(await s.remote('PENDING')), autoStart: true }] });
+  assert.equal(s.calls.started, 1);
+});
+
+test('connect-and-start does not start the bot for a user whose time is up', async (t) => {
+  const s = setup(t);
+  await s.hub.setEnabled(true);
+  await s.step({ sessions: [{ ...(await s.remote('PENDING')), autoStart: true, expiresAt: Date.now() - 1 }] });
+  assert.equal(s.calls.started, 0);
+});
+
+test('stopping the bot cancels its pending orders only, and keeps open trades', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  s.live.positions = [{ ticket: 11 }];
+  s.live.pendingOrders = pending();
+  await s.step({ commands: [command('c', 'STOP_BOT')] });
+  assert.deepEqual(s.calls.cancelled, [21]);
+  assert.deepEqual(s.calls.closed, []);
+});
+
+test('a kicked or expired user has the bot pending orders cancelled before removal', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  s.live.pendingOrders = pending();
+  await s.step({ sessions: [{ ...(await s.remote('LEAVING')), credEnc: '', force: true }] });
+  assert.deepEqual(s.calls.cancelled, [21]);
+  assert.equal(fs.existsSync(profileDir(s.home)), false);
+});
+
+test('removing a user from the desktop cancels the bot pending orders', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  s.live.pendingOrders = pending();
+  assert.equal((await s.hub.removeSession(SID)).ok, true);
+  assert.deepEqual(s.calls.cancelled, [21]);
+});
+
+test('bridge guard: real accounts need the per-user permission, and lots are capped', (t) => {
+  const { resolvePythonExecutable } = require('../electron/mt5Bridge.cjs');
+  const py = resolvePythonExecutable();
+  if (!py) return t.skip('no python');
+  const script = `
+import json, os, sys, tempfile, types
+sys.path.insert(0, sys.argv[1])
+import mt5Bridge as b
+p = os.path.join(tempfile.mkdtemp(), 'terminal64.exe')
+def fake(mode):
+    return types.SimpleNamespace(
+        terminal_info=lambda: types.SimpleNamespace(path=os.path.dirname(p)),
+        account_info=lambda: types.SimpleNamespace(login=123, trade_mode=mode))
+code = lambda e: e['code'] if e else 'OK'
+acc = lambda mode, **kw: code(b._hub_account_error(fake(mode), {'path': p, 'login': '123', **kw}))
+def cap(payload, vol_min=0.01):
+    c, e = b._hub_lot_cap(payload, vol_min, 0.01)
+    return e['code'] if e else c
+print(json.dumps([
+    acc(2), acc(2, hubAllowReal='false'), acc(2, hubAllowReal=True), acc(1, hubAllowReal=True), acc(0),
+    cap({}), cap({'hubMaxLot': 0.1}), cap({'hubMaxLot': 0.01}, 0.1),
+]))
+`;
+  const out = execFileSync(py.cmd, [...py.prefixArgs, '-B', '-c', script, path.resolve('electron')], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out.trim()), ['HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'OK', 'HUB_DEMO_ONLY', 'OK', 0.01, 0.1, 'HUB_LOT_CAP']);
+});

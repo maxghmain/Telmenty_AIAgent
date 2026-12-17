@@ -1,14 +1,14 @@
 /**
  * ============================================================================
- * Hub Trader (electron/hubTrader.cjs) — v2.246.0
+ * Hub Trader (electron/hubTrader.cjs) — v2.250.0
  * ============================================================================
  * บริบททางธุรกิจ:
  *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
- *   กรอกบัญชี MT5 (Demo) แล้วเครื่องนี้เปิด MT5 + Engine แยกให้คนละชุด และทำตามคำสั่งจากเว็บ
+ *   กรอกบัญชี MT5 (Demo หรือเงินจริงถ้า Admin เปิดสิทธิ์ให้) แล้วเครื่องนี้เปิด MT5 + Engine แยกให้คนละชุด และทำตามคำสั่งจากเว็บ
  *
  * กฎที่ห้ามหลุด:
  *   - Engine ของ User อยู่ใน Map ของ Service นี้เท่านั้น ไม่ปนกับหน้าเทรดของ Admin
- *   - profileId ขึ้นต้น hub_ เสมอ (mt5Bridge.py ใช้ล็อกให้แตะได้เฉพาะ MT5 ในโฟลเดอร์นั้น และเฉพาะบัญชี Demo)
+ *   - profileId ขึ้นต้น hub_ เสมอ (mt5Bridge.py ใช้ล็อกให้แตะได้เฉพาะ MT5 ในโฟลเดอร์นั้น, บัญชีเงินจริงเฉพาะคนที่ได้รับสิทธิ์ และ Lot ไม่เกินที่ Admin ตั้ง)
  *   - ออกจาก Server ได้ต่อเมื่อยืนยันกับ MT5 แล้วว่าไม่มีไม้/Pending ค้าง
  *
  * ประวัติ: 17 ธ.ค. 2026 | Thanaphon Phetsuwan สั่งสร้าง [RULE-4, RULE-17, RULE-19]
@@ -29,6 +29,13 @@ const PER_SESSION_MB = 200;
 const CPU_FULL_PCT = 85;
 /** Admin กำหนดจำนวนคนเองแล้ว ยอมให้ CPU สูงกว่าโหมดอัตโนมัติ แต่ยังไม่รับตอนเครื่องจะค้าง */
 const CPU_FULL_MANUAL_PCT = 95;
+/** magic ของ Order ที่บอทส่ง (ตรงกับ mt5Bridge.py) ใช้แยกไม้ที่วางรอของบอทออกจากของที่ User ตั้งเอง */
+const BOT_MAGIC = 20261130;
+
+function normalizeMaxLot(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0.01 ? Math.min(100, Math.round(n * 100) / 100) : 0.01;
+}
 
 /**
  * จำนวนคนที่ยังรับเพิ่มได้ และเหตุผลเมื่อรับไม่ได้ (RAM / CPU / LIMIT)
@@ -269,6 +276,8 @@ function createHubTrader({
       connected: Boolean(res?.ok),
       botRunning: Boolean(st.isRunning),
       markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
+      lotCap: normalizeMaxLot(rec?.maxLot),
+      ...(res?.ok ? { real: res.tradeMode === 2 } : {}),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
       note: res?.ok ? '' : String(res?.error || 'ติดต่อ MT5 ไม่ได้'),
@@ -282,6 +291,29 @@ function createHubTrader({
         }))
       } : {})
     };
+  }
+
+  /**
+   * ยกเลิกไม้ที่บอทวางรอไว้ (เช่น ไม้สวนตรงโซน SL) เมื่อบอทไม่ได้ทำงานแล้ว ไม่เช่นนั้นโบรกเกอร์จะเปิดไม้เองโดยไม่มีใครดูแล
+   * ไม่แตะไม้ที่เปิดอยู่ และไม่แตะคำสั่งที่ User ตั้งเอง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
+  async function cancelBotPending(id, snap = null) {
+    const auth = await getMt5Auth(profileIdForSession(id));
+    const res = snap || await bridge.snapshot(auth);
+    if (!res?.ok) throw new Error(res?.error || 'ติดต่อ MT5 ไม่ได้');
+    let failed = 0;
+    for (const o of (res.pendingOrders || []).filter((x) => x.magic === BOT_MAGIC)) {
+      const out = await bridge.cancel(o.ticket, auth);
+      if (!out?.ok) failed += 1;
+    }
+    if (failed) throw new Error(`ยกเลิกไม้ที่วางรอไม่สำเร็จ ${failed} รายการ`);
+  }
+
+  /** หยุดบอทและรอให้รอบสแกนที่ค้างอยู่จบก่อน ไม่ให้มันวางไม้ใหม่ตามหลังการยกเลิก */
+  async function stopEngine(id) {
+    const eng = engineFor(id);
+    eng.stopLoop();
+    for (let i = 0; eng.scanning && i < 50; i += 1) await new Promise((r) => setTimeout(r, 200));
   }
 
   function report(id, status, error = '') {
@@ -353,7 +385,10 @@ function createHubTrader({
     try {
       const cred = decryptCredential(ensureKeys().privateKey, remote.credEnc, remote.userId);
       const pid = profileIdForSession(id);
-      cfg.sessions[id] = { userId: remote.userId, username: remote.username, broker: remote.broker, login: cred.login, ready: false, createdAt: now() };
+      cfg.sessions[id] = {
+        userId: remote.userId, username: remote.username, broker: remote.broker, login: cred.login, ready: false, createdAt: now(),
+        allowReal: remote.allowReal === true, maxLot: normalizeMaxLot(remote.maxLot), expiresAt: Math.max(0, Number(remote.expiresAt) || 0)
+      };
       created = true;
       await save();
       const prov = await provisionMt5(pid, remote.broker);
@@ -365,6 +400,8 @@ function createHubTrader({
         login: cred.login,
         server: cred.server,
         autoLaunch: true,
+        hubAllowReal: cfg.sessions[id].allowReal,
+        hubMaxLot: cfg.sessions[id].maxLot,
         encryptedPassword: safeStorage.encryptString(cred.password).toString('base64')
       }), 'utf8');
       const eng = engineFor(id);
@@ -390,6 +427,8 @@ function createHubTrader({
       if (!isEnabled()) return;
       cfg.sessions[id].ready = true;
       await save();
+      // User กดปุ่ม "เชื่อมต่อและเริ่มเทรด" บนเว็บ: เชื่อมได้แล้วเริ่มบอทต่อให้เลย (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (remote.autoStart === true && !isExpired(cfg.sessions[id])) eng.startLoop();
       await refreshSnapshot(id);
       report(id, 'READY');
     } catch (err) {
@@ -410,11 +449,16 @@ function createHubTrader({
     try {
       if (!rec) return report(id, 'CLOSED');
       if (force) {
+        if (rec.ready) {
+          await stopEngine(id);
+          await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
+        }
         await discardFailedSession(id);
         return report(id, 'CLOSED');
       }
       if (rec.ready) {
-        engineFor(id).stopLoop();
+        await stopEngine(id);
+        await cancelBotPending(id).catch(() => {});
         const res = await liveSnapshot(id);
         if (!res?.ok) return report(id, 'LEAVE_BLOCKED', `ยังออกไม่ได้ เพราะตรวจไม้ค้างกับ MT5 ไม่ได้: ${res?.error || ''}`);
         const open = (res.positions || []).length + (res.pendingOrders || []).length;
@@ -459,12 +503,20 @@ function createHubTrader({
         return;
       }
       case 'STOP_BOT':
-        eng.stopLoop();
+        await stopEngine(id);
+        try {
+          await cancelBotPending(id);
+        } catch (err) {
+          throw new Error(`หยุดบอทแล้ว แต่${err?.message || err} กรุณาตรวจใน MT5`);
+        }
         return;
-      case 'SET_CONFIG':
+      case 'SET_CONFIG': {
+        const cap = normalizeMaxLot(cfg.sessions[id].maxLot);
+        const minLot = Math.min(cap, Number(p.minLot));
         await eng.setEnabledMarkets(Array.isArray(p.markets) ? p.markets : []);
-        await eng.setStrategyConfig({ minLot: Number(p.minLot), maxLot: Number(p.maxLot), lotSize: Number(p.minLot) });
+        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, Number(p.maxLot)), lotSize: minLot });
         return;
+      }
       case 'SET_SL': {
         const auth = await getMt5Auth(profileIdForSession(id));
         const res = await bridge.setSl(Number(p.ticket), Number(p.price), auth);
@@ -479,6 +531,25 @@ function createHubTrader({
     }
   }
 
+  /** Admin เปลี่ยนสิทธิ์บัญชีจริงหรือ Lot สูงสุด: เขียนลง vault ซึ่ง bridge อ่านทุกคำสั่ง */
+  async function applyPolicy(id, allowReal, maxLot) {
+    const rec = cfg.sessions[id];
+    if (!rec) return;
+    const vaultFile = path.join(profilesRoot, profileIdForSession(id), 'mt5-vault.json');
+    const vault = JSON.parse(await fsp.readFile(vaultFile, 'utf8'));
+    await fsp.writeFile(vaultFile, JSON.stringify({ ...vault, hubAllowReal: allowReal, hubMaxLot: maxLot }), 'utf8');
+    const eng = engineFor(id);
+    await eng.ensureInitialized();
+    const st = eng.getState();
+    if (st.minLot > maxLot || st.maxLot > maxLot) {
+      const minLot = Math.min(maxLot, Number(st.minLot) || 0.01);
+      await eng.setStrategyConfig({ minLot, maxLot: Math.min(maxLot, Number(st.maxLot) || 0.01), lotSize: minLot });
+    }
+    rec.allowReal = allowReal;
+    rec.maxLot = maxLot;
+    await save();
+  }
+
   function applyRemote(data) {
     for (const remote of data.sessions || []) {
       let id;
@@ -490,6 +561,11 @@ function createHubTrader({
       if (rec && (rec.expiresAt || 0) !== expiresAt) {
         rec.expiresAt = expiresAt;
         save();
+      }
+      if (rec?.ready && remote.status === 'READY') {
+        const allowReal = remote.allowReal === true;
+        const maxLot = normalizeMaxLot(remote.maxLot);
+        if (rec.allowReal !== allowReal || rec.maxLot !== maxLot) enqueue(id, () => applyPolicy(id, allowReal, maxLot));
       }
       if (remote.status === 'LEAVING') {
         s.busy = true;
@@ -510,7 +586,14 @@ function createHubTrader({
         if (now() - s.snapshotAt >= SNAPSHOT_MS) {
           s.busy = true;
           enqueue(id, async () => {
-            try { await refreshSnapshot(id); report(id, 'READY'); } finally { s.busy = false; }
+            try {
+              await refreshSnapshot(id);
+              // บอทหยุดอยู่แต่ยังมีไม้ของบอทวางรอ (เช่น ยกเลิกรอบก่อนไม่สำเร็จ) เก็บให้หมด
+              if (eng.initialized && !eng.getState().isRunning && s.snapshot.connected) {
+                await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
+              }
+              report(id, 'READY');
+            } finally { s.busy = false; }
           });
         }
       }
@@ -546,7 +629,13 @@ function createHubTrader({
         retryCleanup();
       }
       for (const [id, s] of runtime) {
-        if (s.engine && isExpired(cfg.sessions[id]) && s.engine.getState().isRunning) s.engine.stopLoop();
+        if (s.engine && isExpired(cfg.sessions[id]) && s.engine.getState().isRunning) {
+          s.engine.stopLoop();
+          enqueue(id, async () => {
+            await stopEngine(id);
+            await cancelBotPending(id);
+          });
+        }
       }
       const sending = [];
       for (const [id, s] of runtime) {
@@ -646,6 +735,10 @@ function createHubTrader({
     load();
     if (!cfg.sessions[id]) return { ok: false, error: 'ไม่พบ Session' };
     await enqueue(id, async () => {
+      if (cfg.sessions[id]?.ready) {
+        await stopEngine(id);
+        await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
+      }
       await wipeProfile(id);
       report(id, 'FAILED', 'Admin ถอดบัญชีนี้ออกจาก Server');
     });

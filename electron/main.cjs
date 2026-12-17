@@ -3566,7 +3566,9 @@ async function getDecryptedMt5Auth(profileId = activeTradingProfileId) {
     password,
     passwordDecryptFailed,
     server: vault.server || '',
-    autoLaunch: vault.autoLaunch !== false
+    autoLaunch: vault.autoLaunch !== false,
+    // สิทธิ์บัญชีเงินจริงและ Lot สูงสุดของ User Hub: mt5Bridge.py ตรวจทุกคำสั่ง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    ...(pid.startsWith('hub_') ? { hubAllowReal: vault.hubAllowReal === true, hubMaxLot: Number(vault.hubMaxLot) || 0.01 } : {})
   };
 }
 

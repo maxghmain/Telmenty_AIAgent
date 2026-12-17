@@ -578,8 +578,17 @@ def _hub_path_error(terminal_path: str) -> Optional[Dict[str, Any]]:
     return {"ok": False, "code": "HUB_PATH_BLOCKED", "error": "ไม่พบ MT5 ของผู้ใช้ Hub คนนี้ ระบบจะไม่ใช้ MT5 ตัวอื่นแทน"}
 
 
+def _hub_lot_cap(payload: Dict[str, Any], vol_min: float, vol_step: float) -> Any:
+    """Lot สูงสุดต่อคำสั่งของ User Hub ที่ Admin ตั้งรายคน (ไม่มีค่า = 0.01) บังคับที่ด่านสุดท้ายก่อนถึงโบรกเกอร์ ไม้สวนก็ห้ามเกิน (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    cap = float(payload.get("hubMaxLot") or 0.01)
+    cap = round(int(cap / vol_step + 1e-9) * vol_step, 2)
+    if cap <= 0 or vol_min > cap:
+        return None, {"ok": False, "code": "HUB_LOT_CAP", "error": f"Lot ขั้นต่ำของโบรกเกอร์ ({vol_min}) เกิน Lot สูงสุดที่ Admin อนุญาต ({payload.get('hubMaxLot') or 0.01})"}
+    return cap, None
+
+
 def _hub_account_error(mt5: Any, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Hub Trader รุ่นแรกรับเฉพาะบัญชี Demo (ACCOUNT_TRADE_MODE_DEMO = 0) และต้องเป็น Terminal + เลขบัญชีของ User คนนั้นจริง (17 ธ.ค. 2026)"""
+    """Hub Trader: ต้องเป็น Terminal + เลขบัญชีของ User คนนั้นจริง รับ Demo (0) เสมอ และรับบัญชีเงินจริง (2) เฉพาะ User ที่ Admin เปิดสิทธิ์ให้ (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     ti = mt5.terminal_info()
     term_dir = _norm_win_path(str(getattr(ti, "path", "") or "")) if ti is not None else ""
     if not term_dir or term_dir != _norm_win_path(os.path.dirname(str(payload.get("path", "") or ""))):
@@ -589,9 +598,10 @@ def _hub_account_error(mt5: Any, payload: Dict[str, Any]) -> Optional[Dict[str, 
         return {"ok": False, "code": "HUB_NO_ACCOUNT", "error": "ยังอ่านข้อมูลบัญชี MT5 ไม่ได้"}
     if str(int(getattr(acc, "login", 0) or 0)) != str(payload.get("login", "") or "").strip():
         return {"ok": False, "code": "HUB_WRONG_ACCOUNT", "error": "MT5 ล็อกอินอยู่คนละบัญชีกับที่ผู้ใช้กรอก"}
-    if int(getattr(acc, "trade_mode", -1)) != 0:
-        return {"ok": False, "code": "HUB_DEMO_ONLY", "error": "Hub Trader รุ่นนี้รับเฉพาะบัญชี Demo"}
-    return None
+    mode = int(getattr(acc, "trade_mode", -1))
+    if mode == 0 or (mode == 2 and payload.get("hubAllowReal") is True):
+        return None
+    return {"ok": False, "code": "HUB_DEMO_ONLY", "error": "บัญชีนี้ไม่ใช่ Demo และยังไม่ได้รับสิทธิ์เทรดบัญชีเงินจริง กรุณาติดต่อ Admin"}
 
 
 def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[str, Any]:
@@ -1059,9 +1069,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "priceOpen": float(o.price_open),
                 "sl": float(o.sl),
                 "tp": float(o.tp),
+                "magic": int(getattr(o, "magic", 0) or 0),
             } for o in orders]
             return {
                 "ok": True,
+                "tradeMode": int(getattr(acc, "trade_mode", -1)) if acc else -1,
                 "login": acc.login if acc else None,
                 "server": acc.server if acc else "",
                 "balance": float(acc.balance) if acc else 0.0,
@@ -1091,6 +1103,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             vol_step = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
             steps = max(1, round(raw_lot / vol_step))
             lot = round(min(vol_max, max(vol_min, steps * vol_step)), 2)
+            if hub_guard:
+                cap, cap_err = _hub_lot_cap(payload, vol_min, vol_step)
+                if cap_err:
+                    return cap_err
+                lot = min(lot, cap)
 
             tick = mt5.symbol_info_tick(sym)
             if tick is None:
@@ -1225,6 +1242,12 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             tick = mt5.symbol_info_tick(sym)
             if not sym_info or not tick:
                 return {"ok": False, "code": "NO_TICK", "error": f"ไม่มีราคา Bid/Ask สำหรับ {sym}"}
+
+            if hub_guard:
+                cap, cap_err = _hub_lot_cap(payload, float(getattr(sym_info, "volume_min", 0.01) or 0.01), float(getattr(sym_info, "volume_step", 0.01) or 0.01))
+                if cap_err:
+                    return cap_err
+                lot = min(lot, cap)
 
             bcap = _extract_broker_cap(sym_info, tick)
             digits = int(bcap["digits"])
