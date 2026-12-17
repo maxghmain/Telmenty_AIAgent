@@ -1937,8 +1937,9 @@ function evaluateM1HtfTrendBias({ h4Candles = [], h1Candles = [], d1Candles = []
   const icon = (d) => (d === 'BUY' ? '🟢เขียว' : (d === 'SELL' ? '🔴แดง' : '⚪โดจิ'));
   const labelTh = `4H:${icon(h4Dir)} • 1H:${icon(h1Dir)} • 1D:${icon(d1Dir)}`;
 
-  if (h4Dir === 'BUY' && h1Dir === 'BUY') {
-    const strong = d1Dir === 'BUY';
+  // ยึด 4H+1H หรือ 1H+1D ตรงกัน (ดู 1H เป็นหลัก ถ้า 1H ตรงกับ 1D ให้เชื่อฝั่งนั้น) (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
+  if ((h4Dir === 'BUY' && h1Dir === 'BUY') || (h1Dir === 'BUY' && d1Dir === 'BUY')) {
+    const strong = h4Dir === 'BUY' && h1Dir === 'BUY' && d1Dir === 'BUY';
     return {
       allowedSide: 'BUY',
       h4Dir, h1Dir, d1Dir,
@@ -1948,8 +1949,8 @@ function evaluateM1HtfTrendBias({ h4Candles = [], h1Candles = [], d1Candles = []
       reason: `แนวโน้มใหญ่ขาขึ้น (${labelTh}) → เน้นฝั่ง BUY`
     };
   }
-  if (h4Dir === 'SELL' && h1Dir === 'SELL') {
-    const strong = d1Dir === 'SELL';
+  if ((h4Dir === 'SELL' && h1Dir === 'SELL') || (h1Dir === 'SELL' && d1Dir === 'SELL')) {
+    const strong = h4Dir === 'SELL' && h1Dir === 'SELL' && d1Dir === 'SELL';
     return {
       allowedSide: 'SELL',
       h4Dir, h1Dir, d1Dir,
@@ -1965,8 +1966,59 @@ function evaluateM1HtfTrendBias({ h4Candles = [], h1Candles = [], d1Candles = []
     hasHtfData,
     strength: 'CONFLICT',
     labelTh,
-    reason: `4H และ 1H ยังไม่ไปทางเดียวกัน (${labelTh}) → รอสอดคล้องกันเพื่อกันโดนลากกิน SL`
+    reason: `1H/4H/1D ยังไม่ไปทางเดียวกัน (${labelTh}) → รอสอดคล้องกันเพื่อกันโดนลากกิน SL`
   };
+}
+
+/** ตรวจว่าเวลาไทย (UTC+7) อยู่ในช่วงค่ำตลาด NY (19:00–01:59 ICT) หรือไม่ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28] */
+function isNyEveningIct(nowMs = Date.now()) {
+  const ict = new Date(Number(nowMs || Date.now()) + 7 * 3600_000);
+  const hr = ict.getUTCHours();
+  return hr >= 19 || hr < 2;
+}
+
+/**
+ * กรองแท่งสะบัดแรง (Spike Guard) เฉพาะ 5 คู่ที่กำไรต่ำกว่า $100 (XAUUSD, GBPUSD, EURUSD, AUDUSD, USDJPY)
+ * ไม่แตะ BTCUSD 100% เพราะ BTCUSD เป็นตัวทำกำไรหลักอยู่แล้ว (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
+ */
+function evaluateNonBtcSpikeGuard({ marketId = '', candles = [], atrM1 = 0 } = {}) {
+  const mId = String(marketId || '').trim().toUpperCase();
+  if (mId === 'BTCUSD') return { blocked: false, reason: 'BTC_EXEMPT' };
+  const safeAtr = Number(atrM1 || 0);
+  if (!(safeAtr > 0) || !Array.isArray(candles) || candles.length < 2) return { blocked: false, reason: 'OK' };
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+  const rLast = Math.abs(Number(last?.high || 0) - Number(last?.low || 0));
+  const rPrev = Math.abs(Number(prev?.high || 0) - Number(prev?.low || 0));
+  const maxRange = Math.max(rLast, rPrev);
+  if (maxRange > safeAtr * 2.2) {
+    return {
+      blocked: true,
+      ratio: Number((maxRange / safeAtr).toFixed(2)),
+      reason: `แท่ง M1 สะบัดแรงผิดปกติ (${(maxRange / safeAtr).toFixed(2)}x ATR) → ข้ามเพื่อกันโดนลาก SL`
+    };
+  }
+  return { blocked: false, reason: 'OK' };
+}
+
+/**
+ * ระบบล็อกกำไรสะสมรายวัน (Daily Profit Lock) ป้องกันปัญหาช่วงเช้าได้ +$100 แล้วช่วงค่ำคืนเหลือ +$20
+ * เมื่อกำไรสะสมวันนี้ (เวลาไทย ICT) เคยแตะเกณฑ์ Arm (>= $20 หรือ >= 2% ของพอร์ต)
+ * หากกำไรถอยลงเหลือ <= 70% ของ Peak วันนี้ → ล็อกการเปิดไม้ใหม่จนถึง 06:00 น. ICT วันถัดไป (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
+ */
+function evaluateDailyProfitLock({ dailyPnlUsd = 0, dailyPeakPnlUsd = 0, balance = 500, armMinUsd = 20, armPct = 2, keepRatio = 0.70 } = {}) {
+  const pnl = Number(dailyPnlUsd || 0);
+  const peak = Math.max(Number(dailyPeakPnlUsd || 0), pnl);
+  const armThreshold = Math.max(Number(armMinUsd || 20), Math.max(10, Number(balance || 500)) * (Number(armPct || 2) / 100));
+  if (peak >= armThreshold && pnl <= peak * Number(keepRatio || 0.70)) {
+    return {
+      locked: true,
+      peakPnlUsd: Number(peak.toFixed(2)),
+      floorPnlUsd: Number((peak * keepRatio).toFixed(2)),
+      reason: `Daily Profit Lock: กำไรวันนี้เคยแตะ +$${peak.toFixed(2)} ถอยมาเหลือ $${pnl.toFixed(2)} (<= ${Math.round(keepRatio * 100)}%) → พักเปิดไม้ใหม่เพื่อเก็บกำไรวันนี้ไว้`
+    };
+  }
+  return { locked: false, peakPnlUsd: Number(peak.toFixed(2)), floorPnlUsd: 0, reason: 'OK' };
 }
 
 /**
@@ -6477,18 +6529,55 @@ class AutoTradingEngine {
       this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้ามการสวนเทรนด์แรง (${htfTrendM5} • RSI ${rsi14.toFixed(1)})`);
       return;
     }
-    // 3.4) กรองทิศทางตามแนวโน้มใหญ่ 4H + 1H + 1D: 4H และ 1H ต้องสีเดียวกันและตรงฝั่งกับสัญญาณ (กันโดนลากกิน SL) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+    // 3.4) กรองทิศทางตามแนวโน้มใหญ่ 4H + 1H + 1D (ยึด 4H+1H หรือ 1H+1D ตรงกัน) (17 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (htfTrend?.hasHtfData && htfTrend.allowedSide !== m1Eval.signal) {
       this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_HTF_TREND_FILTER';
       this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้าม ${m1Eval.signal} เพื่อกันโดนลาก SL: ${htfTrend.reason}`);
       return;
     }
+    // 3.5) Spike Guard เฉพาะ 5 คู่ที่กำไรต่ำกว่า $100 (ไม่แตะ BTCUSD 100%) (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const spikeGuard = evaluateNonBtcSpikeGuard({ marketId, candles, atrM1: atr14 });
+    if (spikeGuard.blocked) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_SPIKE_GUARD';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(spikeGuard.reason);
+      return;
+    }
 
     const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
     const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
-    const reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
+    let reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
     const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
-    const budget = capLotByRiskBudget({ marketId, balance, stopDist: previewSl.stopDist, lot: reqLot, minLot, isCent });
+    // 3.6) Daily Profit Lock ระดับพอร์ต: กันกำไรวันนี้เคยแตะ +$100 แล้วคืนลงเหลือ +$20 (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const ictDayKey = new Date(nowMs + 7 * 3600_000).toISOString().slice(0, 10);
+    const todayClosedPnl = (Array.isArray(this.ledger.closedTrades) ? this.ledger.closedTrades : [])
+      .filter((t) => t?.closedAt && new Date(Date.parse(t.closedAt) + 7 * 3600_000).toISOString().slice(0, 10) === ictDayKey)
+      .reduce((acc, t) => acc + Number(t.pnlUsd || 0), 0);
+    if (!this.dailyProfitPeakByDay) this.dailyProfitPeakByDay = {};
+    const dLock = evaluateDailyProfitLock({
+      dailyPnlUsd: todayClosedPnl,
+      dailyPeakPnlUsd: Number(this.dailyProfitPeakByDay[ictDayKey] || 0),
+      balance
+    });
+    this.dailyProfitPeakByDay[ictDayKey] = dLock.peakPnlUsd;
+    if (dLock.locked) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'DAILY_PROFIT_LOCKED';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(dLock.reason);
+      return;
+    }
+    // 3.7) สำหรับ 5 คู่ที่ไม่ใช่ BTCUSD: ลด Lot ช่วงค่ำ NY (19:00-01:59 ICT) 50% และคุม Risk-Cap 1.5% (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const isNonBtc = String(marketId || '').toUpperCase() !== 'BTCUSD';
+    if (isNonBtc && isNyEveningIct(nowMs)) {
+      reqLot = Math.max(minLot, Number((reqLot * 0.5).toFixed(2)));
+    }
+    const budget = capLotByRiskBudget({
+      marketId,
+      balance,
+      stopDist: previewSl.stopDist,
+      lot: reqLot,
+      minLot,
+      isCent,
+      ...(isNonBtc ? { maxRiskPct: 1.5 } : {})
+    });
     const lot = budget.allowed ? budget.lot : minLot;
 
     const side = m1Eval.signal;
@@ -9549,6 +9638,16 @@ class AutoTradingEngine {
               mHtfFiltered += 1;
               continue;
             }
+            // ซิงค์ Spike Guard เฉพาะ 5 คู่ที่ไม่ใช่ BTCUSD ใน Backtest ตาม [RULE-28] (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const btSpikeGuard = evaluateNonBtcSpikeGuard({
+              marketId: mId,
+              candles: valid.slice(Math.max(0, idx - 2), idx + 1),
+              atrM1: curAtrM1
+            });
+            if (btSpikeGuard.blocked) {
+              mHtfFiltered += 1;
+              continue;
+            }
             // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (วิเคราะห์จาก RSI-14 Exhaustion + EMA Momentum + AI Brain Memory จริง แทนการคัดลอก HTF) (v2.202.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
             const simAiData = simulateBacktestAiAnalysis({
               slice: valid.slice(Math.max(0, idx - 50), idx + 1),
@@ -10774,6 +10873,9 @@ module.exports = {
   detectM1TwoCandleEngulfSetup,
   evaluateM1EngulfBounceSignal,
   buildAiComparisonTag,
+  isNyEveningIct,
+  evaluateNonBtcSpikeGuard,
+  evaluateDailyProfitLock,
   resolveM1InitialSl,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
