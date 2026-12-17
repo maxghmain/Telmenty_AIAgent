@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Hub Trader (electron/hubTrader.cjs) — v2.245.0
+ * Hub Trader (electron/hubTrader.cjs) — v2.246.0
  * ============================================================================
  * บริบททางธุรกิจ:
  *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
@@ -235,6 +235,11 @@ function createHubTrader({
     return s.chain;
   }
 
+  /** เวลาใช้งานของ User หมดแล้ว (เว็บส่ง expiresAt มาให้ เครื่องจึงหยุดบอทได้เองแม้ติดต่อเว็บไม่ได้) */
+  function isExpired(rec) {
+    return Number(rec?.expiresAt) > 0 && now() >= Number(rec.expiresAt);
+  }
+
   function engineFor(id) {
     const s = slot(id);
     if (!s.engine) s.engine = createEngine(profileIdForSession(id));
@@ -396,10 +401,18 @@ function createHubTrader({
     }
   }
 
-  async function leaveSession(id) {
+  /**
+   * force = เวลาใช้งานหมด หรือ Admin เตะออก: หยุดบอทและถอด MT5 ออกทันที ไม่ปิดไม้ (SL/TP ยังอยู่กับโบรกเกอร์)
+   * ไม่ force = User กดออกเอง ต้องปิดไม้ให้หมดก่อน (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async function leaveSession(id, force = false) {
     const rec = cfg.sessions[id];
     try {
       if (!rec) return report(id, 'CLOSED');
+      if (force) {
+        await discardFailedSession(id);
+        return report(id, 'CLOSED');
+      }
       if (rec.ready) {
         engineFor(id).stopLoop();
         const res = await liveSnapshot(id);
@@ -434,6 +447,7 @@ function createHubTrader({
     const id = cmd.sessionId;
     if (!isEnabled() || !cfg.sessions[id]?.ready) throw new Error('Session ยังไม่พร้อมบน Server นี้');
     if (Number(cmd.expiresAt) <= now()) throw new Error('คำสั่งหมดอายุก่อนถึงคิว');
+    if (cmd.type === 'START_BOT' && isExpired(cfg.sessions[id])) throw new Error('หมดอายุการใช้งาน กรุณาติดต่อแอดมิน');
     const eng = engineFor(id);
     await eng.ensureInitialized();
     const p = cmd.payload || {};
@@ -472,9 +486,14 @@ function createHubTrader({
       const s = slot(id);
       if (s.busy || s.report) continue;
       const rec = cfg.sessions[id];
+      const expiresAt = Math.max(0, Number(remote.expiresAt) || 0);
+      if (rec && (rec.expiresAt || 0) !== expiresAt) {
+        rec.expiresAt = expiresAt;
+        save();
+      }
       if (remote.status === 'LEAVING') {
         s.busy = true;
-        enqueue(id, () => leaveSession(id));
+        enqueue(id, () => leaveSession(id, remote.force === true));
       } else if ((remote.status === 'PENDING' || remote.status === 'STARTING') && !rec?.ready) {
         if (!remote.credEnc) { report(id, 'FAILED', 'ไม่มีข้อมูลบัญชีสำหรับเริ่ม Session'); continue; }
         s.busy = true;
@@ -484,6 +503,7 @@ function createHubTrader({
         report(id, 'READY');
       } else if (remote.status === 'READY') {
         if (!rec?.ready) { report(id, 'FAILED', 'ข้อมูล Session บนเครื่อง Server หายไป กรุณาเข้าใหม่'); continue; }
+        if (isExpired(rec)) continue;
         // โปรแกรมเพิ่งเปิดใหม่: สร้าง Engine กลับมา บอทจะทำต่อเองถ้า User เปิดค้างไว้
         const eng = engineFor(id);
         if (!eng.initialized) eng.ensureInitialized().catch((err) => logError('hubTrader:resume', err, { sessionId: id }));
@@ -524,6 +544,9 @@ function createHubTrader({
       if (cfg.cleanup.length && now() - cleanupAt >= 30_000) {
         cleanupAt = now();
         retryCleanup();
+      }
+      for (const [id, s] of runtime) {
+        if (s.engine && isExpired(cfg.sessions[id]) && s.engine.getState().isRunning) s.engine.stopLoop();
       }
       const sending = [];
       for (const [id, s] of runtime) {

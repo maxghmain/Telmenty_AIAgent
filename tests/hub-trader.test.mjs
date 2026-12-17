@@ -396,3 +396,43 @@ test('a user who just joined has a stopped bot until they press start', async (t
   assert.equal(s.calls.started, 0);
   assert.ok(s.calls.stopped >= 1);
 });
+
+test('a forced leave removes the user without closing their open trades', async (t) => {
+  const s = setup(t, { snapshot: { positions: [{ ticket: 7, symbol: 'XAUUSDm', side: 'BUY', volume: 0.01, profit: -3, sl: 1, tp: 2 }] } });
+  await s.joinReady();
+  await s.step({ sessions: [{ ...(await s.remote('LEAVING')), credEnc: '', force: true }] });
+  await s.step({});
+  assert.ok(reports(s.calls).includes('CLOSED'));
+  assert.ok(!reports(s.calls).includes('LEAVE_BLOCKED'));
+  assert.deepEqual(s.calls.closed, []);
+  assert.equal(s.live.positions.length, 1);
+  assert.equal(fs.existsSync(profileDir(s.home)), false);
+  assert.equal(s.hub.getState().sessions.length, 0);
+});
+
+test('a forced leave frees the user even when the MT5 folder is locked, and deletes the password', async (t) => {
+  const s = setup(t, { killFails: true });
+  await s.joinReady();
+  await s.step({ sessions: [{ ...(await s.remote('LEAVING')), credEnc: '', force: true }] });
+  await s.step({});
+  assert.ok(reports(s.calls).includes('CLOSED'));
+  assert.equal(s.hub.getState().sessions.length, 0);
+  assert.equal(fs.existsSync(path.join(profileDir(s.home), 'mt5-vault.json')), false);
+});
+
+test('the bot stops when the user time runs out, even before the web says so', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  const cmd = (id) => ({ id, sessionId: SID, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 30_000 });
+  await s.step({ sessions: [{ ...(await s.remote('READY')), credEnc: '', expiresAt: Date.now() + 400 }], commands: [cmd('c1')] });
+  assert.equal(s.calls.started, 1);
+  await new Promise((r) => setTimeout(r, 500));
+  const before = s.calls.stopped;
+  await s.step({ sessions: [] });
+  assert.ok(s.calls.stopped > before);
+  await s.step({ sessions: [], commands: [cmd('c2')] });
+  await s.step({ sessions: [] });
+  assert.equal(s.calls.started, 1);
+  const res = s.calls.sync.flatMap((b) => b.results).find((r) => r.id === 'c2');
+  assert.equal(res.ok, false);
+});
