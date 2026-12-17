@@ -2346,7 +2346,7 @@ function buildTradingRenderSig(state) {
   const pendingSig = (state.pendingOrders || []).map((p) => `${p.id}:${p.entryPrice}:${p.stopLoss}:${p.takeProfit}`).join(',');
   // รวมสถานะวิเคราะห์รายคู่เงิน (ราคา/สัญญาณ/คะแนน/Vision/AI/เวลา) เพื่อให้หน้าการ์ดอัปเดตทันทีทุกรอบที่สแกน (6 ธ.ค. 2026 ผู้ใช้สั่ง)
   const analysisSig = Object.values(state.latestAnalyses || {})
-    .map((a) => `${a.marketId}:${a.price}:${a.signal}:${a.zoneStatus}:${a.compositeScore}:${a.winProbability}:${a.stopLoss}:${a.takeProfit}:${a.sessionWindow || ''}:${a.visionAnalysis?.checkedAt || ''}:${a.aiAnalysis?.checkedAt || ''}`)
+    .map((a) => `${a.marketId}:${a.price}:${a.signal}:${a.zoneStatus}:${a.compositeScore}:${a.winProbability}:${a.stopLoss}:${a.takeProfit}:${a.sessionWindow || ''}:${a.visionAnalysis?.checkedAt || ''}:${a.aiAnalysis?.checkedAt || ''}:${a.feedError || ''}`)
     .join(';');
   // รวมลายเซ็นแท่งเทียนล่าสุดของคู่เงินที่แสดงบนกราฟ เพื่อให้กราฟวิ่งเรียลไทม์ทุกแท่ง/ทุก Tick แม้ราคาปิดเท่าเดิม (15 ธ.ค. 2026 ผู้ใช้สั่ง)
   const selM = state.latestAnalyses?.[selectedChartMarketId];
@@ -2629,6 +2629,18 @@ function renderTradingMonitor(state) {
     const entries = allMarkets.map((id) => ({ id, data: state.latestAnalyses?.[id] || null }));
     marketsGrid.innerHTML = entries.map(({ id, data: m }) => {
       const isOn = enabledSet.has(id);
+      // คู่ที่โหลดราคาไม่ได้: บอกเหตุผลจริงแทนการค้างที่ SYNCING (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-14]
+      if (m?.feedError) {
+        const feedMsg = currentLang === 'th' ? 'โหลดข้อมูลราคาไม่ได้ กำลังลองใหม่อัตโนมัติ' : (currentLang === 'ja' ? '価格データを読み込めません。自動で再試行中' : 'Price data unavailable. Retrying automatically');
+        return `
+        <div class="trading-market-card" style="opacity:${isOn ? '0.78' : '0.45'};">
+          <div class="inline-row" style="justify-content:space-between; align-items:center;">
+            <strong>${escapeHtml(id)}</strong>
+            <span class="badge badge-warn">${isOn ? 'NO DATA' : 'PAUSED'}</span>
+          </div>
+          <div class="muted" style="font-size:12px; margin-top:8px; color:#fbbf24;" title="${escapeHtml(m.feedError)}">⚠️ ${escapeHtml(feedMsg)}</div>
+        </div>`;
+      }
       if (!m) {
         return `
         <div class="trading-market-card" style="opacity:${isOn ? '0.78' : '0.45'};">

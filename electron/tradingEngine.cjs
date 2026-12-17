@@ -6472,6 +6472,8 @@ class AutoTradingEngine {
       aiAnalysis: aiData,
       aiTtlSec,
       reasons,
+      // ใส่แท่งล่าสุดทุกรอบ ไม่งั้นแท่งที่ค้างมาจากตอน PAUSED จะถูกก๊อปต่อและกราฟไม่ขยับ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+      recentCandles: this.runtimeCandles[marketId],
       disabledByUser: !isMarketEnabled,
       updatedAt: new Date().toISOString()
     };
@@ -7380,6 +7382,25 @@ class AutoTradingEngine {
     });
   }
 
+  markMarketFeedError(marketId, err) {
+    const detail = String(err?.message || err).slice(0, 160);
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      signal: 'HOLD',
+      confirmedSignal: 'HOLD',
+      feedError: detail,
+      updatedAt: new Date().toISOString()
+    };
+    if (!this.feedErrorLoggedAt) this.feedErrorLoggedAt = {};
+    if ((Date.now() - Number(this.feedErrorLoggedAt[marketId] || 0)) >= 60_000) {
+      this.feedErrorLoggedAt[marketId] = Date.now();
+      this.logError('trading:marketFeed', new Error(`${marketId}: ${detail}`));
+    }
+    this.onStateUpdate(this.getState());
+  }
+
   refreshLiveViewReadOnly() {
     if (this.loopActive && this.ledger.autoEnabled) return Promise.resolve(this.getState());
     if (this.liveViewInFlight) return this.liveViewInFlight;
@@ -7435,6 +7456,7 @@ class AutoTradingEngine {
           const prev = this.ledger.latestAnalyses[m] || { marketId: m, signal: 'HOLD', confirmedSignal: 'HOLD' };
           this.ledger.latestAnalyses[m] = {
             ...prev,
+            feedError: null,
             price: feed.price || Number(recent[recent.length - 1]?.close || prev.price || 0),
             recentCandles: recent,
             updatedAt: new Date().toISOString()
@@ -7592,9 +7614,14 @@ class AutoTradingEngine {
         const hasExistingExposure = (this.ledger.openPositions || []).some((p) => p.marketId === marketId)
           || (this.ledger.pendingOrders || []).some((p) => p.marketId === marketId);
         if (!isMarketEnabled && !hasExistingExposure) {
-          if (this.ledger.latestAnalyses?.[marketId]) {
+          // คู่ที่ปิดแล้วไม่ได้ลองโหลดต่อ จึงไม่ค้างป้ายโหลดไม่ได้ไว้
+          const off = this.ledger.latestAnalyses?.[marketId];
+          if (off?.feedError && !(Number(off.price) > 0)) {
+            delete this.ledger.latestAnalyses[marketId];
+          } else if (off) {
             this.ledger.latestAnalyses[marketId] = {
-              ...this.ledger.latestAnalyses[marketId],
+              ...off,
+              feedError: null,
               disabledByUser: true,
               signal: 'HOLD',
               confirmedSignal: 'HOLD'
@@ -7631,19 +7658,41 @@ class AutoTradingEngine {
         }
         const headlines = Array.isArray(cachedNews?.headlines) ? cachedNews.headlines : [];
         if (candles.length < 25) {
-          const yRes = await fetchYahooCandles(spec.yahooSymbol, '1m', '2d', false);
-          candles = yRes.candles;
-          livePrice = yRes.livePrice;
+          // ดัก error รายคู่: คู่ที่โหลดไม่ได้ให้ขึ้นเหตุผลบนการ์ด แล้วสแกน/ดูแลไม้ของคู่ถัดไปต่อ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+          try {
+            const yRes = await fetchYahooCandles(spec.yahooSymbol, '1m', '2d', false);
+            candles = yRes.candles;
+            livePrice = yRes.livePrice;
+          } catch (feedErr) {
+            this.markMarketFeedError(marketId, feedErr);
+            continue;
+          }
         }
+        if (this.ledger.latestAnalyses?.[marketId]?.feedError) delete this.ledger.latestAnalyses[marketId].feedError;
         // Merge แท่งเทียนล่าสุดเข้ากับประวัติย้อนหลัง 30 ชม. เพื่อให้คำนวณ Session เมื่อวาน & โซนของถูก/แพงได้ตลอด (2 ธ.ค. ผู้ใช้สั่ง)
         if (candles.length > 0) {
           if (!this.historyCandles) this.historyCandles = {};
-          const prevHist = Array.isArray(this.historyCandles[marketId]) ? this.historyCandles[marketId] : [];
+          let prevHist = Array.isArray(this.historyCandles[marketId]) ? this.historyCandles[marketId] : [];
+          const barMs = (c) => Date.parse(c?.openTime || c?.time || '');
+          // ชุดใหม่ไม่ซ้อนกับประวัติเดิม = คู่นี้ถูกปิดไว้นาน ต่อกันจะเป็นรู ให้ทิ้งของเก่าและโหลดเต็มใหม่เฉพาะคู่นี้ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+          if (feedSource === 'MT5_REALTIME' && prevHist.length > 0 && barMs(candles[0]) > barMs(prevHist[prevHist.length - 1])) {
+            prevHist = [];
+            if (candles.length < 300) {
+              const fullRes = await getMt5MarketSnapshot([marketId], M5_ONLY_TIMEFRAME, 300, mt5Auth || {}).catch(() => null);
+              const full = fullRes?.ok ? fullRes.markets?.[marketId] : null;
+              if (Array.isArray(full?.candles) && full.candles.length > candles.length) {
+                candles = full.candles;
+                livePrice = Number(full.livePrice || livePrice);
+                brokerCap = full.brokerCap || brokerCap;
+              }
+            }
+          }
           if (prevHist.length > 0 && candles.length <= 400) {
             const byKey = new Map();
             for (const c of prevHist) byKey.set(c.openTime || c.time, c);
             for (const c of candles) byKey.set(c.openTime || c.time, c);
-            candles = Array.from(byKey.values()).slice(-1800);
+            // เรียงตามเวลา: แท่งเก่ากว่าที่ MT5 เพิ่งโหลดเสร็จต้องไม่ไปต่อท้ายแท่งล่าสุด
+            candles = Array.from(byKey.values()).sort((a, b) => barMs(a) - barMs(b)).slice(-1800);
           }
           this.historyCandles[marketId] = candles.slice(-1800);
         }
