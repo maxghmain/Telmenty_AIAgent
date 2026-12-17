@@ -92,25 +92,27 @@ test('finalize compares against the real close and strips the shadow state', () 
   assert.equal(ledger.goldSlShadow.trades, 2);
 });
 
-test('engine: closePositionRecord counts the shadow result and keeps slShadow out of history', () => {
+test('engine: closePositionRecord counts the shadow result and keeps slShadow out of history', async () => {
+  const nodeFs = createRequire(import.meta.url)('fs');
+  const dir = nodeFs.mkdtempSync(createRequire(import.meta.url)('path').join(createRequire(import.meta.url)('os').tmpdir(), 'gold-shadow-test-'));
   const { AutoTradingEngine } = createRequire(import.meta.url)('../electron/tradingEngine.cjs');
   const written = [];
   const eng = Object.create(AutoTradingEngine.prototype);
   Object.assign(eng, {
-    ledgerPath: '',
+    ledgerPath: dir + '/ledger.json',
     ledger: { balanceUsd: 100, totalPnlUsd: 0, wins: 0, losses: 0, peakBalanceUsd: 100, maxDrawdownPct: 0, closedTrades: [], activePlans: {} },
     recordTradeExperience() {},
     recordTradeOrderJournal(c) { written.push(c); },
     recordSlippageCase() {},
     pushActivity() {}
   });
-  const fs = createRequire(import.meta.url)('fs');
-  const orig = fs.promises.appendFile;
-  fs.promises.appendFile = async () => {};
   try {
     eng.closePositionRecord({ ...mk(), slShadow: { sl: null, exit: null } }, 3681, 'TEST', { exactPnlUsd: 5 });
+    const log = dir + '/gold-sl-shadow.jsonl';
+    for (let k = 0; k < 100 && !nodeFs.existsSync(log); k += 1) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(nodeFs.existsSync(log));
   } finally {
-    fs.promises.appendFile = orig;
+    nodeFs.rmSync(dir, { recursive: true, force: true });
   }
   assert.equal(eng.ledger.goldSlShadow.trades, 1);
   assert.equal('slShadow' in eng.ledger.closedTrades[0], false);
