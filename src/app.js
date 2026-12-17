@@ -3407,13 +3407,24 @@ async function init() {
       const backtestLeverage = Number.isFinite(rawBtLev) && rawBtLev > 0 ? Math.max(1, Math.min(5000, Math.round(rawBtLev))) : 500;
       if (btn) btn.disabled = true;
       showToast(`กำลังทดสอบย้อนหลัง ${days} วัน • ทุน $${backtestBalance.toLocaleString()} • 1:${backtestLeverage} • Lot ${backtestLot.toFixed(2)} (Tick-by-Tick)...`);
+      // แสดงความคืบหน้าระหว่างรัน และบอกสาเหตุเมื่อรันไม่สำเร็จ แทนการเงียบ (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+      backtestPlayer.renderStatus(box, { phase: 'LOAD' });
+      const offProgress = api.onTradingBacktestProgress?.((p) => backtestPlayer.renderStatus(box, p));
       try {
         const res = await api.runTradingBacktest7d?.({ days, backtestLot, backtestBalance, backtestLeverage });
+        offProgress?.();
         latestBacktestReport = res?.ok ? res : null;
-        if (box && res?.ok) {
-          backtestPlayer.renderPanel(box, res);
+        if (res?.ok) {
+          if (box) backtestPlayer.renderPanel(box, res);
+        } else {
+          backtestPlayer.renderStatus(box, { error: res?.error || 'ไม่ได้รับผลการทดสอบ / No result returned.' });
         }
+      } catch (err) {
+        offProgress?.();
+        latestBacktestReport = null;
+        backtestPlayer.renderStatus(box, { error: err?.message || String(err) });
       } finally {
+        offProgress?.();
         if (btn) btn.disabled = false;
       }
     };

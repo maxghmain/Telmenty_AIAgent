@@ -7949,49 +7949,50 @@ test('Tick-by-Tick Realistic Backtest (Zero-Order Fix, Capital/Leverage/Margin &
     const t = new Date(baseMs + i * 60_000).toISOString();
     if (i === 35) {
       // แท่งแรก: เขียว
-      candles.push({ openTime: t, open: p, high: p + 1.2, low: p - 0.2, close: p + 1.0 });
-      p = p + 1.0;
+      candles.push({ openTime: t, open: p, high: p + 12, low: p - 2, close: p + 10 });
+      p = p + 10;
     } else if (i === 36) {
       // แท่งสอง: แดงกินเขียวลงมา -> เตรียมรอเด้งแดงแล้วเปิด BUY
-      candles.push({ openTime: t, open: p + 0.1, high: p + 0.2, low: p - 2.0, close: p - 1.5 });
-      p = p - 1.5;
+      candles.push({ openTime: t, open: p + 1, high: p + 2, low: p - 20, close: p - 15 });
+      p = p - 15;
     } else if (i === 37) {
       // แท่งสาม: ย่อแดงลงมาแตะโซนเด้งแล้ววิ่งขึ้น
-      candles.push({ openTime: t, open: p, high: p + 3.0, low: p - 1.2, close: p + 2.5 });
-      p = p + 2.5;
+      candles.push({ openTime: t, open: p, high: p + 30, low: p - 12, close: p + 25 });
+      p = p + 25;
     } else {
-      const next = Number((p + 0.4).toFixed(2));
-      candles.push({ openTime: t, open: p, high: next + 0.3, low: p - 0.2, close: next });
+      const next = Number((p + 4).toFixed(2));
+      candles.push({ openTime: t, open: p, high: next + 3, low: p - 2, close: next });
       p = next;
     }
   }
 
+  // ใช้ BTCUSD เพราะแท่งสะบัดในชุดทดสอบนี้จะโดน Spike Guard ของคู่อื่น (v2.239.0) (17 ธ.ค. 2026)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-bt-v2194-'));
   try {
     const engine = new AutoTradingEngine({ dataDir: tmpDir });
     // 2A) ทดสอบทุนเพียงพอ ($500, Leverage 1:500, Lot 0.05) -> ต้องออก Order จริงและแนบ ticks สำหรับ Replay
     const repOk = await engine.runSevenDayBacktest({
       days: 7,
-      marketId: 'XAUUSD',
+      marketId: 'BTCUSD',
       backtestLot: 0.05,
       backtestBalance: 500,
       backtestLeverage: 500,
-      candlesByMarket: { XAUUSD: candles }
+      candlesByMarket: { BTCUSD: candles }
     });
     assert.equal(repOk.ok, true);
     assert.equal(repOk.backtestBalance, 500);
     assert.equal(repOk.backtestLeverage, 500);
     assert.ok(repOk.totalTrades >= 1 || repOk.maxMarginUsed > 0, `Expected Backtest to open at least 1 order, got totalTrades=${repOk.totalTrades}, htfFiltered=${repOk.htfFiltered}`);
-    assert.ok(Array.isArray(repOk.candlesByMarket?.XAUUSD?.[0]?.ticks) && repOk.candlesByMarket.XAUUSD[0].ticks.length >= 2, 'Replay candles must include sub-bar ticks');
+    assert.ok(Array.isArray(repOk.candlesByMarket?.BTCUSD?.[0]?.ticks) && repOk.candlesByMarket.BTCUSD[0].ticks.length >= 2, 'Replay candles must include sub-bar ticks');
 
-    // 2B) ทดสอบทุนไม่พอ ($10, Leverage 1:100, Lot 1.0 -> ต้องใช้ Margin ~$3,000) -> ต้องโดน Margin Reject
+    // 2B) ทดสอบทุนไม่พอ ($10, Leverage 1:10, Lot 1.0 -> ต้องใช้ Margin ~$30) -> ต้องโดน Margin Reject
     const repLowMargin = await engine.runSevenDayBacktest({
       days: 7,
-      marketId: 'XAUUSD',
+      marketId: 'BTCUSD',
       backtestLot: 1.0,
       backtestBalance: 10,
-      backtestLeverage: 100,
-      candlesByMarket: { XAUUSD: candles }
+      backtestLeverage: 10,
+      candlesByMarket: { BTCUSD: candles }
     });
     assert.ok(repLowMargin.marginRejectedCount >= 1, `Expected marginRejectedCount >= 1, got ${repLowMargin.marginRejectedCount}`);
   } finally {
@@ -8462,4 +8463,49 @@ test('Broker MT5 Catalog & 1-Click Auto-Installer per Broker (v2.226.0)', () => 
   assert.match(mainCjs, /ensureIsolatedProfileMt5Path\(id, cleanBrokerId\)/, 'trading:addProfile must pass brokerId to ensureIsolatedProfileMt5Path');
   assert.match(indexHtml, /id="select-multi-broker-preset"/, 'Multi-Broker modal must include Broker preset selector');
   assert.match(appJs, /addTradingProfile\?\.\(\{ name, brokerLabel, brokerId \}\)/, 'Renderer must send brokerId when adding profile');
+});
+
+test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timeline', async () => {
+  const osMod = require('node:os');
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const make = (start, step) => {
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    let p = start;
+    return Array.from({ length: 3000 }, (_, i) => {
+      const o = p;
+      p = o + (rnd() - 0.47) * step * 4;
+      return { openTime: new Date(Date.UTC(2026, 11, 10) + i * 60_000).toISOString(), open: o, close: p, high: Math.max(o, p) + rnd() * step, low: Math.min(o, p) - rnd() * step };
+    });
+  };
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'telmenty-bt-v2247-'));
+  try {
+    const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    engine.ledger.enabledMarkets = ['XAUUSD', 'BTCUSD'];
+    const phases = [];
+    const rep = await engine.runSevenDayBacktest({
+      backtestBalance: 5000,
+      onProgress: (p) => phases.push(p.phase),
+      candlesByMarket: { XAUUSD: make(2600, 1), BTCUSD: make(90000, 40), EURUSD: make(1.1, 0.0004) }
+    });
+    assert.equal(rep.ok, true);
+    assert.deepEqual(rep.markets, ['XAUUSD', 'BTCUSD']);
+    assert.deepEqual(Object.keys(rep.perMarketStats).sort(), ['BTCUSD', 'XAUUSD']);
+    assert.ok(rep.totalTrades > 0);
+    const times = rep.exportTrades.map((t) => t.closedAt);
+    assert.deepEqual(times, [...times].sort());
+    // เส้นเงินต้องเดินตามเวลา ไม่ใช่จบคู่แรกแล้วค่อยเริ่มคู่ที่สอง
+    const curveTimes = rep.equityCurve.map((e) => e.at).filter(Boolean);
+    assert.deepEqual(curveTimes, [...curveTimes].sort());
+    assert.ok(phases.includes('LOAD') && phases.includes('RUN') && phases.includes('DONE'));
+    assert.equal(rep.approximate, false);
+    assert.ok(rep.gateCounts && typeof rep.gateCounts.dailyLock === 'number');
+
+    engine.ledger.enabledMarkets = ['XAUUSD'];
+    const one = await engine.runSevenDayBacktest({ days: 30, candlesByMarket: { XAUUSD: make(2600, 1) } });
+    assert.deepEqual(one.markets, ['XAUUSD']);
+    assert.equal(one.approximate, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

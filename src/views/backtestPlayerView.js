@@ -53,6 +53,31 @@ export function createBacktestPlayerController({ api, showToast }) {
     return fallback.filter((t) => t.marketId === marketId);
   }
 
+  /** สถานะระหว่างรัน / ข้อความเมื่อ Backtest ล้มเหลว (17 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  function renderStatus(box, status = {}) {
+    if (!box) return;
+    stopPlayback();
+    box.classList.remove('hidden');
+    box.textContent = '';
+    const line = document.createElement('div');
+    line.style.fontSize = '12px';
+    if (status.error) {
+      line.style.color = '#f87171';
+      line.textContent = `⚠️ Backtest ไม่สำเร็จ / Backtest failed: ${status.error}`;
+      box.appendChild(line);
+      return;
+    }
+    const pct = status.total > 0 ? Math.min(100, Math.round((status.done / status.total) * 100)) : 0;
+    line.textContent = status.phase === 'LOAD'
+      ? `⏳ กำลังดึงราคาย้อนหลัง / Loading prices${status.marketId ? ` • ${status.marketId}` : ''}...`
+      : `⏳ กำลังจำลองการเทรด / Simulating... ${pct}%`;
+    const bar = document.createElement('progress');
+    bar.max = 100;
+    if (status.phase !== 'LOAD') bar.value = pct;
+    bar.style.cssText = 'width:100%; height:6px; margin-top:6px;';
+    box.append(line, bar);
+  }
+
   function renderPanel(box, report) {
     if (!box || !report?.ok) return;
     stopPlayback();
@@ -88,6 +113,8 @@ export function createBacktestPlayerController({ api, showToast }) {
       <div class="muted" style="font-size:12px; margin-top:4px;">เทรด ${Number(report.totalTrades || 0)} ไม้ • Winrate ${Number(report.winRate || 0)}% (<span style="color:#34d399;">${Number(report.wins || 0)} กำไร</span> / <span style="color:#f87171;">${Number(report.losses || 0)} ขาดทุน</span>) • PF ${Number(report.profitFactor || 0)} • MaxDD ${Number(report.maxDrawdownPct || 0)}%</div>
       <div class="muted" style="font-size:11px; margin-top:2px;">💼 ทุนตั้งต้น $${Number(report.startBalance || 0).toLocaleString()} → คงเหลือ $${Number(report.endBalance || 0).toLocaleString()} • ⚡ Leverage 1:${Number(report.backtestLeverage || 500)} • 📦 BT Lot ${Number(report.backtestLot || 0.01).toFixed(2)} • 🛡️ Max Margin $${Number(report.maxMarginUsed || 0).toFixed(2)}${Number(report.marginRejectedCount || 0) > 0 ? ` • <span style="color:#fbbf24;">Margin ไม่พอ ${Number(report.marginRejectedCount)} ครั้ง</span>` : ''}${Number(report.stopOutCount || 0) > 0 ? ` • <span style="color:#f87171; font-weight:700;">Stop-Out ${Number(report.stopOutCount)} ครั้ง</span>` : ''}</div>
       ${report.riskMetrics ? `<div class="muted" style="font-size:11px; margin-top:2px;">📊 Risk MT5: MaxDD <span style="color:#f87171; font-weight:600;">-$${Number(report.riskMetrics.maxDrawdownUsd || 0).toFixed(2)} (${Number(report.riskMetrics.maxDrawdownPct || report.maxDrawdownPct || 0).toFixed(2)}%)</span> • Sharpe ${Number(report.riskMetrics.sharpeRatio || 0).toFixed(2)} • Recovery ${Number(report.riskMetrics.recoveryFactor || 0).toFixed(2)} • Payoff $${Number(report.riskMetrics.expectedPayoff || 0).toFixed(2)}/ไม้ • Consec ${Number(report.riskMetrics.maxConsecutiveWins || 0)}W/${Number(report.riskMetrics.maxConsecutiveLosses || 0)}L</div>` : ''}
+      ${report.approximate ? '<div style="font-size:11px; margin-top:4px; color:#fbbf24;" data-tip="กลยุทธ์จริงใช้แท่ง M1 ช่วงที่ยาวกว่า 7 วันต้องใช้แท่งที่ใหญ่กว่า ผลจึงคลาดเคลื่อนได้มาก">≈ ผลโดยประมาณ / Approximate (ใช้แท่งใหญ่กว่า M1)</div>' : ''}
+      <div class="muted" style="font-size:11px; margin-top:2px;" data-tip="ไม่ได้จำลอง: การพักช่วงข่าวแดง, การกักกันชั่วคราวของสมอง AI ณ เวลานั้น และคำตอบของ Cloud AI">ℹ️ ไม่รวมการพักช่วงข่าวแดง / News blackout not simulated</div>
       <div id="bt-market-pills" class="inline-row" style="gap:6px; flex-wrap:wrap; margin-top:6px;">
         ${perMarketEntries.map(([m, s]) => {
           const mp = Number(s?.pnlUsd || 0);
@@ -443,5 +470,5 @@ export function createBacktestPlayerController({ api, showToast }) {
     });
   }
 
-  return { renderPanel, stopPlayback };
+  return { renderStatus, renderPanel, stopPlayback };
 }

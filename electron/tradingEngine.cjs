@@ -9162,7 +9162,7 @@ class AutoTradingEngine {
   /**
    * ทดสอบย้อนหลังหลายช่วงเวลา (7 / 30 / 60 / 90 / 180 / 365 วัน) ด้วย Dynamic Unfixed Scalping (ให้ AI คำนวณเลือกแผน) (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, backtestLot = null, backtestBalance = null, backtestLeverage = null, stopOutLevelPct = 20, candlesByMarket = null, aiPreferredPlans = null } = {}) {
+  async runSevenDayBacktest({ days = 7, marketId = 'ALL', fractalPeriod = null, minLot = null, maxLot = null, backtestLot = null, backtestBalance = null, backtestLeverage = null, stopOutLevelPct = 20, candlesByMarket = null, aiPreferredPlans = null, onProgress = null } = {}) {
     const cleanDays = Math.max(7, Math.min(365, Math.round(Number(days || 7))));
     const cleanPeriod = Math.max(1, Math.min(5, Math.round(Number(fractalPeriod ?? this.ledger.fractalPeriod ?? 2))));
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
@@ -9189,9 +9189,44 @@ class AutoTradingEngine {
     const cleanLeverage = Math.max(1, Math.min(5000, Math.round(rawBtLev)));
     this.ledger.backtestLeverage = cleanLeverage;
     const cleanStopOutPct = Math.max(0, Math.min(80, Number(stopOutLevelPct ?? 20)));
+    // ทดสอบเฉพาะคู่เงินที่เปิดเทรดจริงอยู่ (ledger.enabledMarkets) ให้ผลตรงกับพอร์ตจริง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
     const targetMarkets = marketId && marketId !== 'ALL' && TRADING_MARKETS[marketId]
       ? [marketId]
-      : Object.keys(TRADING_MARKETS);
+      : normalizeEnabledMarkets(this.ledger.enabledMarkets);
+    if (targetMarkets.length === 0) {
+      return { ok: false, error: 'ยังไม่ได้เปิดคู่เงินสำหรับเทรด กรุณาเปิดอย่างน้อย 1 คู่ก่อนทดสอบย้อนหลัง / No trading pair is enabled.' };
+    }
+    const reportProgress = (p) => {
+      if (typeof onProgress !== 'function') return;
+      try { onProgress(p); } catch { /* หน้าจอปิดไปแล้ว ไม่ให้กระทบการคำนวณ */ }
+    };
+    let approximate = false;
+    let doneBars = 0;
+    let gateCounts = { slCooldown: 0, impulse: 0, dailyLock: 0 };
+    // บัญชีเดียวใช้ร่วมกันทุกคู่: Free Margin และ Stop-Out ต้องนับไม้ที่เปิดค้างของคู่อื่นด้วย
+    const openBook = new Map();
+    const readAccount = () => {
+      let floating = 0;
+      let margin = 0;
+      for (const read of openBook.values()) {
+        const a = read();
+        floating += a.floating;
+        margin += a.margin;
+      }
+      return { floating, margin, equity: simBalance + floating, freeMargin: simBalance + floating - margin };
+    };
+    // กำไรปิดแล้วของวัน (เวลาไทย) ณ เวลาจำลอง ใช้กับ Daily Profit Lock ชุดเดียวกับ Live
+    const dailyPeakByDay = {};
+    const ictDay = (ms) => new Date(ms + 7 * 3600_000).toISOString().slice(0, 10);
+    const closedPnlOfDay = (dayKey) => {
+      let sum = 0;
+      for (let i = closedTrades.length - 1; i >= 0; i -= 1) {
+        const ms = Date.parse(closedTrades[i].closedAt || '');
+        if (!Number.isFinite(ms) || ictDay(ms) !== dayKey) break;
+        sum += Number(closedTrades[i].pnlUsd || 0);
+      }
+      return sum;
+    };
 
     const auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
     let simBalance = startBal;
@@ -9260,7 +9295,9 @@ class AutoTradingEngine {
       });
     };
 
-    for (const mId of targetMarkets) {
+    // แต่ละคู่เป็น generator ที่หยุดรอทุกต้นแท่ง เพื่อให้ตัวจัดคิวด้านล่างเดินทุกคู่บนเส้นเวลาเดียวกัน
+    const runMarket = async function* runMarket(mId) {
+      reportProgress({ phase: 'LOAD', marketId: mId });
       const spec = TRADING_MARKETS[mId];
       const slSettings = await this.loadOrderManagerSlSettings(mId);
       const defaultSpread = Math.max(Math.pow(10, -spec.decimals) * 10, (slSettings.pipSize || 0.01) * 1.2);
@@ -9350,8 +9387,10 @@ class AutoTradingEngine {
       if (valid.length < 30) {
         perMarketStats[mId] = { bars: valid.length, trades: 0, wins: 0, losses: 0, pnlUsd: 0 };
         replayCandlesByMarket[mId] = [];
-        continue;
+        return;
       }
+      // กลยุทธ์จริงเป็น M1 ถ้าได้แท่งใหญ่กว่านั้น ผลเป็นได้แค่ค่าประมาณ
+      if (cleanDays > 7) approximate = true;
       const replayOffset = Math.max(0, valid.length - 2000);
       // แนบ Sub-Bar Ticks (bid/ask 8-10 จุดต่อแท่ง) เพื่อให้ Strategy Tester Replay กราฟวิ่งทีละ Tick แบบแท่งเทียนค่อยๆ ขยับจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       replayCandlesByMarket[mId] = valid.slice(replayOffset).map((c) => {
@@ -9394,14 +9433,31 @@ class AutoTradingEngine {
       let mMaxMarginUsed = 0;
       let cachedHtfBias = null;
       let cachedHtfIdx = -999;
+      let slCooldownUntilMs = 0;
+      let lastBid = 0;
+      let lastAsk = 0;
+      openBook.set(mId, () => (openPos
+        ? {
+          margin: Number(openPos.marginUsed || 0),
+          floating: (openPos.side === 'BUY' ? lastBid - openPos.entryPrice : openPos.entryPrice - lastAsk) * openPos.units
+        }
+        : { margin: 0, floating: 0 }));
       const startIdx = 3;
 
       for (let idx = startIdx; idx < valid.length; idx += 1) {
-        if ((idx - startIdx) > 0 && (idx - startIdx) % 150 === 0) {
-          await new Promise((resolve) => setImmediate(resolve));
-        }
         const bar = valid[idx];
         const barTime = String(bar.openTime || bar.time || idx);
+        const parsedBarMs = Date.parse(barTime);
+        const barMs = Number.isFinite(parsedBarMs) ? parsedBarMs : idx * 60_000;
+        yield barMs;
+        doneBars += 1;
+        if (doneBars % 150 === 0) {
+          reportProgress({ phase: 'RUN', done: doneBars, total: totalBars });
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        // ATR / RSI / แนวโน้มสั้น คำนวณจากแท่งที่ปิดแล้ว ด้วยสูตรชุดเดียวกับ Live
+        const closedBars = valid.slice(Math.max(0, idx - 60), idx);
+        const curAtrM1 = calcATR(closedBars.slice(-30), 14);
         // คำนวณแนวโน้ม HTF (H4 / H1 / D1) จากแท่งย้อนหลังทุก 15 แท่ง ให้ตรงกับระบบเทรดจริง v2.184.0 (15 ธ.ค. 2026 ผู้ใช้สั่ง)
         if ((idx - cachedHtfIdx) >= 15 || !cachedHtfBias) {
           const histSlice = valid.slice(Math.max(0, idx - 1440), idx + 1);
@@ -9423,6 +9479,8 @@ class AutoTradingEngine {
           const askPx = Number(tkObj.ask);
           const curSpread = Math.max(brokerCap.point, Number((askPx - px).toFixed(spec.decimals)));
           const curCap = { ...brokerCap, bid: px, ask: askPx, spread: curSpread };
+          lastBid = px;
+          lastAsk = askPx;
 
           // 1) บริหารไม้ที่เปิดอยู่: ตรวจ Recovery Breakeven Close -> ชน SL (พร้อม Trigger Stop-Reverse) -> เลื่อน Trailing SL
           if (openPos) {
@@ -9431,12 +9489,14 @@ class AutoTradingEngine {
             const floatingPnlUsd = Number((floatingDiff * openPos.units).toFixed(2));
 
             // 1A-0) ตรวจ Margin Stop-Out ทุก Tick ตามสภาพแวดล้อมโบรกเกอร์จริง (Equity <= 0 หรือ Margin Level <= stopOutLevelPct) (15 ธ.ค. 2026 ผู้ใช้สั่ง)
-            const curEquity = Number((simBalance + floatingPnlUsd).toFixed(2));
+            const acct = readAccount();
+            const curEquity = Number(acct.equity.toFixed(2));
             const curMarginUsed = Number(openPos.marginUsed || 0);
-            const curMarginLevelPct = curMarginUsed > 0 ? (curEquity / curMarginUsed) * 100 : 99999;
+            const curMarginLevelPct = acct.margin > 0 ? (curEquity / acct.margin) * 100 : 99999;
             if (curEquity <= 0 || curMarginLevelPct <= cleanStopOutPct) {
               const exitPrice = Number(refClosePx.toFixed(spec.decimals));
-              simBalance = Math.max(0, curEquity);
+              simBalance = Math.max(0, Number((simBalance + floatingPnlUsd).toFixed(2)));
+              slCooldownUntilMs = barMs + 180_000;
               if (simBalance > peakBalance) peakBalance = simBalance;
               const dd = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 100;
               if (dd > maxDrawdownPct) maxDrawdownPct = dd;
@@ -9606,6 +9666,7 @@ class AutoTradingEngine {
               else mLosses += 1;
               mPnl = Number((mPnl + pnlUsd).toFixed(2));
               const closeReason = (openPos.trailingActivated || openPos.breakEvenActivated) ? 'M1_TRAILING_SL_CLOSE' : 'STOP_LOSS';
+              if (pnlUsd < 0) slCooldownUntilMs = barMs + 180_000;
               updateRecoveryLedgerOnClose(btRecoveryLedger, {
                 marketId: mId,
                 pnlUsd,
@@ -9647,12 +9708,12 @@ class AutoTradingEngine {
                   entryPrice: revEntry,
                   brokerCap: curCap,
                   slSettings,
-                  decimals: spec.decimals
+                  decimals: spec.decimals, atrM1: curAtrM1
                 });
                 if (revInitSl) {
                   const revLot = cleanBacktestLot;
                   const revMargin = computeRequiredMarginUsd(mId, revLot, revEntry, cleanLeverage, isCent);
-                  if (simBalance <= 0 || simBalance < revMargin) {
+                  if (simBalance <= 0 || readAccount().freeMargin < revMargin) {
                     mMarginRejected += 1;
                   } else {
                     if (revMargin > mMaxMarginUsed) mMaxMarginUsed = revMargin;
@@ -9681,7 +9742,7 @@ class AutoTradingEngine {
                       marketId: mId,
                       brokerCap: curCap,
                       slSettings,
-                      decimals: spec.decimals
+                      decimals: spec.decimals, atrM1: curAtrM1
                     });
                   }
                 }
@@ -9736,6 +9797,21 @@ class AutoTradingEngine {
           if ((m1Eval.signal === 'BUY' || m1Eval.signal === 'SELL') && m1Eval.activeSetup) {
             // แก้บัค Backtest 0 Order: evaluateM1HtfTrendBias() คืนค่า allowedSide (ไม่ใช่ allowedDirection) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
             const htfAllowedSide = cachedHtfBias?.allowedSide || 'HOLD';
+            // พัก 3 นาทีหลังโดน SL ขาดทุน เหมือน Live (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+            if (barMs < slCooldownUntilMs) {
+              gateCounts.slCooldown += 1;
+              continue;
+            }
+            // กรองการสวนเทรนด์แรง (EMA gap + RSI) เหมือน Live [RULE-28]
+            const gateCloses = [...closedBars.map((c) => Number(c.close)), px].slice(-60);
+            const gateRsi = calcRSI(gateCloses.slice(-30), 14);
+            const gateEma20 = gateCloses.length >= 20 ? gateCloses.slice(-20).reduce((a, b) => a + b, 0) / 20 : px;
+            const gateEma50 = gateCloses.length >= 50 ? gateCloses.slice(-50).reduce((a, b) => a + b, 0) / 50 : gateEma20;
+            const gateGap = curAtrM1 > 0 ? (gateEma20 - gateEma50) / curAtrM1 : 0;
+            if ((gateGap >= 0.45 && gateRsi >= 68 && m1Eval.signal === 'SELL') || (gateGap <= -0.45 && gateRsi <= 32 && m1Eval.signal === 'BUY')) {
+              gateCounts.impulse += 1;
+              continue;
+            }
             if (cachedHtfBias?.hasHtfData && htfAllowedSide !== m1Eval.signal) {
               mHtfFiltered += 1;
               continue;
@@ -9761,7 +9837,7 @@ class AutoTradingEngine {
               slice: valid.slice(Math.max(0, idx - 50), idx + 1),
               signal: m1Eval.signal,
               htfAllowedSide,
-              brainBuckets: this.brainMemory?.buckets || null,
+              brainBuckets: this.aiMemory?.buckets || null,
               marketId: mId
             });
             const btAiVeto = evaluateAiDirectionVeto({
@@ -9773,6 +9849,18 @@ class AutoTradingEngine {
               mAiVetoBlocked += 1;
               continue;
             }
+            // Daily Profit Lock ระดับพอร์ต ใช้ฟังก์ชันเดียวกับ Live โดยนับวันตามเวลาจำลอง [RULE-28]
+            const simDay = ictDay(barMs);
+            const btDayLock = evaluateDailyProfitLock({
+              dailyPnlUsd: closedPnlOfDay(simDay),
+              dailyPeakPnlUsd: Number(dailyPeakByDay[simDay] || 0),
+              balance: simBalance
+            });
+            dailyPeakByDay[simDay] = btDayLock.peakPnlUsd;
+            if (btDayLock.locked) {
+              gateCounts.dailyLock += 1;
+              continue;
+            }
             // ราคาเปิดไม้จริงตาม MT5: BUY เข้าที่ Ask (โดนหัก Spread จริง), SELL เข้าที่ Bid (15 ธ.ค. 2026 ผู้ใช้สั่ง)
             const realEntryPx = m1Eval.signal === 'BUY' ? curCap.ask : curCap.bid;
             const initSl = resolveM1InitialSl({
@@ -9781,13 +9869,16 @@ class AutoTradingEngine {
               entryPrice: realEntryPx,
               brokerCap: curCap,
               slSettings,
-              decimals: spec.decimals
+              decimals: spec.decimals, atrM1: curAtrM1
             });
             if (initSl) {
-              const lot = cleanBacktestLot;
+              // ลด Lot 50% ช่วงค่ำ NY สำหรับคู่ที่ไม่ใช่ BTCUSD เหมือน Live [RULE-28]
+              const lot = mId !== 'BTCUSD' && isNyEveningIct(barMs)
+                ? Math.max(0.01, Number((cleanBacktestLot * 0.5).toFixed(2)))
+                : cleanBacktestLot;
               // ตรวจ Free Margin ตาม Leverage และเงินทุนจริงก่อนเปิดไม้ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
               const reqMargin = computeRequiredMarginUsd(mId, lot, realEntryPx, cleanLeverage, isCent);
-              if (simBalance <= 0 || simBalance < reqMargin) {
+              if (simBalance <= 0 || readAccount().freeMargin < reqMargin) {
                 mMarginRejected += 1;
                 continue;
               }
@@ -9825,7 +9916,7 @@ class AutoTradingEngine {
                 marketId: mId,
                 brokerCap: curCap,
                 slSettings,
-                decimals: spec.decimals
+                decimals: spec.decimals, atrM1: curAtrM1
               });
             }
           }
@@ -9836,7 +9927,26 @@ class AutoTradingEngine {
       }
       tickSourceByMarket[mId] = tickSourceInfo;
       perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, marginRejected: mMarginRejected, stopOuts: mStopOuts, maxMarginUsed: Number(mMaxMarginUsed.toFixed(2)), tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+    };
+
+    // ตัวจัดคิว: โหลดข้อมูลทุกคู่ก่อน แล้วเดินคู่ที่แท่งถัดไปเก่าที่สุดเสมอ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+    const running = [];
+    for (const mId of targetMarkets) {
+      const gen = runMarket.call(this, mId);
+      const first = await gen.next();
+      if (!first.done) running.push({ gen, t: first.value });
     }
+    if (totalBars === 0) {
+      return { ok: false, error: 'ดึงข้อมูลราคาย้อนหลังไม่ได้ กรุณาตรวจการเชื่อมต่อ MT5 หรืออินเทอร์เน็ตแล้วลองใหม่ / Could not load price history.' };
+    }
+    while (running.length > 0) {
+      let at = 0;
+      for (let i = 1; i < running.length; i += 1) if (running[i].t < running[at].t) at = i;
+      const step = await running[at].gen.next();
+      if (step.done) running.splice(at, 1);
+      else running[at].t = step.value;
+    }
+    reportProgress({ phase: 'DONE', done: totalBars, total: totalBars });
 
     const wins = closedTrades.filter((t) => t.pnlUsd >= 0).length;
     const losses = closedTrades.length - wins;
@@ -9889,6 +9999,9 @@ class AutoTradingEngine {
       adaptiveDailyLogic: true,
       multiPosition: false,
       timeframe: timeframeUsed,
+      approximate,
+      markets: targetMarkets,
+      gateCounts,
       days: cleanDays,
       totalBars,
       totalTicksSimulated,
@@ -10440,6 +10553,7 @@ function formatBacktestToHtml(report = {}) {
       ${marketChartPanels}
     </section>` : ''}
     <section>
+      <p style="font-size:11.5px;color:var(--muted);"><span class="lang-th">${report.approximate ? '≈ ผลโดยประมาณ: ช่วงนี้ใช้แท่งใหญ่กว่า M1 ซึ่งเป็นแท่งที่ระบบใช้เทรดจริง • ' : ''}ไม่ได้จำลอง: การพักช่วงข่าวแดง, การกักกันชั่วคราวของสมอง AI ณ เวลานั้น และคำตอบของ Cloud AI (ใช้ตัวประเมินในเครื่องแทน)</span><span class="lang-en">${report.approximate ? 'Approximate: this range uses bars larger than the M1 bars used live. ' : ''}Not simulated: news blackout, point-in-time brain quarantine, and Cloud AI replies (a local estimator is used).</span></p>
       <h3 style="margin-top:0;"><span class="lang-th">สรุปผลรายคู่เงิน</span><span class="lang-en">Performance by Market</span></h3>
       <table><thead><tr><th>Market</th><th>Bars</th><th>Trades</th><th>W / L</th><th>Net PnL (USD)</th></tr></thead><tbody>${marketRows}</tbody></table>
     </section>

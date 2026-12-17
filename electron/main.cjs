@@ -4317,7 +4317,7 @@ ipcMain.handle('trading:scanChartVision', async (_event, { marketId = 'XAUUSD' }
   return vRes;
 });
 
-ipcMain.handle('trading:runBacktest7d', async (_event, payload = {}) => {
+ipcMain.handle('trading:runBacktest7d', async (event, payload = {}) => {
   const engine = ensureTradingEngine();
   const days = Math.max(7, Math.min(365, Math.round(Number(payload?.days || 7))));
   // รองรับกำหนด Lot, ทุนตั้งต้น และ Leverage เฉพาะ Backtest โดยไม่แตะการเทรดจริง (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -4327,7 +4327,12 @@ ipcMain.handle('trading:runBacktest7d', async (_event, payload = {}) => {
   const backtestBalance = Number.isFinite(rawBtBal) && rawBtBal > 0 ? Math.max(10, Math.min(10_000_000, rawBtBal)) : null;
   const rawBtLev = Number(payload?.backtestLeverage || 0);
   const backtestLeverage = Number.isFinite(rawBtLev) && rawBtLev > 0 ? Math.max(1, Math.min(5000, Math.round(rawBtLev))) : null;
-  const report = await engine.runSevenDayBacktest({ ...payload, days, backtestLot, backtestBalance, backtestLeverage });
+  // ส่งความคืบหน้าให้หน้าจอ Backtest ระหว่างรัน (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const onProgress = (p) => {
+    if (!event.sender.isDestroyed()) event.sender.send('trading:backtestProgress', p);
+  };
+  const report = await engine.runSevenDayBacktest({ ...payload, days, backtestLot, backtestBalance, backtestLeverage, onProgress });
+  if (!report?.ok) return report;
   let aiReview = '';
   try {
     const entries = await readKeyVault().catch(() => []);
