@@ -4572,6 +4572,33 @@ function buildPausedAiSnapshot(marketId, candles, price) {
   };
 }
 
+/**
+ * สร้างป้ายเปรียบเทียบมุมมอง AI (`this.aiDisplay`) กับทิศทางไม้ที่เปิด/ปิด เพื่อบันทึกเทียบลงตาราง `agent_trade_orders` คอลัมน์ `reasons_json`
+ * โดยยังไม่นำ AI มากรองหรือบล็อกการออกไม้ (Shadow Observer) (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+ */
+function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
+  const prefix = stage === 'EXIT' ? 'AI_COMPARE_EXIT' : 'AI_COMPARE_ENTRY';
+  const sideU = String(tradeSide || '').trim().toUpperCase();
+  const data = aiDisplayEntry?.data || null;
+  if (!data || typeof data !== 'object') {
+    const st = String(aiDisplayEntry?.status || 'NONE').toUpperCase();
+    return `${prefix}: UNAVAILABLE (status=${st} vs TRADE=${sideU || '-'})`;
+  }
+  const rawDir = String(data.verdict || data.action || data.direction || data.signal || 'HOLD').trim().toUpperCase();
+  const aiDir = (rawDir === 'BUY' || rawDir === 'LONG')
+    ? 'BUY'
+    : ((rawDir === 'SELL' || rawDir === 'SHORT') ? 'SELL' : 'HOLD');
+  const conf = Number(data.confidence ?? data.score ?? 0);
+  const confText = Number.isFinite(conf) && conf > 0 ? ` ${Math.round(conf)}%` : '';
+  let alignment = 'NEUTRAL';
+  if (aiDir === 'BUY' || aiDir === 'SELL') {
+    alignment = (sideU && aiDir === sideU) ? 'AGREE' : 'OPPOSITE';
+  }
+  const rawSummary = String(data.summary || data.reason || data.analysis || '').replace(/\s+/g, ' ').trim();
+  const shortSummary = rawSummary ? ` | ${rawSummary.slice(0, 120)}` : '';
+  return `${prefix}: ${alignment} (AI=${aiDir}${confText} vs TRADE=${sideU || '-'})${shortSummary}`;
+}
+
 class AutoTradingEngine {
   constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain }) {
     this.dataDir = dataDir;
@@ -5208,7 +5235,11 @@ class AutoTradingEngine {
       pnlUsd,
       outcome: pnlUsd >= 0 ? 'WIN' : 'LOSS',
       closeReason: closed.closeReason || 'CLOSED',
-      reasons,
+      // แนบผลเทียบมุมมอง AI ณ ตอนปิดไม้ลงคอลัมน์ reasons_json ของตาราง agent_trade_orders (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+      reasons: [
+        ...(Array.isArray(reasons) ? reasons : []),
+        buildAiComparisonTag(this.aiDisplay?.[marketId], closed.side, 'EXIT')
+      ],
       openedAt: closed.openedAt || new Date(openedMs).toISOString(),
       closedAt: closed.closedAt || new Date(closedMs).toISOString(),
       durationSec: Math.max(0, Math.round((closedMs - openedMs) / 1000)),
@@ -6576,7 +6607,11 @@ class AutoTradingEngine {
       slTrailCount: 0,
       zoneStatus: m1Eval.zoneStatus,
       strategyPrinciple: `${M1_ENGULF_BOUNCE_PLAN_ID} • ${m1Eval.reason}`,
-      reasons,
+      // แนบผลเทียบมุมมอง AI ณ ตอนออกไม้ลง reasons เพื่อส่งต่อไปยังตาราง agent_trade_orders คอลัมน์ reasons_json (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+      reasons: [
+        ...(Array.isArray(reasons) ? reasons : []),
+        buildAiComparisonTag(this.aiDisplay?.[marketId], side, 'ENTRY')
+      ],
       trailingActivated: false,
       breakEvenActivated: false,
       isRecoveryOrder: false,
@@ -10738,6 +10773,7 @@ module.exports = {
   normalizeM1Candles,
   detectM1TwoCandleEngulfSetup,
   evaluateM1EngulfBounceSignal,
+  buildAiComparisonTag,
   resolveM1InitialSl,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
