@@ -2002,26 +2002,6 @@ function evaluateNonBtcSpikeGuard({ marketId = '', candles = [], atrM1 = 0 } = {
 }
 
 /**
- * ระบบล็อกกำไรสะสมรายวัน (Daily Profit Lock) ป้องกันปัญหาช่วงเช้าได้ +$100 แล้วช่วงค่ำคืนเหลือ +$20
- * เมื่อกำไรสะสมวันนี้ (เวลาไทย ICT) เคยแตะเกณฑ์ Arm (>= $20 หรือ >= 2% ของพอร์ต)
- * หากกำไรถอยลงเหลือ <= 70% ของ Peak วันนี้ → ล็อกการเปิดไม้ใหม่จนถึง 06:00 น. ICT วันถัดไป (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
- */
-function evaluateDailyProfitLock({ dailyPnlUsd = 0, dailyPeakPnlUsd = 0, balance = 500, armMinUsd = 20, armPct = 2, keepRatio = 0.70 } = {}) {
-  const pnl = Number(dailyPnlUsd || 0);
-  const peak = Math.max(Number(dailyPeakPnlUsd || 0), pnl);
-  const armThreshold = Math.max(Number(armMinUsd || 20), Math.max(10, Number(balance || 500)) * (Number(armPct || 2) / 100));
-  if (peak >= armThreshold && pnl <= peak * Number(keepRatio || 0.70)) {
-    return {
-      locked: true,
-      peakPnlUsd: Number(peak.toFixed(2)),
-      floorPnlUsd: Number((peak * keepRatio).toFixed(2)),
-      reason: `Daily Profit Lock: กำไรวันนี้เคยแตะ +$${peak.toFixed(2)} ถอยมาเหลือ $${pnl.toFixed(2)} (<= ${Math.round(keepRatio * 100)}%) → พักเปิดไม้ใหม่เพื่อเก็บกำไรวันนี้ไว้`
-    };
-  }
-  return { locked: false, peakPnlUsd: Number(peak.toFixed(2)), floorPnlUsd: 0, reason: 'OK' };
-}
-
-/**
  * ประเมินสัญญาณ Follow 4Hr + 1D พร้อมเกตยืนยัน 1Hr หลังแพ้:
  *  1) 4Hr และ 1D ต้องสีเดียวกัน (BUY=ฟ้า/เขียว, SELL=แดง)
  *  2) ถ้าเคยแพ้ล่าสุด (lossState.at > 0) ต้องรอแท่ง 1Hr ใหม่ที่สีเดียวกับ 4Hr จึง Follow ต่อได้
@@ -6559,23 +6539,7 @@ class AutoTradingEngine {
     const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
     let reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
     const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
-    // 3.6) Daily Profit Lock ระดับพอร์ต: กันกำไรวันนี้เคยแตะ +$100 แล้วคืนลงเหลือ +$20 (17 ธ.ค. 2026 ผู้ใช้สั่ง)
-    const ictDayKey = new Date(nowMs + 7 * 3600_000).toISOString().slice(0, 10);
-    const todayClosedPnl = (Array.isArray(this.ledger.closedTrades) ? this.ledger.closedTrades : [])
-      .filter((t) => t?.closedAt && new Date(Date.parse(t.closedAt) + 7 * 3600_000).toISOString().slice(0, 10) === ictDayKey)
-      .reduce((acc, t) => acc + Number(t.pnlUsd || 0), 0);
-    if (!this.dailyProfitPeakByDay) this.dailyProfitPeakByDay = {};
-    const dLock = evaluateDailyProfitLock({
-      dailyPnlUsd: todayClosedPnl,
-      dailyPeakPnlUsd: Number(this.dailyProfitPeakByDay[ictDayKey] || 0),
-      balance
-    });
-    this.dailyProfitPeakByDay[ictDayKey] = dLock.peakPnlUsd;
-    if (dLock.locked) {
-      this.ledger.latestAnalyses[marketId].zoneStatus = 'DAILY_PROFIT_LOCKED';
-      this.ledger.latestAnalyses[marketId].reasons.unshift(dLock.reason);
-      return;
-    }
+    // 3.6) ไม่มีการพักเทรดตามกำไรรายวัน: ให้บอทเทรดได้ตลอด 24 ชม. (ถอด Daily Profit Lock ออก 17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
     // 3.7) สำหรับ 5 คู่ที่ไม่ใช่ BTCUSD: ลด Lot ช่วงค่ำ NY (19:00-01:59 ICT) 50% และคุม Risk-Cap 1.5% (17 ธ.ค. 2026 ผู้ใช้สั่ง)
     const isNonBtc = String(marketId || '').toUpperCase() !== 'BTCUSD';
     if (isNonBtc && isNyEveningIct(nowMs)) {
@@ -9202,7 +9166,7 @@ class AutoTradingEngine {
     };
     let approximate = false;
     let doneBars = 0;
-    let gateCounts = { slCooldown: 0, impulse: 0, dailyLock: 0 };
+    let gateCounts = { slCooldown: 0, impulse: 0 };
     // บัญชีเดียวใช้ร่วมกันทุกคู่: Free Margin และ Stop-Out ต้องนับไม้ที่เปิดค้างของคู่อื่นด้วย
     const openBook = new Map();
     const readAccount = () => {
@@ -9214,18 +9178,6 @@ class AutoTradingEngine {
         margin += a.margin;
       }
       return { floating, margin, equity: simBalance + floating, freeMargin: simBalance + floating - margin };
-    };
-    // กำไรปิดแล้วของวัน (เวลาไทย) ณ เวลาจำลอง ใช้กับ Daily Profit Lock ชุดเดียวกับ Live
-    const dailyPeakByDay = {};
-    const ictDay = (ms) => new Date(ms + 7 * 3600_000).toISOString().slice(0, 10);
-    const closedPnlOfDay = (dayKey) => {
-      let sum = 0;
-      for (let i = closedTrades.length - 1; i >= 0; i -= 1) {
-        const ms = Date.parse(closedTrades[i].closedAt || '');
-        if (!Number.isFinite(ms) || ictDay(ms) !== dayKey) break;
-        sum += Number(closedTrades[i].pnlUsd || 0);
-      }
-      return sum;
     };
 
     const auth = this.ledger.executionMode === 'MT5_LOCAL' ? await this.getMt5Auth().catch(() => ({})) : {};
@@ -9847,18 +9799,6 @@ class AutoTradingEngine {
             });
             if (btAiVeto.blocked) {
               mAiVetoBlocked += 1;
-              continue;
-            }
-            // Daily Profit Lock ระดับพอร์ต ใช้ฟังก์ชันเดียวกับ Live โดยนับวันตามเวลาจำลอง [RULE-28]
-            const simDay = ictDay(barMs);
-            const btDayLock = evaluateDailyProfitLock({
-              dailyPnlUsd: closedPnlOfDay(simDay),
-              dailyPeakPnlUsd: Number(dailyPeakByDay[simDay] || 0),
-              balance: simBalance
-            });
-            dailyPeakByDay[simDay] = btDayLock.peakPnlUsd;
-            if (btDayLock.locked) {
-              gateCounts.dailyLock += 1;
               continue;
             }
             // ราคาเปิดไม้จริงตาม MT5: BUY เข้าที่ Ask (โดนหัก Spread จริง), SELL เข้าที่ Bid (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -11114,7 +11054,6 @@ module.exports = {
   buildAiComparisonTag,
   isNyEveningIct,
   evaluateNonBtcSpikeGuard,
-  evaluateDailyProfitLock,
   resolveM1InitialSl,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,

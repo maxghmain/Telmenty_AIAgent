@@ -8499,7 +8499,10 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
     assert.deepEqual(curveTimes, [...curveTimes].sort());
     assert.ok(phases.includes('LOAD') && phases.includes('RUN') && phases.includes('DONE'));
     assert.equal(rep.approximate, false);
-    assert.ok(rep.gateCounts && typeof rep.gateCounts.dailyLock === 'number');
+    // v2.248.0: ต้องไม่มีการพักเทรดตามกำไรรายวัน (ผู้ใช้สั่งให้เทรด 24 ชม.)
+    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['impulse', 'slCooldown']);
+    const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
+    assert.doesNotMatch(engineSrc, /evaluateDailyProfitLock|DAILY_PROFIT_LOCKED/);
 
     engine.ledger.enabledMarkets = ['XAUUSD'];
     const one = await engine.runSevenDayBacktest({ days: 30, candlesByMarket: { XAUUSD: make(2600, 1) } });
