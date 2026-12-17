@@ -4652,8 +4652,9 @@ function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
 }
 
 class AutoTradingEngine {
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain }) {
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
     this.dataDir = dataDir;
+    this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
     this.aiMemoryPath = path.join(dataDir, 'trading', 'ai-memory.json');
     this.aiMemory = { version: '2.70.0', updatedAt: null, buckets: {} };
@@ -5115,8 +5116,9 @@ class AutoTradingEngine {
    */
   resolveEffectiveScanIntervalMs() {
     const requested = Math.max(1000, Math.min(60_000, Math.round(Number(this.loopIntervalOverrideMs ?? this.ledger?.scanIntervalMs ?? 1000))));
-    if (this.ledger?.executionMode === 'MT5_LOCAL') return requested;
-    return Math.max(3000, requested);
+    // Engine ของ User บนเว็บมีพื้นรอบสแกนช้ากว่า เพื่อให้เครื่อง Server รับได้หลายคน (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    if (this.ledger?.executionMode === 'MT5_LOCAL') return Math.max(this.minScanIntervalMs, requested);
+    return Math.max(3000, this.minScanIntervalMs, requested);
   }
 
   scheduleNextScan(delayMs = null) {
@@ -7445,7 +7447,7 @@ class AutoTradingEngine {
     };
   }
 
-  refreshLiveViewReadOnly() {
+  refreshLiveViewReadOnly({ aiDisplay = true } = {}) {
     if (this.loopActive && this.ledger.autoEnabled) return Promise.resolve(this.getState());
     if (this.liveViewInFlight) return this.liveViewInFlight;
     if ((Date.now() - Number(this.lastLiveViewAt || 0)) < 2500) return Promise.resolve(this.getState());
@@ -7509,7 +7511,7 @@ class AutoTradingEngine {
           this.runtimeCandles[m] = recent;
           const prev = this.ledger.latestAnalyses[m] || {};
           this.ledger.latestAnalyses[m] = this.buildPausedAnalysis(m, recent, feed.price || Number(recent[recent.length - 1]?.close || prev.price || 0), prev);
-          if (enabled.has(m)) this.requestAiDisplay(m, buildPausedAiSnapshot(m, recent, this.ledger.latestAnalyses[m].price), { paused: true });
+          if (aiDisplay && enabled.has(m)) this.requestAiDisplay(m, buildPausedAiSnapshot(m, recent, this.ledger.latestAnalyses[m].price), { paused: true });
         }
         this.liveViewStatus = { at: Date.now(), error: '' };
         this.onStateUpdate(this.getState());

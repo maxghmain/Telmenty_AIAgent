@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Hub Trader (electron/hubTrader.cjs) — v2.243.0
+ * Hub Trader (electron/hubTrader.cjs) — v2.245.0
  * ============================================================================
  * บริบททางธุรกิจ:
  *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
@@ -42,6 +42,51 @@ function computeCapacity({ freeBytes, cpuPct, startingCount, maxUsers = 0, userC
   // คนที่กำลังเปิด MT5 อยู่ยังกิน RAM ไม่เต็ม จึงหักที่ไว้ให้ก่อน
   const left = Math.max(0, Math.floor(freeMb / PER_SESSION_MB) - startingCount);
   return { left, reason: left > 0 ? '' : 'RAM' };
+}
+
+/**
+ * ข้อมูลหน้าเทรดบนเว็บ: กราฟ, สถานะรายคู่, ข่าว, กิจกรรมล่าสุด และสถิติ
+ * ย่อให้เล็กพอสำหรับ snapshot (เว็บทิ้งก้อนที่เกิน 60,000 ตัวอักษร) (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ */
+function buildDashboard(st = {}) {
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const text = (v, max) => String(v || '').slice(0, max);
+  const charts = {};
+  const pairs = [];
+  for (const id of Array.isArray(st.enabledMarkets) ? st.enabledMarkets : []) {
+    const a = st.latestAnalyses?.[id] || {};
+    const rows = (Array.isArray(a.recentCandles) ? a.recentCandles : []).slice(-90).map((c) => {
+      const t = num(c.openTime ? Date.parse(c.openTime) : (c.time ?? c.t));
+      return [Math.round(t > 1e12 ? t / 1000 : t), num(c.open), num(c.high), num(c.low), num(c.close)];
+    }).filter((r) => r[2] > 0 && r[3] > 0);
+    if (rows.length) charts[id] = rows;
+    const reasons = Array.isArray(a.reasons) ? a.reasons.filter((r) => typeof r === 'string') : [];
+    pairs.push({
+      id,
+      price: num(a.price),
+      signal: text(a.signal || 'HOLD', 12),
+      zone: text(a.zoneStatus, 48),
+      why: text(a.feedError || (a.marketNews?.locked ? a.marketNews.reason : '') || reasons.slice(-2).join(' · '), 240)
+    });
+  }
+  const cal = st.economicCalendar || {};
+  const out = {
+    charts,
+    pairs,
+    news: {
+      locked: Boolean(cal.locked),
+      reason: text(cal.reason, 200),
+      events: (Array.isArray(cal.upcomingEvents) ? cal.upcomingEvents : []).slice(0, 8).map((ev) => ({
+        title: text(ev.title, 120), country: text(ev.country, 8), impact: text(ev.impact, 8), timeMs: num(ev.timeMs)
+      }))
+    },
+    activity: (Array.isArray(st.activityLog) ? st.activityLog : []).slice(0, 15).map((x) => ({
+      at: text(x.at, 30), market: text(x.marketId, 12), message: text(x.message, 240)
+    })),
+    stats: { wins: num(st.wins), losses: num(st.losses), winRate: num(st.winRate), pnl: num(st.totalPnlUsd) }
+  };
+  if (JSON.stringify(out).length > 45_000) out.charts = {};
+  return out;
 }
 
 function normalizeMaxUsers(value) {
@@ -205,6 +250,12 @@ function createHubTrader({
     const s = slot(id);
     const rec = cfg.sessions[id];
     const res = await liveSnapshot(id).catch((err) => ({ ok: false, error: err?.message }));
+    if (s.engine) {
+      s.engine.refreshEconomicCalendarIfNeeded?.();
+      // บอทหยุดอยู่ก็ยังต้องมีกราฟ/ราคาให้ดู: อ่านอย่างเดียว ไม่เปิดไม้ และไม่เรียก AI
+      // ไม่ await: MT5 ตอบช้าได้ 20 วินาที ซึ่งจะทำให้คำสั่งจากเว็บ (หมดอายุ 30 วินาที) ติดคิว ผลไปโผล่ใน snapshot รอบถัดไป
+      if (!s.engine.getState().isRunning) s.engine.refreshLiveViewReadOnly?.({ aiDisplay: false })?.catch?.(() => {});
+    }
     const st = s.engine ? s.engine.getState() : {};
     s.snapshotAt = now();
     s.snapshot = {
@@ -216,12 +267,13 @@ function createHubTrader({
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
       note: res?.ok ? '' : String(res?.error || 'ติดต่อ MT5 ไม่ได้'),
+      ...buildDashboard(st),
       ...(res?.ok ? {
         balance: res.balance,
         equity: res.equity,
         currency: res.currency,
         positions: (res.positions || []).slice(0, 200).map((p) => ({
-          ticket: p.ticket, market: p.symbol, side: p.side, lot: p.volume, profit: p.profit, stopLoss: p.sl, takeProfit: p.tp
+          ticket: p.ticket, market: p.symbol, side: p.side, lot: p.volume, profit: p.profit, stopLoss: p.sl, takeProfit: p.tp, entry: p.priceOpen
         }))
       } : {})
     };
@@ -311,7 +363,10 @@ function createHubTrader({
         encryptedPassword: safeStorage.encryptString(cred.password).toString('base64')
       }), 'utf8');
       const eng = engineFor(id);
+      // Engine ใหม่มีค่าเริ่มต้นเป็นเปิด Auto: User ที่เพิ่งเข้า Server ต้องกด "เริ่มบอท" เองก่อนจึงจะเทรด (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (eng.ledger) eng.ledger.autoEnabled = false;
       await eng.ensureInitialized();
+      eng.stopLoop();
       await eng.setStrategyConfig({ minLot: 0.01, maxLot: 0.01, lotSize: 0.01 });
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
@@ -600,4 +655,4 @@ function createHubTrader({
   return { start, tick, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
-module.exports = { createHubTrader, computeCapacity, decryptCredential, profileIdForSession };
+module.exports = { createHubTrader, buildDashboard, computeCapacity, decryptCredential, profileIdForSession };

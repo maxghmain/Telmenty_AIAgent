@@ -325,3 +325,74 @@ test('a brain pattern that keeps losing is rested for 7 days, profitable or youn
   assert.equal(isChronicLosingBucket({ ...bad, netPnlUsd: 5 }, now), false);
   assert.equal(isChronicLosingBucket(null, now), false);
 });
+
+test('a real engine prepared for a new web user does not start trading by itself', async (t) => {
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-autostart-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const make = () => {
+    const eng = new AutoTradingEngine({ dataDir: dir, isAuthorizedFn: () => true });
+    eng.refreshMt5Health = async () => ({ ok: false });
+    eng.syncCloudBrain = async () => {};
+    eng.scheduleNextScan = () => {};
+    return eng;
+  };
+  const eng = make();
+  let started = 0;
+  const realStart = eng.startLoop.bind(eng);
+  eng.startLoop = (...a) => { started += 1; realStart(...a); };
+  eng.ledger.autoEnabled = false;
+  await eng.ensureInitialized();
+  assert.equal(started, 0);
+  assert.equal(eng.getState().isRunning, false);
+
+  // กด "เริ่มบอท" แล้ว Server รีสตาร์ท บอทต้องทำต่อ
+  eng.startLoop();
+  await eng.saveLedger();
+  const again = make();
+  await again.ensureInitialized();
+  assert.equal(again.getState().isRunning, true);
+  again.stopLoop();
+  eng.stopLoop();
+  await new Promise((r) => setTimeout(r, 200));
+});
+
+test('web users scan no faster than every 3 seconds; the desktop engine is unchanged', () => {
+  const { AutoTradingEngine } = require('../electron/tradingEngine.cjs');
+  const web = new AutoTradingEngine({ dataDir: os.tmpdir(), minScanIntervalMs: 3000 });
+  const desk = new AutoTradingEngine({ dataDir: os.tmpdir() });
+  web.ledger.executionMode = desk.ledger.executionMode = 'MT5_LOCAL';
+  assert.equal(web.resolveEffectiveScanIntervalMs(), 3000);
+  assert.equal(desk.resolveEffectiveScanIntervalMs(), 1000);
+});
+
+test('the web dashboard data has candles, pair status, news and activity', () => {
+  const { buildDashboard } = require('../electron/hubTrader.cjs');
+  const candles = Array.from({ length: 120 }, (_, i) => ({ openTime: new Date((1797480000 + i * 60) * 1000).toISOString(), open: 10, high: 12, low: 9, close: 11 }));
+  const d = buildDashboard({
+    enabledMarkets: ['XAUUSD', 'BTCUSD'],
+    latestAnalyses: {
+      XAUUSD: { price: 11, signal: 'HOLD', zoneStatus: 'M1_SCAN_WAIT', reasons: ['รอแท่งกลืน'], recentCandles: candles },
+      BTCUSD: { price: 5, marketNews: { locked: true, reason: 'งดออกไม้ช่วงข่าวแดง' } }
+    },
+    economicCalendar: { locked: true, reason: 'ข่าว', upcomingEvents: [{ title: 'CPI', country: 'USD', impact: 'High', timeMs: 1 }] },
+    activityLog: [{ at: '2026-12-17T04:00:00Z', marketId: 'XAUUSD', message: 'สแกน' }],
+    wins: 3, losses: 1, winRate: 75, totalPnlUsd: 12.5
+  });
+  assert.equal(d.charts.XAUUSD.length, 90);
+  assert.deepEqual(d.charts.XAUUSD[89], [1797480000 + 119 * 60, 10, 12, 9, 11]);
+  assert.equal(d.charts.BTCUSD, undefined);
+  assert.equal(d.pairs[0].why, 'รอแท่งกลืน');
+  assert.equal(d.pairs[1].why, 'งดออกไม้ช่วงข่าวแดง');
+  assert.equal(d.news.events[0].title, 'CPI');
+  assert.equal(d.activity[0].message, 'สแกน');
+  assert.deepEqual(d.stats, { wins: 3, losses: 1, winRate: 75, pnl: 12.5 });
+  assert.ok(JSON.stringify(d).length < 60_000);
+});
+
+test('a user who just joined has a stopped bot until they press start', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  assert.equal(s.calls.started, 0);
+  assert.ok(s.calls.stopped >= 1);
+});

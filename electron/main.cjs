@@ -4000,6 +4000,7 @@ function ensureHubTrader() {
     },
     createEngine: (pid) => new AutoTradingEngine({
       dataDir: getProfileDataDir(pid),
+      minScanIntervalMs: 3000,
       getMt5Auth: () => getDecryptedMt5Auth(pid),
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
