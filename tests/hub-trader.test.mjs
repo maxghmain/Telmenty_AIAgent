@@ -603,3 +603,33 @@ print(json.dumps([run(a) for a in ['cancel_pending_order', 'close_position', 'or
   const out = execFileSync(py.cmd, [...py.prefixArgs, '-B', '-c', script, path.resolve('electron')], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(out.trim()), ['OK', 'OK', 'OK', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_DEMO_ONLY', 'HUB_WRONG_ACCOUNT']);
 });
+
+test('closing one trade from the web closes only that ticket', async (t) => {
+  const pos = (ticket) => ({ ticket, symbol: 'XAUUSD', side: 'BUY', volume: 0.01, profit: 1 });
+  const s = setup(t, { snapshot: { positions: [pos(7), pos(8)] } });
+  await s.joinReady();
+  await s.step({ commands: [{ id: 'c1', sessionId: SID, type: 'CLOSE_ONE', payload: { ticket: 7 }, expiresAt: Date.now() + 30_000 }] });
+  await s.step({});
+  assert.deepEqual(s.calls.closed, [7]);
+  assert.deepEqual(s.live.positions.map((p) => p.ticket), [8]);
+  assert.ok(s.calls.sync.some((b) => b.results.some((r) => r.id === 'c1' && r.ok)));
+});
+
+test('closing a trade that is already gone succeeds without sending anything to MT5', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  await s.step({ commands: [{ id: 'c2', sessionId: SID, type: 'CLOSE_ONE', payload: { ticket: 99 }, expiresAt: Date.now() + 30_000 }] });
+  await s.step({});
+  assert.deepEqual(s.calls.closed, []);
+  assert.ok(s.calls.sync.some((b) => b.results.some((r) => r.id === 'c2' && r.ok)));
+});
+
+test('the lot and pairs a user saved on the web are applied when they join again, within the admin cap', async (t) => {
+  const s = setup(t);
+  await s.hub.setEnabled(true);
+  await s.step({ sessions: [{ ...(await s.remote('PENDING')), maxLot: 0.1, prefs: { markets: ['XAUUSD'], minLot: 0.05, maxLot: 0.5 } }] });
+  const st = s.calls.engines[0].getState();
+  assert.equal(st.minLot, 0.05);
+  assert.equal(st.maxLot, 0.1);
+  assert.deepEqual(st.enabledMarkets, ['XAUUSD']);
+});

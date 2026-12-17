@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * Hub Trader (electron/hubTrader.cjs) — v2.250.1
+ * Hub Trader (electron/hubTrader.cjs) — v2.252.0
  * ============================================================================
  * บริบททางธุรกิจ:
  *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
@@ -410,6 +410,14 @@ function createHubTrader({
       await eng.ensureInitialized();
       eng.stopLoop();
       await eng.setStrategyConfig({ minLot: 0.01, maxLot: 0.01, lotSize: 0.01 });
+      // ค่า Lot และคู่เงินที่ User คนนี้เคยบันทึกไว้บนเว็บ (agent_hub_access.pref_json) ไม่เกินเพดานที่ Admin ตั้ง (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const prefs = remote.prefs && typeof remote.prefs === 'object' ? remote.prefs : null;
+      if (prefs) {
+        const cap = cfg.sessions[id].maxLot;
+        const minLot = Math.min(cap, normalizeMaxLot(prefs.minLot));
+        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot });
+        if (Array.isArray(prefs.markets) && prefs.markets.length) await eng.setEnabledMarkets(prefs.markets.map(String));
+      }
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
       // เปิดครั้งแรกบนเครื่อง Server อาจใช้หลายนาที (MT5 compile ไฟล์ตัวเอง) รอได้ถึง 6 นาที ส่วนรหัสผิดซ้ำ 3 ครั้งให้จบเลย
@@ -488,6 +496,17 @@ function createHubTrader({
     if (left > 0) throw new Error(`ปิดไม่ครบ ยังเหลือ ${left} รายการ`);
   }
 
+  /** ปิดไม้เดียวตาม ticket ที่ User กดบนเว็บ ไม้ที่ปิดไปแล้ว (เช่น ชน SL ก่อน) ถือว่าสำเร็จ */
+  async function closeOne(id, ticket) {
+    const auth = await getMt5Auth(profileIdForSession(id));
+    const has = (snap) => (snap.positions || []).some((p) => Number(p.ticket) === ticket);
+    const before = await bridge.snapshot(auth);
+    if (!before?.ok) throw new Error(before?.error || 'ติดต่อ MT5 ไม่ได้');
+    if (!has(before)) return;
+    const res = await bridge.close(ticket, auth);
+    if (!res?.ok) throw new Error(res?.error || 'ปิดไม้ไม่สำเร็จ');
+  }
+
   async function runCommand(cmd) {
     const id = cmd.sessionId;
     if (!isEnabled() || !cfg.sessions[id]?.ready) throw new Error('Session ยังไม่พร้อมบน Server นี้');
@@ -524,6 +543,9 @@ function createHubTrader({
         if (!res?.ok) throw new Error(res?.error || 'ตั้ง SL ไม่สำเร็จ');
         return;
       }
+      case 'CLOSE_ONE':
+        await closeOne(id, Number(p.ticket));
+        return;
       case 'CLOSE_ALL':
         await closeEverything(id);
         return;
@@ -612,6 +634,7 @@ function createHubTrader({
           await refreshSnapshot(cmd.sessionId);
           report(cmd.sessionId, 'READY');
         }
+        syncSoon();
       });
     }
   }
@@ -679,15 +702,20 @@ function createHubTrader({
     return ticking;
   }
 
-  function schedule() {
+  function schedule(delayMs = SYNC_MS) {
     if (timer) clearTimeout(timer);
     timer = null;
     if (!cfg.enabled) return;
     timer = setTimeout(async () => {
       await tick();
       schedule();
-    }, SYNC_MS);
+    }, delayMs);
     timer.unref?.();
+  }
+
+  /** ทำคำสั่งจากเว็บเสร็จแล้ว ส่งผลขึ้นไปเลยไม่รอครบ 3 วินาที ผู้ใช้ที่กดอยู่จะเห็นผลเร็วขึ้น */
+  function syncSoon() {
+    if (timer) schedule(300);
   }
 
   function start() {
