@@ -6528,6 +6528,11 @@ class AutoTradingEngine {
       this.ledger.latestAnalyses[marketId].reasons.unshift(`สมอง AI กักกันช่วง ${sessionWin} ชั่วคราว (แพ้ติด ${bRow.consecutiveLosses || 0} ไม้)`);
       return;
     }
+    if (isChronicLosingBucket(bRow, nowMs)) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_BRAIN_QUARANTINED';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(`สมอง AI พักช่วง ${sessionWin} 7 วัน (${bRow.trades} ไม้ ชนะ ${bRow.winRate}% ขาดทุนสุทธิ)`);
+      return;
+    }
     // 3.3) กรองไม่ให้สวนเทรนด์แรง (Strong Breakout Impulse Guard)
     if ((htfTrendM5 === 'UP' && rsi14 >= 68 && m1Eval.signal === 'SELL') || (htfTrendM5 === 'DOWN' && rsi14 <= 32 && m1Eval.signal === 'BUY')) {
       this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_IMPULSE_FILTER';
@@ -8675,7 +8680,8 @@ class AutoTradingEngine {
             Number(brainBucket.winRate ?? 50) < 35
             || (brainBucket.quarantinedUntil && Date.now() < Number(brainBucket.quarantinedUntil))
           );
-          if (brainHardBlocked && !isHighConfidence) {
+          // ขาดทุนเรื้อรังพักเสมอ High Confidence ข้ามไม่ได้ (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+          if (isChronicLosingBucket(brainBucket) || (brainHardBlocked && !isHighConfidence)) {
             this.pushActivity('BRAIN_WEAK_BUCKET_SKIP', marketId, `งดเทรดแผน ${analysis.activePlan} ช่วง ${analysis.sessionWindow || ''} (Win Rate ${brainBucket.winRate}% / Quarantine)`);
             continue;
           }
@@ -9742,6 +9748,12 @@ class AutoTradingEngine {
               mHtfFiltered += 1;
               continue;
             }
+            // ซิงค์การพักรูปแบบขาดทุนเรื้อรังกับ Live โดยใช้สมอง ณ ปัจจุบัน [RULE-28] (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+            const btBucket = this.aiMemory?.buckets?.[`${mId}__${M1_ENGULF_BOUNCE_PLAN_ID}__${get4HourSessionWindow([], new Date(barTime).getTime()).label}`];
+            if (isChronicLosingBucket(btBucket)) {
+              mAiVetoBlocked += 1;
+              continue;
+            }
             // ซิงค์ AI Direction Veto Gate ใน Backtest ตาม [RULE-28] (วิเคราะห์จาก RSI-14 Exhaustion + EMA Momentum + AI Brain Memory จริง แทนการคัดลอก HTF) (v2.202.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
             const simAiData = simulateBacktestAiAnalysis({
               slice: valid.slice(Math.max(0, idx - 50), idx + 1),
@@ -9946,6 +9958,22 @@ function normalizeMt5SymbolToMarketId(symbol = '') {
  * จำลองการวิเคราะห์ของ AI Direction Veto ใน Backtest ให้ใกล้เคียง Live Trading จริง (v2.202.0 [RULE-28])
  * วิเคราะห์จาก 3 ปัจจัย: RSI-14 Exhaustion, EMA20/EMA50 Momentum Conflict และ AI Brain Memory
  */
+/**
+ * รูปแบบที่ขาดทุนเรื้อรัง (คู่เงิน + แผน + ช่วงเวลา ICT จากตาราง agent_brain_buckets: trades, win_rate, net_pnl_usd, updated_at) → พัก 7 วัน
+ * ปัญหาเดิม: Quarantine ปลดเองใน 60 นาที และด่าน Win Rate ถูกข้ามได้ด้วย High Confidence ทำให้ XAUUSD Session Sweep แพ้ 42 ไม้ (ชนะ 17%) แล้วยังเทรดต่อ
+ * ครบ 7 วันโดยไม่มีไม้ใหม่จะได้ลองอีกครั้ง ถ้าแพ้อีก updatedAt จะใหม่และพักต่อ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
+ */
+const CHRONIC_LOSS_RULE = { minTrades: 20, maxWinRate: 35, restMs: 7 * 24 * 60 * 60_000 };
+function isChronicLosingBucket(bucket, nowMs = Date.now()) {
+  if (!bucket) return false;
+  if (Number(bucket.trades || 0) < CHRONIC_LOSS_RULE.minTrades) return false;
+  if (!(Number(bucket.winRate ?? 50) < CHRONIC_LOSS_RULE.maxWinRate)) return false;
+  if (!(Number(bucket.netPnlUsd || 0) < 0)) return false;
+  const raw = bucket.updatedAt;
+  const updatedMs = typeof raw === 'number' ? raw : Date.parse(raw || '');
+  return !Number.isFinite(updatedMs) || (nowMs - updatedMs) < CHRONIC_LOSS_RULE.restMs;
+}
+
 function simulateBacktestAiAnalysis({ slice = [], signal = 'HOLD', htfAllowedSide = 'HOLD', brainBuckets = null, marketId = '' } = {}) {
   const sig = String(signal || 'HOLD').toUpperCase();
   const baseSignal = htfAllowedSide === 'BUY' ? 'BUY' : (htfAllowedSide === 'SELL' ? 'SELL' : 'HOLD');
@@ -10927,6 +10955,7 @@ function computeMt5RiskAnalytics({ closedTrades = [], equityCurve = [], startBal
 }
 
 module.exports = {
+  isChronicLosingBucket,
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,
   evaluateSlZoneReverseSync,

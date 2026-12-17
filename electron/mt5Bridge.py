@@ -373,13 +373,43 @@ def _record_owned_terminal(pid: int, terminal_path: str) -> None:
         pass
 
 
-def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
+def _write_hub_start_config(terminal_path: str, login: Any, password: str, server: str) -> str:
+    """
+    MT5 ที่เพิ่งก๊อปให้ User Hub ยังไม่มีบัญชี เปิดเปล่าๆ จะค้างที่หน้าต่าง "Open an Account" และไม่ตอบ IPC (-10004/-10005)
+    จึงต้องส่งบัญชีให้ทาง /config ตั้งแต่ตอนเปิด ไฟล์นี้มีรหัสผ่าน ผู้เรียกต้องลบทิ้งทันทีที่เปิดเสร็จ (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    """
+    login_s = str(login or "").strip()
+    if not login_s.isdigit() or not password or not server:
+        return ""
+    if any(ch in password + server for ch in "\r\n\x00"):
+        return ""
+    ini = os.path.join(os.path.dirname(terminal_path), "hub-start.ini")
+    with open(ini, "w", encoding="utf-16") as fh:
+        fh.write(f"[Common]\nLogin={login_s}\nPassword={password}\nServer={server}\nNewsEnable=0\n[Experts]\nEnabled=1\n")
+    return ini
+
+
+def _remove_hub_start_config(ini: str) -> None:
+    if ini:
+        try:
+            os.remove(ini)
+        except OSError:
+            pass
+
+
+def _hub_terminal_is_young(pids: set[int], max_age_sec: float = 300.0) -> bool:
+    """MT5 ที่เพิ่งก๊อปใช้เวลา compile หลายนาทีตอนเปิดครั้งแรก ห้ามตัดสินว่าค้างแล้ว kill ระหว่างนั้น"""
+    now_filetime = int((time.time() + 11644473600) * 10_000_000)
+    return any(0 < now_filetime - _process_created(pid) < max_age_sec * 10_000_000 for pid in pids)
+
+
+def _launch_mt5_on_hidden_desktop(terminal_path: str, config_path: str = "") -> Dict[str, Any]:
     """เปิด terminal64.exe แบบ Minimized+Hide บน Desktop ปกติ เพื่อให้ MetaTrader5 Python IPC เชื่อมต่อบน Windows Server/RDP ได้ (3 ธ.ค. แก้ TIMEOUT_KILL)"""
     if not terminal_path:
         return {"ok": False, "error": "ไม่พบ path ของ terminal64.exe"}
     # โปรไฟล์เสริมใต้ .telmenty/trading/profiles/ ต้องเปิดด้วย /portable เพื่อแยก Data Folder ออกจากตัวหลัก 100% (16 ธ.ค. 2026 ผู้ใช้สั่ง)
     is_isolated_profile = _is_isolated_profile_path(terminal_path)
-    if _mt5_pids_for_path(terminal_path, include_unknown=True):
+    if _mt5_pids_for_path(terminal_path, include_unknown=not config_path):
         _hide_mt5_windows()
         return {"ok": True, "alreadyRunning": True, "mode": "hidden_existing"}
     if sys.platform != "win32":
@@ -388,7 +418,10 @@ def _launch_mt5_on_hidden_desktop(terminal_path: str) -> Dict[str, Any]:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: ไม่แย่ง Focus และไม่ค้าง Desktop แยก
-        cmd = [terminal_path, "/portable"] if is_isolated_profile else [terminal_path]
+        cmd: Any = [terminal_path, "/portable"] if is_isolated_profile else [terminal_path]
+        if config_path:
+            # MT5 ต้องการเครื่องหมายคำพูดเฉพาะส่วน Path หลัง /config: จึงประกอบ Command Line เอง (ไม่ผ่าน Shell)
+            cmd = f'"{terminal_path}" /portable /config:"{config_path}"'
         proc = subprocess.Popen(
             cmd,
             startupinfo=si,
@@ -626,17 +659,26 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             except Exception:
                 pass
         just_launched = False
+        hub_ini = ""
+        if hub_guard:
+            # รอบก่อนอาจถูก Node ตัดเวลากลางทาง ไฟล์ที่มีรหัสผ่านต้องไม่ค้างอยู่
+            _remove_hub_start_config(os.path.join(os.path.dirname(mt5_path), "hub-start.ini"))
         # เปิด terminal64.exe บน Hidden Virtual Desktop เฉพาะเมื่อ allow_launch=True เพื่อไม่ให้แอบเปิด UI MT5 รัวๆ ตอนแค่เช็กสถานะ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-        mt5_running_here = bool(_mt5_pids_for_path(mt5_path, include_unknown=True)) if mt5_path else True
+        # User Hub นับเฉพาะ Process ที่ Path ตรงแน่ๆ ไม่เช่นนั้น MT5 ของ Admin ที่อ่าน Path ไม่ได้จะทำให้ไม่เปิดตัวของ User
+        mt5_running_here = bool(_mt5_pids_for_path(mt5_path, include_unknown=not hub_guard)) if mt5_path else True
         # ห้ามเปิด MT5 = ห้ามเรียก initialize() ด้วย เพราะ initialize() เปิด Terminal เองได้ หรือไปเกาะ Terminal ของบัญชีอื่น
         if not allow_launch and not mt5_running_here:
             return {"ok": False, "code": "MT5_NOT_RUNNING", "error": "MT5 ของบัญชีนี้ยังไม่ได้เปิดอยู่"}
         if not mt5_running_here and allow_launch:
-            _launch_mt5_on_hidden_desktop(mt5_path)
+            if hub_guard:
+                hub_ini = _write_hub_start_config(mt5_path, mt5_login, mt5_password, mt5_server)
+            _launch_mt5_on_hidden_desktop(mt5_path, *([hub_ini] if hub_ini else []))
             just_launched = True
             _hide_mt5_windows()
             _start_hide_mt5_guard(10.0, 0.15)
         initialized = False
+        # เก็บ Error จริงของ initialize() ไว้รายงาน เพราะ last_error() หลัง shutdown() จะกลายเป็น -10004 เสมอ และบังสาเหตุอย่างรหัสผิด
+        init_err: Any = None
         max_attempts = 4 if (just_launched or has_credentials) else 3
         if just_launched:
             time.sleep(2.5)
@@ -657,6 +699,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             if initialized:
                 break
             last_err = mt5.last_error()
+            init_err = last_err
             err_code = int(last_err[0]) if isinstance(last_err, tuple) and len(last_err) > 0 else 0
             try:
                 mt5.shutdown()
@@ -671,12 +714,15 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 and existing_pids
                 and mt5.terminal_info() is None
                 and err_code in (-10005, -10004, -10003)
+                and not (hub_guard and _hub_terminal_is_young(existing_pids))
                 and (time.monotonic() - _last_zombie_kill_ts) >= 60.0
             ):
                 _last_zombie_kill_ts = time.monotonic()
                 if _kill_zombie_mt5_pids(existing_pids) > 0:
                     time.sleep(1.0)
-                    _launch_mt5_on_hidden_desktop(mt5_path)
+                    if hub_guard:
+                        hub_ini = _write_hub_start_config(mt5_path, mt5_login, mt5_password, mt5_server)
+                    _launch_mt5_on_hidden_desktop(mt5_path, *([hub_ini] if hub_ini else []))
                     just_launched = True
                     time.sleep(2.5)
                     continue
@@ -685,10 +731,17 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 time.sleep(2.0)
             else:
                 break
+        _remove_hub_start_config(hub_ini)
         if just_launched or not keep_alive:
             _hide_mt5_windows()
         if not initialized:
-            err = mt5.last_error()
+            err = init_err if init_err is not None else mt5.last_error()
+            if hub_guard and isinstance(err, tuple) and err and err[0] == -6:
+                return {
+                    "ok": False,
+                    "code": "HUB_AUTH_FAILED",
+                    "error": f"เปิด MT5 ได้แล้ว แต่เข้าบัญชีไม่ได้ — ตรวจเลขบัญชี รหัสผ่าน และชื่อ Server อีกครั้ง {err}",
+                }
             return {
                 "ok": False,
                 "code": "MT5_NOT_RUNNING",

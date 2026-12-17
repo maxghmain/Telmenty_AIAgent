@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { webcrypto } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
-const { createHubTrader, computeCapacityLeft, decryptCredential, profileIdForSession } = require('../electron/hubTrader.cjs');
+const { createHubTrader, computeCapacity, decryptCredential, profileIdForSession } = require('../electron/hubTrader.cjs');
 
 const GB = 1024 ** 3;
 const SID = 'a'.repeat(32);
@@ -29,14 +29,15 @@ async function browserEncrypt(spkiB64, userId, cred) {
   return JSON.stringify({ k: b64(k), iv: b64(iv), ct: b64(ct) });
 }
 
-function setup(t, { admin = true, health = { ok: true }, snapshot = {} } = {}) {
+function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-test-'));
   const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [] };
   let response = { ok: true, sessions: [], commands: [] };
   const live = { ok: true, balance: 1000, equity: 1000, currency: 'USD', positions: [], pendingOrders: [], ...snapshot };
   const hub = createHubTrader({
+    retryDelayMs: 0,
     home,
-    os: { freemem: () => 8 * GB, cpus: () => [], hostname: () => 'test-pc' },
+    os: { freemem: () => freeBytes, cpus: () => [], hostname: () => 'test-pc' },
     safeStorage: {
       isEncryptionAvailable: () => true,
       encryptString: (s) => Buffer.from(`enc:${Buffer.from(s).toString('base64')}`),
@@ -56,6 +57,7 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {} } = {}) {
       const p = path.join(home, '.telmenty', 'trading', 'profiles', pid, 'mt5', 'terminal64.exe');
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, 'stub');
+      onProvision(path.dirname(p));
       return { ok: true, path: p };
     },
     createEngine: () => {
@@ -80,7 +82,10 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {} } = {}) {
       setSl: async (ticket, price) => { calls.sl.push([ticket, price]); return { ok: true }; }
     },
     stopDaemon: () => {},
-    killProfileMt5: async (pid) => { calls.killed.push(pid); }
+    killProfileMt5: async (pid) => {
+      calls.killed.push(pid);
+      if (killFails) throw new Error('EBUSY terminal64.exe');
+    }
   });
   t.after(async () => {
     await hub.setEnabled(false).catch(() => {});
@@ -107,17 +112,25 @@ const profileDir = (home) => path.join(home, '.telmenty', 'trading', 'profiles',
 const reports = (calls) => calls.sync.flatMap((b) => b.sessions.map((s) => s.status));
 
 test('capacity grows with free RAM and has no fixed user cap', () => {
-  assert.equal(computeCapacityLeft({ freeBytes: 1 * GB, cpuPct: 10, startingCount: 0 }), 0);
-  assert.equal(computeCapacityLeft({ freeBytes: 3.3 * GB, cpuPct: 10, startingCount: 0 }), 5);
-  assert.ok(computeCapacityLeft({ freeBytes: 128 * GB, cpuPct: 10, startingCount: 0 }) > 300);
+  assert.deepEqual(computeCapacity({ freeBytes: 0.5 * GB, cpuPct: 10, startingCount: 0 }), { left: 0, reason: 'RAM' });
+  assert.deepEqual(computeCapacity({ freeBytes: 2.8 * GB, cpuPct: 10, startingCount: 0 }), { left: 10, reason: '' });
+  assert.ok(computeCapacity({ freeBytes: 128 * GB, cpuPct: 10, startingCount: 0 }).left > 600);
 });
 
-test('a busy CPU reports the server as full', () => {
-  assert.equal(computeCapacityLeft({ freeBytes: 64 * GB, cpuPct: 90, startingCount: 0 }), 0);
+test('a busy CPU reports the server as full, with the reason', () => {
+  assert.deepEqual(computeCapacity({ freeBytes: 64 * GB, cpuPct: 90, startingCount: 0 }), { left: 0, reason: 'CPU' });
 });
 
 test('sessions that are still starting hold their slot', () => {
-  assert.equal(computeCapacityLeft({ freeBytes: 3.3 * GB, cpuPct: 10, startingCount: 2 }), 3);
+  assert.equal(computeCapacity({ freeBytes: 2.8 * GB, cpuPct: 10, startingCount: 2 }).left, 8);
+});
+
+test('an admin-set user count is used until the machine is nearly out of RAM or CPU', () => {
+  const base = { freeBytes: 2 * GB, cpuPct: 90, startingCount: 0, maxUsers: 10 };
+  assert.deepEqual(computeCapacity({ ...base, userCount: 3 }), { left: 7, reason: '' });
+  assert.deepEqual(computeCapacity({ ...base, userCount: 10 }), { left: 0, reason: 'LIMIT' });
+  assert.deepEqual(computeCapacity({ ...base, userCount: 3, cpuPct: 97 }), { left: 0, reason: 'CPU' });
+  assert.deepEqual(computeCapacity({ ...base, userCount: 3, freeBytes: 0.8 * GB }), { left: 0, reason: 'RAM' });
 });
 
 test('session ids cannot escape the profiles folder', () => {
@@ -156,6 +169,37 @@ test('a live (non-demo) account is rejected and leaves nothing behind', async (t
   await s.step({});
   const failed = s.calls.sync.flatMap((b) => b.sessions).find((x) => x.status === 'FAILED');
   assert.equal(failed.error, 'demo only');
+  assert.equal(fs.existsSync(profileDir(s.home)), false);
+});
+
+test('a failed join frees its slot even when the MT5 folder cannot be deleted yet', async (t) => {
+  const s = setup(t, { health: { ok: false, error: 'No IPC connection' }, killFails: true, freeBytes: (768 + 250) * 1024 * 1024 });
+  await s.hub.setEnabled(true);
+  assert.equal(s.calls.sync[0].capacityLeft, 1);
+  await s.step({ sessions: [await s.remote('PENDING')] });
+  await s.step({ sessions: [] });
+  await s.step({});
+  assert.equal(s.calls.sync.at(-1).capacityLeft, 1);
+  assert.equal(s.hub.getState().sessions.length, 0);
+  assert.equal(fs.existsSync(path.join(profileDir(s.home), 'mt5-vault.json')), false);
+  const saved = JSON.parse(fs.readFileSync(path.join(s.home, '.telmenty', 'hub-trading', 'hub.json'), 'utf8'));
+  assert.deepEqual(saved.cleanup, [SID]);
+});
+
+test('the MT5 log of a failed join is kept for diagnosis', async (t) => {
+  const s = setup(t, {
+    health: { ok: false, error: 'No IPC connection' },
+    onProvision: (dir) => {
+      fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'logs', '20261217.log'), Buffer.from('full recompilation has been started', 'utf16le'));
+    }
+  });
+  await s.hub.setEnabled(true);
+  await s.step({ sessions: [await s.remote('PENDING')] });
+  const dir = path.join(s.home, '.telmenty', 'hub-trading', 'failures');
+  const files = fs.readdirSync(dir);
+  assert.equal(files.length, 1);
+  assert.match(fs.readFileSync(path.join(dir, files[0]), 'utf8'), /full recompilation/);
   assert.equal(fs.existsSync(profileDir(s.home)), false);
 });
 
@@ -267,4 +311,17 @@ print(json.dumps([
     'OK', 'HUB_PATH_BLOCKED', 'HUB_PATH_BLOCKED', 'HUB_PATH_BLOCKED',
     'OK', 'HUB_DEMO_ONLY', 'HUB_WRONG_ACCOUNT', 'HUB_PATH_BLOCKED'
   ]);
+});
+
+test('a brain pattern that keeps losing is rested for 7 days, profitable or young ones are not', () => {
+  const { isChronicLosingBucket } = require('../electron/tradingEngine.cjs');
+  const now = Date.parse('2026-12-17T12:00:00Z');
+  const bad = { trades: 42, winRate: 17.4, netPnlUsd: -91.81, updatedAt: '2026-12-17T08:00:00Z' };
+  assert.equal(isChronicLosingBucket(bad, now), true);
+  assert.equal(isChronicLosingBucket({ ...bad, updatedAt: now - 1000 }, now), true);
+  assert.equal(isChronicLosingBucket({ ...bad, updatedAt: '2026-12-09T08:00:00Z' }, now), false);
+  assert.equal(isChronicLosingBucket({ ...bad, trades: 19 }, now), false);
+  assert.equal(isChronicLosingBucket({ ...bad, winRate: 41.7 }, now), false);
+  assert.equal(isChronicLosingBucket({ ...bad, netPnlUsd: 5 }, now), false);
+  assert.equal(isChronicLosingBucket(null, now), false);
 });

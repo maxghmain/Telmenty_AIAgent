@@ -23,17 +23,29 @@ const nodeCrypto = require('node:crypto');
 const SYNC_MS = 3000;
 const SNAPSHOT_MS = 5000;
 const MB = 1024 * 1024;
-/** RAM ที่กันไว้ให้ Windows + งานของ Admin และ RAM ที่คิดต่อ User 1 คน (MT5 ~150-200 MB + Python ~35 MB + เผื่อ) */
-const RESERVE_MB = 1536;
-const PER_SESSION_MB = 350;
+/** RAM ที่กันไว้ให้ Windows และ RAM ที่คิดต่อ User 1 คน — วัดบนเครื่อง Server จริง: MT5 ~51 MB + Python ~21 MB แล้วเผื่อกราฟ/ประวัติราคา (17 ธ.ค. 2026 ลดจาก 1536/350) */
+const RESERVE_MB = 768;
+const PER_SESSION_MB = 200;
 const CPU_FULL_PCT = 85;
+/** Admin กำหนดจำนวนคนเองแล้ว ยอมให้ CPU สูงกว่าโหมดอัตโนมัติ แต่ยังไม่รับตอนเครื่องจะค้าง */
+const CPU_FULL_MANUAL_PCT = 95;
 
-/** จำนวนคนที่ยังรับเพิ่มได้ คิดจากทรัพยากรจริงของเครื่อง ไม่มีเพดานตายตัว (17 ธ.ค. ผู้ใช้สั่ง) */
-function computeCapacityLeft({ freeBytes, cpuPct, startingCount }) {
-  if (cpuPct >= CPU_FULL_PCT) return 0;
-  const byMemory = Math.floor((freeBytes / MB - RESERVE_MB) / PER_SESSION_MB);
+/**
+ * จำนวนคนที่ยังรับเพิ่มได้ และเหตุผลเมื่อรับไม่ได้ (RAM / CPU / LIMIT)
+ * maxUsers = 0 คิดจากทรัพยากรของเครื่อง, > 0 ใช้จำนวนที่ Admin ตั้ง (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+ */
+function computeCapacity({ freeBytes, cpuPct, startingCount, maxUsers = 0, userCount = 0 }) {
+  if (maxUsers > 0 && userCount >= maxUsers) return { left: 0, reason: 'LIMIT' };
+  if (cpuPct >= (maxUsers > 0 ? CPU_FULL_MANUAL_PCT : CPU_FULL_PCT)) return { left: 0, reason: 'CPU' };
+  const freeMb = freeBytes / MB - RESERVE_MB;
+  if (maxUsers > 0) return freeMb < PER_SESSION_MB ? { left: 0, reason: 'RAM' } : { left: maxUsers - userCount, reason: '' };
   // คนที่กำลังเปิด MT5 อยู่ยังกิน RAM ไม่เต็ม จึงหักที่ไว้ให้ก่อน
-  return Math.max(0, byMemory - startingCount);
+  const left = Math.max(0, Math.floor(freeMb / PER_SESSION_MB) - startingCount);
+  return { left, reason: left > 0 ? '' : 'RAM' };
+}
+
+function normalizeMaxUsers(value) {
+  return Math.max(0, Math.min(1000, Math.floor(Number(value) || 0)));
 }
 
 function profileIdForSession(sessionId) {
@@ -94,7 +106,8 @@ function createHubTrader({
   killProfileMt5,
   logError = () => {},
   onChanged = () => {},
-  now = Date.now
+  now = Date.now,
+  retryDelayMs = 3000
 }) {
   const hubDir = path.join(home, '.telmenty', 'hub-trading');
   const stateFile = path.join(hubDir, 'hub.json');
@@ -103,14 +116,15 @@ function createHubTrader({
   const sampleCpu = createCpuSampler(os);
 
   let loaded = false;
-  let cfg = { enabled: false, serverName: '', sessions: {} };
+  let cfg = { enabled: false, serverName: '', maxUsers: 0, sessions: {}, cleanup: [] };
   let keys = null;
   /** sessionId -> { engine, snapshot, snapshotAt, report, busy, chain } */
   const runtime = new Map();
   const pendingResults = [];
   let timer = null;
   let ticking = null;
-  let lastSync = { at: 0, ok: false, error: '', capacityLeft: 0 };
+  let cleanupAt = 0;
+  let lastSync = { at: 0, ok: false, error: '', capacityLeft: 0, fullReason: '' };
   let saveChain = Promise.resolve();
 
   function load() {
@@ -121,7 +135,9 @@ function createHubTrader({
       cfg = {
         enabled: raw.enabled === true,
         serverName: String(raw.serverName || ''),
-        sessions: raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {}
+        maxUsers: normalizeMaxUsers(raw.maxUsers),
+        sessions: raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {},
+        cleanup: Array.isArray(raw.cleanup) ? raw.cleanup.filter((x) => /^[a-f0-9]{32}$/.test(String(x))) : []
       };
     } catch { /* ยังไม่เคยเปิดโหมดนี้ */ }
   }
@@ -220,6 +236,48 @@ function createHubTrader({
     s.report = { status, error: msg };
   }
 
+  /**
+   * เข้า Server ไม่สำเร็จ: คืนที่ว่างทันทีไม่ว่าจะลบโฟลเดอร์ได้ไหม และลบรหัส MT5 ก่อนเป็นอย่างแรก
+   * โฟลเดอร์ที่ยังถูกล็อกเข้าคิว cleanup ให้ tick() ลองลบใหม่ (17 ธ.ค. 2026 แก้ที่ว่างค้าง 0)
+   */
+  async function discardFailedSession(id) {
+    const dir = path.join(profilesRoot, profileIdForSession(id));
+    await fsp.rm(path.join(dir, 'mt5-vault.json'), { force: true }).catch(() => {});
+    await saveFailureLog(id).catch((err) => logError('hubTrader:failureLog', err, { sessionId: id }));
+    try {
+      await wipeProfile(id);
+    } catch (err) {
+      logError('hubTrader:wipe', err, { sessionId: id });
+      delete cfg.sessions[id];
+      if (!cfg.cleanup.includes(id)) cfg.cleanup.push(id);
+      await save();
+    }
+  }
+
+  /** เก็บท้าย Log ของ MT5 ตัวที่เปิดไม่ขึ้นไว้ดูสาเหตุ ก่อนโฟลเดอร์ถูกลบ → ~/.telmenty/hub-trading/failures/ */
+  async function saveFailureLog(id) {
+    const logDir = path.join(profilesRoot, profileIdForSession(id), 'mt5', 'logs');
+    const names = (await fsp.readdir(logDir).catch(() => [])).filter((n) => /^\d{8}\.log$/.test(n)).sort();
+    if (!names.length) return;
+    const text = (await fsp.readFile(path.join(logDir, names.at(-1)))).toString('utf16le');
+    const outDir = path.join(hubDir, 'failures');
+    await fsp.mkdir(outDir, { recursive: true });
+    await fsp.writeFile(path.join(outDir, `${new Date(now()).toISOString().replace(/[:.]/g, '-')}_${id.slice(0, 8)}.log`), text.split('\n').slice(-300).join('\n'), 'utf8');
+  }
+
+  async function retryCleanup() {
+    for (const id of [...cfg.cleanup]) {
+      try {
+        const pid = profileIdForSession(id);
+        stopDaemon(pid);
+        await killProfileMt5(pid);
+        await fsp.rm(path.join(profilesRoot, pid), { recursive: true, force: true });
+        cfg.cleanup = cfg.cleanup.filter((x) => x !== id);
+        await save();
+      } catch { /* ยังถูกล็อกอยู่ รอบหน้าลองใหม่ */ }
+    }
+  }
+
   async function wipeProfile(id) {
     const pid = profileIdForSession(id);
     const s = runtime.get(id);
@@ -257,7 +315,15 @@ function createHubTrader({
       await eng.setStrategyConfig({ minLot: 0.01, maxLot: 0.01, lotSize: 0.01 });
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
-      for (let i = 0; i < 2 && !health?.ok && !/^HUB_(DEMO_ONLY|WRONG_ACCOUNT)$/.test(health?.code || ''); i += 1) {
+      // เปิดครั้งแรกบนเครื่อง Server อาจใช้หลายนาที (MT5 compile ไฟล์ตัวเอง) รอได้ถึง 6 นาที ส่วนรหัสผิดซ้ำ 3 ครั้งให้จบเลย
+      const deadline = now() + 6 * 60_000;
+      let authFails = 0;
+      for (let i = 0; !health?.ok && i < 40 && now() < deadline && isEnabled(); i += 1) {
+        const code = health?.code || '';
+        if (/^HUB_(DEMO_ONLY|WRONG_ACCOUNT)$/.test(code)) break;
+        authFails = code === 'HUB_AUTH_FAILED' ? authFails + 1 : 0;
+        if (authFails >= 3) break;
+        if (i > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
         health = await eng.refreshMt5Health();
       }
       if (!health?.ok) throw new Error(health?.error || 'เชื่อมต่อ MT5 ไม่สำเร็จ');
@@ -268,7 +334,7 @@ function createHubTrader({
       report(id, 'READY');
     } catch (err) {
       logError('hubTrader:startSession', err, { sessionId: id });
-      if (created) await wipeProfile(id).catch((e) => logError('hubTrader:wipe', e, { sessionId: id }));
+      if (created) await discardFailedSession(id);
       report(id, 'FAILED', err?.message || String(err));
     } finally {
       slot(id).busy = false;
@@ -396,9 +462,14 @@ function createHubTrader({
       load();
       const accepting = cfg.enabled && isAdmin();
       const startingCount = Object.values(cfg.sessions).filter((r) => !r.ready).length;
-      const capacityLeft = accepting
-        ? computeCapacityLeft({ freeBytes: os.freemem(), cpuPct: sampleCpu(), startingCount })
-        : 0;
+      const capacity = accepting
+        ? computeCapacity({ freeBytes: os.freemem(), cpuPct: sampleCpu(), startingCount, maxUsers: cfg.maxUsers, userCount: Object.keys(cfg.sessions).length })
+        : { left: 0, reason: '' };
+      const capacityLeft = capacity.left;
+      if (cfg.cleanup.length && now() - cleanupAt >= 30_000) {
+        cleanupAt = now();
+        retryCleanup();
+      }
       const sending = [];
       for (const [id, s] of runtime) {
         if (s.report) sending.push({ id, rep: s.report });
@@ -412,6 +483,7 @@ function createHubTrader({
           publicKey: accepting ? ensureKeys().publicKey : '',
           accepting,
           capacityLeft,
+          fullReason: capacity.reason,
           brokers: accepting ? listBrokers() : [],
           appVersion,
           sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: slot(id).snapshot })),
@@ -420,7 +492,7 @@ function createHubTrader({
       } catch (err) {
         res = { ok: false, error: err?.message || String(err) };
       }
-      lastSync = { at: now(), ok: Boolean(res?.ok), error: res?.ok ? '' : String(res?.error || 'sync failed'), capacityLeft };
+      lastSync = { at: now(), ok: Boolean(res?.ok), error: res?.ok ? '' : String(res?.error || 'sync failed'), capacityLeft, fullReason: capacity.reason };
       if (res?.ok) {
         // ล้างเฉพาะรายงานที่ส่งถึงแล้ว ของใหม่ที่เกิดระหว่างรอคำตอบต้องอยู่ส่งรอบหน้า
         for (const { id, rep } of sending) {
@@ -452,6 +524,15 @@ function createHubTrader({
   function start() {
     load();
     schedule();
+  }
+
+  async function setMaxUsers(value) {
+    load();
+    if (!isAdmin()) return { ok: false, error: 'ตั้งจำนวนคนได้เฉพาะบัญชี Admin' };
+    cfg.maxUsers = normalizeMaxUsers(value);
+    await save();
+    if (cfg.enabled) await tick();
+    return { ok: true };
   }
 
   async function setEnabled(enabled, { serverName } = {}) {
@@ -498,6 +579,7 @@ function createHubTrader({
     return {
       enabled: cfg.enabled,
       serverName: cfg.serverName || os.hostname(),
+      maxUsers: cfg.maxUsers,
       isAdmin: isAdmin(),
       lastSync: { ...lastSync },
       sessions: Object.entries(cfg.sessions).map(([id, rec]) => {
@@ -515,7 +597,7 @@ function createHubTrader({
     };
   }
 
-  return { start, tick, isEnabled, setEnabled, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  return { start, tick, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
-module.exports = { createHubTrader, computeCapacityLeft, decryptCredential, profileIdForSession };
+module.exports = { createHubTrader, computeCapacity, decryptCredential, profileIdForSession };

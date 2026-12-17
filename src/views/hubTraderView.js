@@ -49,14 +49,59 @@
   toggle.type = 'button';
   box.appendChild(toggle);
 
+  const maxLabel = make('label', 'hub-field');
+  maxLabel.appendChild(make('span', '', '👥 รับได้กี่คน (0 = คิดจาก RAM/CPU ให้เอง) / Max users (0 = auto)'));
+  const maxInput = make('input');
+  maxInput.type = 'number';
+  maxInput.min = '0';
+  maxInput.max = '1000';
+  maxLabel.appendChild(maxInput);
+  box.appendChild(maxLabel);
+
   const status = make('div', 'hub-status');
   box.appendChild(status);
+  box.appendChild(make('div', 'hub-sub', 'MT5 ของโบรกเกอร์ในเครื่องนี้ (ลงครั้งเดียว) / Broker MT5 on this server'));
+  const brokerList = make('div', 'hub-list');
+  box.appendChild(brokerList);
   box.appendChild(make('div', 'hub-sub', 'User ในเครื่องนี้ / Users on this server'));
   const list = make('div', 'hub-list');
   box.appendChild(list);
 
   let state = null;
   let armedRemove = '';
+  let brokers = [];
+  let installing = '';
+
+  function renderBrokers() {
+    brokerList.replaceChildren();
+    for (const b of brokers) {
+      const row = make('div', 'hub-row');
+      row.appendChild(make('span', '', b.installed ? '✅' : '⚪'));
+      row.appendChild(make('span', 'hub-row-main', b.label));
+      if (!b.installed) {
+        const btnInstall = make('button', 'icon-btn btn-xs', installing === b.id ? '⏳' : '⬇');
+        btnInstall.type = 'button';
+        btnInstall.disabled = Boolean(installing);
+        btnInstall.title = 'ดาวน์โหลดและติดตั้ง MT5 ของโบรกเกอร์นี้ / Download and install';
+        btnInstall.addEventListener('click', async () => {
+          installing = b.id;
+          renderBrokers();
+          say(`กำลังติดตั้ง ${b.label} ... ถ้ามีหน้าต่างติดตั้งขึ้นมา ให้กด Install 1 ครั้ง`);
+          const res = await api.hubTraderInstallBroker(b.id).catch((err) => ({ ok: false, error: err?.message }));
+          installing = '';
+          say(res?.ok ? '' : (res?.error || 'ติดตั้งไม่สำเร็จ'));
+          refreshBrokers();
+        });
+        row.appendChild(btnInstall);
+      }
+      brokerList.appendChild(row);
+    }
+  }
+
+  async function refreshBrokers() {
+    brokers = await api.hubTraderListBrokers().catch(() => brokers);
+    renderBrokers();
+  }
 
   function say(text) {
     notice.textContent = text || '';
@@ -71,11 +116,16 @@
     toggle.classList.toggle('hub-toggle-on', state.enabled);
     nameInput.disabled = state.enabled;
     if (document.activeElement !== nameInput) nameInput.value = state.serverName || '';
+    if (document.activeElement !== maxInput) maxInput.value = String(state.maxUsers || 0);
     if (!state.enabled) status.textContent = '⚪ ปิดอยู่ / Off';
     else if (!state.lastSync.at) status.textContent = '🟡 กำลังเชื่อมต่อเว็บ... / Connecting...';
     else if (!state.lastSync.ok) status.textContent = `🔴 ติดต่อเว็บไม่ได้ / Web unreachable: ${state.lastSync.error}`;
     else if (state.lastSync.capacityLeft > 0) status.textContent = `🟢 เปิดรับอยู่ • รับเพิ่มได้ ${state.lastSync.capacityLeft} คน (คิดจาก RAM/CPU) / Open, ${state.lastSync.capacityLeft} slots`;
-    else status.textContent = '🔴 Server เต็ม (RAM หรือ CPU ไม่พอรับเพิ่ม) / Server full';
+    else status.textContent = ({
+      RAM: '🔴 Server เต็ม: RAM ไม่พอรับเพิ่ม / Full: low memory',
+      CPU: '🔴 Server เต็ม: CPU ทำงานหนัก / Full: CPU busy',
+      LIMIT: '🔴 Server เต็ม: ครบจำนวนคนที่ตั้งไว้ / Full: user limit reached'
+    })[state.lastSync.fullReason] || '🔴 Server เต็ม / Server full';
 
     list.replaceChildren();
     if (!state.sessions.length) list.appendChild(make('div', 'hub-empty', 'ยังไม่มี User / No users yet'));
@@ -117,6 +167,14 @@
     armedRemove = '';
     overlay.classList.remove('hidden');
     refresh();
+    refreshBrokers();
+  });
+  maxInput.addEventListener('change', async () => {
+    const res = await api.hubTraderSetMaxUsers(Number(maxInput.value)).catch((err) => ({ ok: false, error: err?.message }));
+    if (res?.state) state = res.state;
+    say(res?.ok ? '' : (res?.error || 'บันทึกไม่สำเร็จ'));
+    maxInput.blur();
+    render();
   });
   closeBtn.addEventListener('click', () => overlay.classList.add('hidden'));
   toggle.addEventListener('click', async () => {

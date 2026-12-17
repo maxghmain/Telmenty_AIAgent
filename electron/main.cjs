@@ -4047,6 +4047,23 @@ ipcMain.handle('hubTrader:setEnabled', async (_event, { enabled, serverName } = 
   const res = await ensureHubTrader().setEnabled(enabled === true, { serverName: typeof serverName === 'string' ? serverName : undefined });
   return { ...res, state: ensureHubTrader().getState() };
 });
+ipcMain.handle('hubTrader:setMaxUsers', async (_event, { maxUsers } = {}) => {
+  const res = await ensureHubTrader().setMaxUsers(Number(maxUsers));
+  return { ...res, state: ensureHubTrader().getState() };
+});
+// MT5 ของโบรกเกอร์ที่เครื่อง Server ต้องมีก่อน User ถึงจะเลือกโบรกนั้นได้ (ติดตั้งครั้งเดียวต่อโบรกเกอร์) (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+ipcMain.handle('hubTrader:listBrokers', () => Object.values(BROKER_MT5_CATALOG)
+  .filter((b) => b.id !== 'global')
+  .map((b) => ({ id: b.id, label: b.label, installed: Boolean(findBrokerMt5TerminalPath(b.id)) })));
+ipcMain.handle('hubTrader:installBroker', async (_event, { brokerId } = {}) => {
+  const st = cloudClient.getPublicState();
+  if (!st.loggedIn || !st.isPrivileged) return { ok: false, error: 'ติดตั้งได้เฉพาะบัญชี Admin' };
+  const id = String(brokerId || '');
+  const entry = Object.values(BROKER_MT5_CATALOG).find((b) => b.id !== 'global' && b.id === id);
+  if (!entry) return { ok: false, error: 'ไม่รู้จักโบรกเกอร์นี้' };
+  const res = await downloadAndInstallBrokerMt5(entry.id);
+  return { ok: Boolean(res.ok), error: res.error || '' };
+});
 ipcMain.handle('hubTrader:removeSession', async (_event, { sessionId } = {}) => {
   const res = await ensureHubTrader().removeSession(String(sessionId || ''));
   return { ...res, state: ensureHubTrader().getState() };

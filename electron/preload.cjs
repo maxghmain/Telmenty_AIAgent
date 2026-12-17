@@ -167,6 +167,9 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   // Hub Trader (v2.243.0): โหมด Server ให้ User เทรดผ่านเว็บ
   hubTraderGetState: () => ipcRenderer.invoke('hubTrader:getState'),
   hubTraderSetEnabled: (payload) => ipcRenderer.invoke('hubTrader:setEnabled', payload),
+  hubTraderSetMaxUsers: (maxUsers) => ipcRenderer.invoke('hubTrader:setMaxUsers', { maxUsers }),
+  hubTraderListBrokers: () => ipcRenderer.invoke('hubTrader:listBrokers'),
+  hubTraderInstallBroker: (brokerId) => ipcRenderer.invoke('hubTrader:installBroker', { brokerId }),
   hubTraderRemoveSession: (sessionId) => ipcRenderer.invoke('hubTrader:removeSession', { sessionId }),
   onHubTraderChanged: (cb) => {
     if (typeof cb !== 'function') return () => {};
