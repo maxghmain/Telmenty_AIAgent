@@ -87,6 +87,7 @@ if (typeof window !== 'undefined') {
 }
 import { AgentSessionViewModel } from './viewmodels/AgentSessionViewModel.js';
 import { initOrderManagerView } from './views/orderManagerView.js';
+import './views/hubTraderView.js';
 import { createBacktestPlayerController } from './views/backtestPlayerView.js';
 
 const api = window.promptStudioAPI;

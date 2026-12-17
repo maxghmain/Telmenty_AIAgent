@@ -660,6 +660,12 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
   /**
    * ตรวจสอบเวอร์ชันแพทช์ล่าสุดจาก Telment Cloud Server (/api/agent/release/latest) (9 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
+  /** Hub Trader: รายงานสถานะเครื่องนี้และรับงานของ User เว็บ (ตาราง agent_hub_*) (17 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  async function syncHubTrader(body) {
+    if (!state.token) return { ok: false, error: 'ยังไม่ได้ Login' };
+    return apiFetch('/api/agent/hub/sync', { method: 'POST', body });
+  }
+
   async function checkLatestRelease(currentVersion = '0.0.0') {
     const res = await apiFetch('/api/agent/release/latest', { skipRevokeOn401: true }).catch((e) => ({
       ok: false,
@@ -713,6 +719,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
 
   return {
     load,
+    getDeviceIdentity,
     getPublicState,
     login,
     loginViaWebBrowser,
@@ -748,6 +755,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
       });
     },
     syncOrderManager,
+    syncHubTrader,
     completeOrderManagerCommand,
     checkLatestRelease,
     downloadReleaseToFile,

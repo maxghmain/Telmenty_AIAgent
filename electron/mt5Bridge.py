@@ -526,6 +526,41 @@ def _get_supported_filling_modes(mt5: Any, sym_info: Any) -> List[int]:
     return modes
 
 
+def _hub_path_error(terminal_path: str) -> Optional[Dict[str, Any]]:
+    """Hub Trader: คำสั่งของ User เว็บใช้ได้เฉพาะ MT5 ในโฟลเดอร์ profiles/hub_* เท่านั้น ห้ามเกาะ MT5 ของ Admin (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    norm = os.path.normpath(str(terminal_path or "")).replace("/", "\\").lower()
+    parts = norm.split("\\")
+    ok = (
+        len(parts) >= 6
+        and parts[-1] == "terminal64.exe"
+        and parts[-2] == "mt5"
+        and parts[-3].startswith("hub_")
+        and parts[-4] == "profiles"
+        and parts[-5] == "trading"
+        and parts[-6] == ".telmenty"
+        and os.path.isfile(terminal_path)
+    )
+    if ok:
+        return None
+    return {"ok": False, "code": "HUB_PATH_BLOCKED", "error": "ไม่พบ MT5 ของผู้ใช้ Hub คนนี้ ระบบจะไม่ใช้ MT5 ตัวอื่นแทน"}
+
+
+def _hub_account_error(mt5: Any, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Hub Trader รุ่นแรกรับเฉพาะบัญชี Demo (ACCOUNT_TRADE_MODE_DEMO = 0) และต้องเป็น Terminal + เลขบัญชีของ User คนนั้นจริง (17 ธ.ค. 2026)"""
+    ti = mt5.terminal_info()
+    term_dir = _norm_win_path(str(getattr(ti, "path", "") or "")) if ti is not None else ""
+    if not term_dir or term_dir != _norm_win_path(os.path.dirname(str(payload.get("path", "") or ""))):
+        return {"ok": False, "code": "HUB_PATH_BLOCKED", "error": "MT5 ที่เชื่อมต่ออยู่ไม่ใช่ตัวของผู้ใช้ Hub คนนี้"}
+    acc = mt5.account_info()
+    if acc is None:
+        return {"ok": False, "code": "HUB_NO_ACCOUNT", "error": "ยังอ่านข้อมูลบัญชี MT5 ไม่ได้"}
+    if str(int(getattr(acc, "login", 0) or 0)) != str(payload.get("login", "") or "").strip():
+        return {"ok": False, "code": "HUB_WRONG_ACCOUNT", "error": "MT5 ล็อกอินอยู่คนละบัญชีกับที่ผู้ใช้กรอก"}
+    if int(getattr(acc, "trade_mode", -1)) != 0:
+        return {"ok": False, "code": "HUB_DEMO_ONLY", "error": "Hub Trader รุ่นนี้รับเฉพาะบัญชี Demo"}
+    return None
+
+
 def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[str, Any]:
     """ประมวลผลคำสั่งจาก Main Process และคืนผลลัพธ์แบบ JSON เสมอ"""
     action = str(payload.get("action", "ping"))
@@ -542,6 +577,12 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             "code": "MT5_PKG_MISSING",
             "error": "ยังไม่ได้ติดตั้งแพ็กเกจ MetaTrader5 ใน Python (กดปุ่มติดตั้งอัตโนมัติใน Telmenty ได้เลย)",
         }
+
+    hub_guard = bool(payload.get("hubGuard")) or str(payload.get("profileId", "") or "").startswith("hub_")
+    if hub_guard:
+        path_err = _hub_path_error(str(payload.get("path", "") or "").strip())
+        if path_err:
+            return path_err
 
     init_kwargs: Dict[str, Any] = {}
     mt5_path = str(payload.get("path", "") or "").strip()
@@ -671,6 +712,11 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                         "code": "MT5_LOGIN_FAILED",
                         "error": f"เปิด MT5 ได้แล้ว แต่ Login บัญชี #{target_login} ไม่สำเร็จ (ตรวจสอบ Login/Password/Server): {l_err}",
                     }
+
+    if hub_guard:
+        acc_err = _hub_account_error(mt5, payload)
+        if acc_err:
+            return acc_err
 
     try:
         if read_only:

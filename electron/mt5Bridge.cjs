@@ -972,7 +972,9 @@ function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {
 }
 
 async function checkMt5Status(auth = {}, { allowLaunch = true } = {}) {
-  const resolvedPath = (auth.path && fs.existsSync(auth.path)) ? auth.path : findMt5TerminalPath();
+  // หน้าของ User Hub ห้าม Fallback ไป MT5 ตัวอื่นในเครื่อง (อาจเป็นบัญชีจริงของ Admin) (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const isHubProfile = String(auth.profileId || '').startsWith('hub_');
+  const resolvedPath = (auth.path && fs.existsSync(auth.path)) ? auth.path : (isHubProfile ? '' : findMt5TerminalPath());
   const pkgInstalled = await isMt5PythonPkgInstalled();
   if (!pkgInstalled) {
     return {

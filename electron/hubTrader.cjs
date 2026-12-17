@@ -1,0 +1,521 @@
+/**
+ * ============================================================================
+ * Hub Trader (electron/hubTrader.cjs) — v2.243.0
+ * ============================================================================
+ * บริบททางธุรกิจ:
+ *   เครื่อง Admin ที่เปิดโหมดนี้ทำตัวเป็น "Server" แบบ Server เกม: User ที่ได้รับสิทธิ์เลือก Server บนเว็บ
+ *   กรอกบัญชี MT5 (Demo) แล้วเครื่องนี้เปิด MT5 + Engine แยกให้คนละชุด และทำตามคำสั่งจากเว็บ
+ *
+ * กฎที่ห้ามหลุด:
+ *   - Engine ของ User อยู่ใน Map ของ Service นี้เท่านั้น ไม่ปนกับหน้าเทรดของ Admin
+ *   - profileId ขึ้นต้น hub_ เสมอ (mt5Bridge.py ใช้ล็อกให้แตะได้เฉพาะ MT5 ในโฟลเดอร์นั้น และเฉพาะบัญชี Demo)
+ *   - ออกจาก Server ได้ต่อเมื่อยืนยันกับ MT5 แล้วว่าไม่มีไม้/Pending ค้าง
+ *
+ * ประวัติ: 17 ธ.ค. 2026 | Thanaphon Phetsuwan สั่งสร้าง [RULE-4, RULE-17, RULE-19]
+ */
+'use strict';
+
+const nodeFs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const nodeCrypto = require('node:crypto');
+
+const SYNC_MS = 3000;
+const SNAPSHOT_MS = 5000;
+const MB = 1024 * 1024;
+/** RAM ที่กันไว้ให้ Windows + งานของ Admin และ RAM ที่คิดต่อ User 1 คน (MT5 ~150-200 MB + Python ~35 MB + เผื่อ) */
+const RESERVE_MB = 1536;
+const PER_SESSION_MB = 350;
+const CPU_FULL_PCT = 85;
+
+/** จำนวนคนที่ยังรับเพิ่มได้ คิดจากทรัพยากรจริงของเครื่อง ไม่มีเพดานตายตัว (17 ธ.ค. ผู้ใช้สั่ง) */
+function computeCapacityLeft({ freeBytes, cpuPct, startingCount }) {
+  if (cpuPct >= CPU_FULL_PCT) return 0;
+  const byMemory = Math.floor((freeBytes / MB - RESERVE_MB) / PER_SESSION_MB);
+  // คนที่กำลังเปิด MT5 อยู่ยังกิน RAM ไม่เต็ม จึงหักที่ไว้ให้ก่อน
+  return Math.max(0, byMemory - startingCount);
+}
+
+function profileIdForSession(sessionId) {
+  if (!/^[a-f0-9]{32}$/.test(String(sessionId))) throw new Error('Invalid hub session id');
+  return `hub_${String(sessionId).slice(0, 20)}`;
+}
+
+/** ถอดรหัสบัญชี MT5 ที่เบราว์เซอร์เข้ารหัสมา (RSA-OAEP ห่อกุญแจ AES-256-GCM, AAD = userId) */
+function decryptCredential(privateKeyPem, credEnc, userId) {
+  const box = JSON.parse(String(credEnc || '{}'));
+  const aesKey = nodeCrypto.privateDecrypt(
+    { key: privateKeyPem, padding: nodeCrypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(String(box.k || ''), 'base64')
+  );
+  const raw = Buffer.from(String(box.ct || ''), 'base64');
+  if (raw.length < 17) throw new Error('Credential payload too short');
+  const d = nodeCrypto.createDecipheriv('aes-256-gcm', aesKey, Buffer.from(String(box.iv || ''), 'base64'), { authTagLength: 16 });
+  d.setAAD(Buffer.from(String(userId), 'utf8'));
+  d.setAuthTag(raw.subarray(raw.length - 16));
+  const obj = JSON.parse(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString('utf8'));
+  const cred = { login: String(obj.login || '').trim(), password: String(obj.password || ''), server: String(obj.server || '').trim() };
+  if (!/^\d{3,20}$/.test(cred.login) || !cred.password || cred.password.length > 256 || !cred.server || cred.server.length > 120) {
+    throw new Error('ข้อมูลบัญชี MT5 ไม่ครบหรือไม่ถูกต้อง');
+  }
+  return cred;
+}
+
+function createCpuSampler(os) {
+  let prev = null;
+  return () => {
+    let idle = 0;
+    let total = 0;
+    for (const c of os.cpus()) {
+      idle += c.times.idle;
+      total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
+    }
+    const last = prev;
+    prev = { idle, total };
+    if (!last || total <= last.total) return 0;
+    return Math.round(100 * (1 - (idle - last.idle) / (total - last.total)));
+  };
+}
+
+function createHubTrader({
+  home,
+  os,
+  safeStorage,
+  fetchSync,
+  isAdmin,
+  getDeviceId,
+  appVersion,
+  listBrokers,
+  provisionMt5,
+  createEngine,
+  getMt5Auth,
+  bridge,
+  stopDaemon,
+  killProfileMt5,
+  logError = () => {},
+  onChanged = () => {},
+  now = Date.now
+}) {
+  const hubDir = path.join(home, '.telmenty', 'hub-trading');
+  const stateFile = path.join(hubDir, 'hub.json');
+  const keyFile = path.join(hubDir, 'key.json');
+  const profilesRoot = path.join(home, '.telmenty', 'trading', 'profiles');
+  const sampleCpu = createCpuSampler(os);
+
+  let loaded = false;
+  let cfg = { enabled: false, serverName: '', sessions: {} };
+  let keys = null;
+  /** sessionId -> { engine, snapshot, snapshotAt, report, busy, chain } */
+  const runtime = new Map();
+  const pendingResults = [];
+  let timer = null;
+  let ticking = null;
+  let lastSync = { at: 0, ok: false, error: '', capacityLeft: 0 };
+  let saveChain = Promise.resolve();
+
+  function load() {
+    if (loaded) return;
+    loaded = true;
+    try {
+      const raw = JSON.parse(nodeFs.readFileSync(stateFile, 'utf8'));
+      cfg = {
+        enabled: raw.enabled === true,
+        serverName: String(raw.serverName || ''),
+        sessions: raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {}
+      };
+    } catch { /* ยังไม่เคยเปิดโหมดนี้ */ }
+  }
+
+  function save() {
+    saveChain = saveChain.then(async () => {
+      await fsp.mkdir(hubDir, { recursive: true });
+      await fsp.writeFile(`${stateFile}.tmp`, JSON.stringify(cfg, null, 2), 'utf8');
+      await fsp.rename(`${stateFile}.tmp`, stateFile);
+    }).catch((err) => logError('hubTrader:save', err));
+    return saveChain;
+  }
+
+  function ensureKeys() {
+    if (keys) return keys;
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ไม่พร้อมเข้ารหัสข้อมูล (safeStorage) จึงเปิดโหมด Hub ไม่ได้');
+    if (nodeFs.existsSync(keyFile)) {
+      const raw = JSON.parse(nodeFs.readFileSync(keyFile, 'utf8'));
+      keys = { publicKey: raw.publicKey, privateKey: safeStorage.decryptString(Buffer.from(raw.privateKeyEnc, 'base64')) };
+      return keys;
+    }
+    const pair = nodeCrypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+    });
+    keys = { publicKey: pair.publicKey.toString('base64'), privateKey: pair.privateKey };
+    nodeFs.mkdirSync(hubDir, { recursive: true });
+    nodeFs.writeFileSync(keyFile, JSON.stringify({
+      publicKey: keys.publicKey,
+      privateKeyEnc: safeStorage.encryptString(keys.privateKey).toString('base64')
+    }), 'utf8');
+    return keys;
+  }
+
+  function isEnabled() {
+    load();
+    return cfg.enabled;
+  }
+
+  function slot(id) {
+    if (!runtime.has(id)) runtime.set(id, { engine: null, snapshot: {}, snapshotAt: 0, report: null, busy: false, chain: Promise.resolve() });
+    return runtime.get(id);
+  }
+
+  /** งานของ User คนเดียวกันทำทีละอย่าง (ปิดไม้กับออกจาก Server ห้ามวิ่งซ้อนกัน) ต่างคนทำพร้อมกันได้ */
+  function enqueue(id, job) {
+    const s = slot(id);
+    s.chain = s.chain.then(job).catch((err) => logError('hubTrader:job', err, { sessionId: id }));
+    return s.chain;
+  }
+
+  function engineFor(id) {
+    const s = slot(id);
+    if (!s.engine) s.engine = createEngine(profileIdForSession(id));
+    return s.engine;
+  }
+
+  async function liveSnapshot(id) {
+    const auth = await getMt5Auth(profileIdForSession(id));
+    return bridge.snapshot(auth);
+  }
+
+  async function refreshSnapshot(id) {
+    const s = slot(id);
+    const rec = cfg.sessions[id];
+    const res = await liveSnapshot(id).catch((err) => ({ ok: false, error: err?.message }));
+    const st = s.engine ? s.engine.getState() : {};
+    s.snapshotAt = now();
+    s.snapshot = {
+      ...(res?.ok ? {} : s.snapshot),
+      login: rec?.login || '',
+      connected: Boolean(res?.ok),
+      botRunning: Boolean(st.isRunning),
+      markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
+      minLot: Number(st.minLot || 0.01),
+      maxLot: Number(st.maxLot || 0.01),
+      note: res?.ok ? '' : String(res?.error || 'ติดต่อ MT5 ไม่ได้'),
+      ...(res?.ok ? {
+        balance: res.balance,
+        equity: res.equity,
+        currency: res.currency,
+        positions: (res.positions || []).slice(0, 200).map((p) => ({
+          ticket: p.ticket, market: p.symbol, side: p.side, lot: p.volume, profit: p.profit, stopLoss: p.sl, takeProfit: p.tp
+        }))
+      } : {})
+    };
+  }
+
+  function report(id, status, error = '') {
+    const s = slot(id);
+    let msg = String(error || '');
+    // เหตุผลที่ออกจาก Server ไม่ได้ต้องค้างให้ User อ่านทัน ไม่ให้รายงาน READY รอบถัดไปลบทิ้ง
+    if (status === 'LEAVE_BLOCKED') s.notice = { text: msg, until: now() + 60_000 };
+    else if (status === 'READY' && !msg && s.notice && now() < s.notice.until) msg = s.notice.text;
+    s.report = { status, error: msg };
+  }
+
+  async function wipeProfile(id) {
+    const pid = profileIdForSession(id);
+    const s = runtime.get(id);
+    s?.engine?.stopLoop();
+    if (s) s.engine = null;
+    stopDaemon(pid);
+    await killProfileMt5(pid);
+    await fsp.rm(path.join(profilesRoot, pid), { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    delete cfg.sessions[id];
+    await save();
+  }
+
+  async function startSession(remote) {
+    const id = remote.id;
+    let created = false;
+    try {
+      const cred = decryptCredential(ensureKeys().privateKey, remote.credEnc, remote.userId);
+      const pid = profileIdForSession(id);
+      cfg.sessions[id] = { userId: remote.userId, username: remote.username, broker: remote.broker, login: cred.login, ready: false, createdAt: now() };
+      created = true;
+      await save();
+      const prov = await provisionMt5(pid, remote.broker);
+      if (!prov.ok) throw new Error(prov.error || 'เตรียม MT5 ไม่สำเร็จ');
+      const vaultFile = path.join(profilesRoot, pid, 'mt5-vault.json');
+      await fsp.mkdir(path.dirname(vaultFile), { recursive: true });
+      await fsp.writeFile(vaultFile, JSON.stringify({
+        path: prov.path,
+        login: cred.login,
+        server: cred.server,
+        autoLaunch: true,
+        encryptedPassword: safeStorage.encryptString(cred.password).toString('base64')
+      }), 'utf8');
+      const eng = engineFor(id);
+      await eng.ensureInitialized();
+      await eng.setStrategyConfig({ minLot: 0.01, maxLot: 0.01, lotSize: 0.01 });
+      await eng.setExecutionMode('MT5_LOCAL');
+      let health = eng.getState().mt5Status;
+      for (let i = 0; i < 2 && !health?.ok && !/^HUB_(DEMO_ONLY|WRONG_ACCOUNT)$/.test(health?.code || ''); i += 1) {
+        health = await eng.refreshMt5Health();
+      }
+      if (!health?.ok) throw new Error(health?.error || 'เชื่อมต่อ MT5 ไม่สำเร็จ');
+      if (!isEnabled()) return;
+      cfg.sessions[id].ready = true;
+      await save();
+      await refreshSnapshot(id);
+      report(id, 'READY');
+    } catch (err) {
+      logError('hubTrader:startSession', err, { sessionId: id });
+      if (created) await wipeProfile(id).catch((e) => logError('hubTrader:wipe', e, { sessionId: id }));
+      report(id, 'FAILED', err?.message || String(err));
+    } finally {
+      slot(id).busy = false;
+    }
+  }
+
+  async function leaveSession(id) {
+    const rec = cfg.sessions[id];
+    try {
+      if (!rec) return report(id, 'CLOSED');
+      if (rec.ready) {
+        engineFor(id).stopLoop();
+        const res = await liveSnapshot(id);
+        if (!res?.ok) return report(id, 'LEAVE_BLOCKED', `ยังออกไม่ได้ เพราะตรวจไม้ค้างกับ MT5 ไม่ได้: ${res?.error || ''}`);
+        const open = (res.positions || []).length + (res.pendingOrders || []).length;
+        if (open > 0) return report(id, 'LEAVE_BLOCKED', `ยังมีไม้/คำสั่งค้าง ${open} รายการ กรุณาปิดให้หมดก่อนออกจาก Server`);
+      }
+      await wipeProfile(id);
+      report(id, 'CLOSED');
+    } catch (err) {
+      logError('hubTrader:leave', err, { sessionId: id });
+      report(id, 'LEAVE_BLOCKED', err?.message || String(err));
+    } finally {
+      slot(id).busy = false;
+    }
+  }
+
+  async function closeEverything(id) {
+    engineFor(id).stopLoop();
+    const auth = await getMt5Auth(profileIdForSession(id));
+    const before = await bridge.snapshot(auth);
+    if (!before?.ok) throw new Error(before?.error || 'ติดต่อ MT5 ไม่ได้');
+    for (const o of before.pendingOrders || []) await bridge.cancel(o.ticket, auth);
+    for (const p of before.positions || []) await bridge.close(p.ticket, auth);
+    const after = await bridge.snapshot(auth);
+    if (!after?.ok) throw new Error('ส่งคำสั่งปิดแล้ว แต่ตรวจผลกับ MT5 ไม่ได้');
+    const left = (after.positions || []).length + (after.pendingOrders || []).length;
+    if (left > 0) throw new Error(`ปิดไม่ครบ ยังเหลือ ${left} รายการ`);
+  }
+
+  async function runCommand(cmd) {
+    const id = cmd.sessionId;
+    if (!isEnabled() || !cfg.sessions[id]?.ready) throw new Error('Session ยังไม่พร้อมบน Server นี้');
+    if (Number(cmd.expiresAt) <= now()) throw new Error('คำสั่งหมดอายุก่อนถึงคิว');
+    const eng = engineFor(id);
+    await eng.ensureInitialized();
+    const p = cmd.payload || {};
+    switch (cmd.type) {
+      case 'START_BOT': {
+        const health = await eng.refreshMt5Health();
+        if (!health?.ok) throw new Error(health?.error || 'ติดต่อ MT5 ไม่ได้');
+        eng.startLoop();
+        return;
+      }
+      case 'STOP_BOT':
+        eng.stopLoop();
+        return;
+      case 'SET_CONFIG':
+        await eng.setEnabledMarkets(Array.isArray(p.markets) ? p.markets : []);
+        await eng.setStrategyConfig({ minLot: Number(p.minLot), maxLot: Number(p.maxLot), lotSize: Number(p.minLot) });
+        return;
+      case 'SET_SL': {
+        const auth = await getMt5Auth(profileIdForSession(id));
+        const res = await bridge.setSl(Number(p.ticket), Number(p.price), auth);
+        if (!res?.ok) throw new Error(res?.error || 'ตั้ง SL ไม่สำเร็จ');
+        return;
+      }
+      case 'CLOSE_ALL':
+        await closeEverything(id);
+        return;
+      default:
+        throw new Error(`Unknown command: ${cmd.type}`);
+    }
+  }
+
+  function applyRemote(data) {
+    for (const remote of data.sessions || []) {
+      let id;
+      try { profileIdForSession(remote.id); id = remote.id; } catch { continue; }
+      const s = slot(id);
+      if (s.busy || s.report) continue;
+      const rec = cfg.sessions[id];
+      if (remote.status === 'LEAVING') {
+        s.busy = true;
+        enqueue(id, () => leaveSession(id));
+      } else if ((remote.status === 'PENDING' || remote.status === 'STARTING') && !rec?.ready) {
+        if (!remote.credEnc) { report(id, 'FAILED', 'ไม่มีข้อมูลบัญชีสำหรับเริ่ม Session'); continue; }
+        s.busy = true;
+        report(id, 'STARTING');
+        enqueue(id, () => startSession(remote));
+      } else if ((remote.status === 'PENDING' || remote.status === 'STARTING') && rec?.ready) {
+        report(id, 'READY');
+      } else if (remote.status === 'READY') {
+        if (!rec?.ready) { report(id, 'FAILED', 'ข้อมูล Session บนเครื่อง Server หายไป กรุณาเข้าใหม่'); continue; }
+        // โปรแกรมเพิ่งเปิดใหม่: สร้าง Engine กลับมา บอทจะทำต่อเองถ้า User เปิดค้างไว้
+        const eng = engineFor(id);
+        if (!eng.initialized) eng.ensureInitialized().catch((err) => logError('hubTrader:resume', err, { sessionId: id }));
+        if (now() - s.snapshotAt >= SNAPSHOT_MS) {
+          s.busy = true;
+          enqueue(id, async () => {
+            try { await refreshSnapshot(id); report(id, 'READY'); } finally { s.busy = false; }
+          });
+        }
+      }
+    }
+    for (const cmd of data.commands || []) {
+      enqueue(cmd.sessionId, async () => {
+        try {
+          await runCommand(cmd);
+          pendingResults.push({ id: cmd.id, ok: true });
+        } catch (err) {
+          pendingResults.push({ id: cmd.id, ok: false, error: err?.message || String(err) });
+        }
+        if (cfg.sessions[cmd.sessionId]?.ready) {
+          await refreshSnapshot(cmd.sessionId);
+          report(cmd.sessionId, 'READY');
+        }
+      });
+    }
+  }
+
+  async function tick() {
+    if (ticking) return ticking;
+    ticking = (async () => {
+      load();
+      const accepting = cfg.enabled && isAdmin();
+      const startingCount = Object.values(cfg.sessions).filter((r) => !r.ready).length;
+      const capacityLeft = accepting
+        ? computeCapacityLeft({ freeBytes: os.freemem(), cpuPct: sampleCpu(), startingCount })
+        : 0;
+      const sending = [];
+      for (const [id, s] of runtime) {
+        if (s.report) sending.push({ id, rep: s.report });
+      }
+      const results = pendingResults.slice();
+      let res;
+      try {
+        res = await fetchSync({
+          deviceId: await getDeviceId(),
+          name: cfg.serverName || os.hostname(),
+          publicKey: accepting ? ensureKeys().publicKey : '',
+          accepting,
+          capacityLeft,
+          brokers: accepting ? listBrokers() : [],
+          appVersion,
+          sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: slot(id).snapshot })),
+          results
+        });
+      } catch (err) {
+        res = { ok: false, error: err?.message || String(err) };
+      }
+      lastSync = { at: now(), ok: Boolean(res?.ok), error: res?.ok ? '' : String(res?.error || 'sync failed'), capacityLeft };
+      if (res?.ok) {
+        // ล้างเฉพาะรายงานที่ส่งถึงแล้ว ของใหม่ที่เกิดระหว่างรอคำตอบต้องอยู่ส่งรอบหน้า
+        for (const { id, rep } of sending) {
+          const s = runtime.get(id);
+          if (s && s.report === rep) {
+            s.report = null;
+            if (rep.status === 'CLOSED' || rep.status === 'FAILED') runtime.delete(id);
+          }
+        }
+        pendingResults.splice(0, results.length);
+        if (cfg.enabled && accepting) applyRemote(res);
+      }
+      onChanged();
+    })().finally(() => { ticking = null; });
+    return ticking;
+  }
+
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (!cfg.enabled) return;
+    timer = setTimeout(async () => {
+      await tick();
+      schedule();
+    }, SYNC_MS);
+    timer.unref?.();
+  }
+
+  function start() {
+    load();
+    schedule();
+  }
+
+  async function setEnabled(enabled, { serverName } = {}) {
+    load();
+    if (enabled && !isAdmin()) return { ok: false, error: 'โหมด Hub Trader ใช้ได้เฉพาะบัญชี Admin' };
+    if (enabled) {
+      try { ensureKeys(); } catch (err) { return { ok: false, error: err?.message || String(err) }; }
+    }
+    if (typeof serverName === 'string') cfg.serverName = serverName.trim().slice(0, 80);
+    cfg.enabled = Boolean(enabled);
+    await save();
+    if (cfg.enabled) {
+      await tick();
+      schedule();
+      if (!lastSync.ok) return { ok: true, warning: `เปิดโหมดแล้ว แต่ยังติดต่อเว็บไม่ได้: ${lastSync.error}` };
+      return { ok: true };
+    }
+    if (timer) clearTimeout(timer);
+    timer = null;
+    for (const [id, s] of runtime) {
+      // preserveAutoEnabled: เปิดโหมดอีกครั้งแล้วบอทของ User ที่เปิดค้างไว้จะทำต่อ
+      s.engine?.stopLoop({ preserveAutoEnabled: true });
+      s.engine = null;
+      stopDaemon(profileIdForSession(id));
+    }
+    if (ticking) await ticking;
+    await tick();
+    return { ok: true };
+  }
+
+  /** Admin ถอด User ออกจากเครื่องนี้เอง: หยุดบอทและลบ MT5 + รหัสของคนนั้น ไม่ปิดไม้ (SL/TP ยังอยู่กับโบรกเกอร์) */
+  async function removeSession(id) {
+    load();
+    if (!cfg.sessions[id]) return { ok: false, error: 'ไม่พบ Session' };
+    await enqueue(id, async () => {
+      await wipeProfile(id);
+      report(id, 'FAILED', 'Admin ถอดบัญชีนี้ออกจาก Server');
+    });
+    return cfg.sessions[id] ? { ok: false, error: 'ลบไฟล์ของ Session นี้ไม่สำเร็จ ลองใหม่อีกครั้ง' } : { ok: true };
+  }
+
+  function getState() {
+    load();
+    return {
+      enabled: cfg.enabled,
+      serverName: cfg.serverName || os.hostname(),
+      isAdmin: isAdmin(),
+      lastSync: { ...lastSync },
+      sessions: Object.entries(cfg.sessions).map(([id, rec]) => {
+        const snap = runtime.get(id)?.snapshot || {};
+        return {
+          id,
+          username: rec.username || rec.userId,
+          broker: rec.broker,
+          login: rec.login,
+          ready: Boolean(rec.ready),
+          botRunning: Boolean(snap.botRunning),
+          positions: Array.isArray(snap.positions) ? snap.positions.length : 0
+        };
+      })
+    };
+  }
+
+  return { start, tick, isEnabled, setEnabled, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+}
+
+module.exports = { createHubTrader, computeCapacityLeft, decryptCredential, profileIdForSession };

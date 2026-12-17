@@ -21,6 +21,9 @@ const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
 const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, listAvailableMt5Brokers, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
+const mt5BridgeApi = require('./mt5Bridge.cjs');
+const { createHubTrader } = require('./hubTrader.cjs');
+const { listTerminalPids } = require('./mt5BrandGuard.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const { createBrandGuard } = require('./mt5BrandGuard.cjs');
@@ -641,6 +644,7 @@ function createMainWindow() {
   win.on('close', (event) => {
     if (allowAppQuit) return;
     event.preventDefault();
+    if (hubModeBlocksExit()) return;
     let openCount = 0;
     let pendingCount = 0;
     for (const eng of tradingEngines.values()) {
@@ -745,6 +749,7 @@ ipcMain.handle('window:close', (event) => {
 });
 
 ipcMain.handle('app:confirmExit', async (_event, { closeAllTrades = false } = {}) => {
+  if (hubModeBlocksExit()) return { ok: false, code: 'HUB_MODE_ON' };
   try {
     const eng = ensureTradingEngine();
     eng.stopLoop();
@@ -1451,8 +1456,13 @@ function stopBackgroundService(serviceId) {
   return true;
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   logTrace('app:before-quit', { activeServices: backgroundServices.size });
+  // Process ตัวที่สอง (ไม่ได้ Single Instance Lock) ต้องปิดตัวเองได้เสมอ
+  if (gotTheLock && hubModeBlocksExit()) {
+    event.preventDefault();
+    return;
+  }
   allowAppQuit = true;
   cleanupAllWindowsAndTimers();
 });
@@ -3959,6 +3969,90 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
 }
 
 // ============================================================================
+// Hub Trader (v2.243.0, 17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
+// เครื่อง Admin เป็น Server ให้ User เทรดผ่านเว็บ — Business Logic อยู่ใน electron/hubTrader.cjs
+// ============================================================================
+let hubTraderService = null;
+function ensureHubTrader() {
+  if (hubTraderService) return hubTraderService;
+  hubTraderService = createHubTrader({
+    home: os.homedir(),
+    os,
+    safeStorage,
+    appVersion: app.getVersion(),
+    fetchSync: (body) => cloudClient.syncHubTrader(body),
+    isAdmin: () => {
+      const st = cloudClient.getPublicState();
+      return Boolean(st.loggedIn && st.isPrivileged);
+    },
+    getDeviceId: async () => (await cloudClient.getDeviceIdentity()).deviceId,
+    listBrokers: () => Object.values(BROKER_MT5_CATALOG)
+      .filter((b) => b.id !== 'global' && findBrokerMt5TerminalPath(b.id))
+      .map((b) => b.label),
+    provisionMt5: (pid, brokerLabel) => {
+      // ต้องเป็น MT5 ของโบรกเกอร์ที่ User เลือกจากรายการเท่านั้น ไม่เดาและไม่ดาวน์โหลดให้
+      const entry = Object.values(BROKER_MT5_CATALOG).find((b) => b.id !== 'global' && b.label === brokerLabel);
+      return mt5Profile.provisionProfileMt5({
+        home: os.homedir(),
+        profileId: pid,
+        sourceExe: entry ? findBrokerMt5TerminalPath(entry.id) : ''
+      });
+    },
+    createEngine: (pid) => new AutoTradingEngine({
+      dataDir: getProfileDataDir(pid),
+      getMt5Auth: () => getDecryptedMt5Auth(pid),
+      askAiAnalyst: askTradingAiAnalyst,
+      askAiTrailingSl,
+      askAiChartVision,
+      isAuthorizedFn: () => hubTraderService.isEnabled() && cloudClient.getPublicState().tradingUnlocked,
+      // อ่าน Brain ส่วนกลางได้ แต่ไม่ส่งผลเทรดของ User ขึ้นไปปนกับประวัติของ Admin
+      fetchCloudBrain: () => cloudClient.fetchBrain(),
+      logError: logAppError
+    }),
+    getMt5Auth: (pid) => getDecryptedMt5Auth(pid),
+    bridge: {
+      snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
+      close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),
+      cancel: (ticket, auth) => mt5BridgeApi.cancelMt5PendingOrder(ticket, auth),
+      setSl: (ticket, price, auth) => mt5BridgeApi.modifyMt5PositionStrict(ticket, price, auth)
+    },
+    stopDaemon: (pid) => stopMt5Daemon('PROFILE_DELETED', { profileId: pid }),
+    killProfileMt5: async (pid) => {
+      const pids = await listTerminalPids(mt5Profile.getOwnTerminalPath(os.homedir(), pid));
+      for (const p of pids) {
+        try { process.kill(p); } catch { /* ปิดไปแล้ว */ }
+      }
+      if (pids.length) await new Promise((r) => setTimeout(r, 800));
+    },
+    logError: logAppError,
+    onChanged: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hubTrader:changed');
+    }
+  });
+  return hubTraderService;
+}
+
+/** เปิดโหมด Hub อยู่ = ห้ามปิดโปรแกรม เพราะ User บนเว็บยังใช้เครื่องนี้เทรดอยู่ (17 ธ.ค. 2026 ผู้ใช้สั่ง) */
+function hubModeBlocksExit() {
+  if (!ensureHubTrader().isEnabled()) return false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.webContents.send('hubTrader:exitBlocked');
+  }
+  return true;
+}
+
+ipcMain.handle('hubTrader:getState', () => ensureHubTrader().getState());
+ipcMain.handle('hubTrader:setEnabled', async (_event, { enabled, serverName } = {}) => {
+  const res = await ensureHubTrader().setEnabled(enabled === true, { serverName: typeof serverName === 'string' ? serverName : undefined });
+  return { ...res, state: ensureHubTrader().getState() };
+});
+ipcMain.handle('hubTrader:removeSession', async (_event, { sessionId } = {}) => {
+  const res = await ensureHubTrader().removeSession(String(sessionId || ''));
+  return { ...res, state: ensureHubTrader().getState() };
+});
+
+// ============================================================================
 // หมวดจัดการ Order (v2.172.0, 11 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17, RULE-19]
 // Business Logic ทั้งหมดอยู่ใน Service (electron/orderManager.cjs) — IPC ทำหน้าที่ Normalize Input แล้วส่งต่อเท่านั้น
 // ============================================================================
@@ -4797,6 +4891,7 @@ ipcMain.handle('app:prepareForUpdate', async () => {
   return lastRes;
 });
 ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName = '' } = {}) => {
+  if (hubModeBlocksExit()) return { ok: false, error: 'กำลังเปิดโหมด Hub Trader อยู่ กรุณาปิดโหมดก่อนอัปเดตโปรแกรม' };
   // ป้องกัน Order ค้างหลุดการควบคุม: บันทึกสถานะการเทรดและตั้งค่า Auto-Resume ทุกโปรไฟล์ลง ~/.telmenty ก่อนเริ่มติดตั้ง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   try {
     ensureTradingEngine(activeTradingProfileId);
@@ -4916,6 +5011,8 @@ app.whenReady().then(async () => {
 
   // เริ่ม Loop หมวดจัดการ Order (ส่ง P&L ขึ้นเว็บ + รับคำสั่งจากเว็บ) หลังโหลด Ledger/Session เสร็จ (11 ธ.ค. 2026)
   scheduleOrderManagerSync(5000);
+  // เปิดโหมด Hub ค้างไว้ก่อนปิดเครื่อง/รีสตาร์ท → กลับมาเป็น Server ต่อเอง
+  ensureHubTrader().start();
   try {
     const raw = await fs.readFile(HUB_DYNAMIC_FILE, 'utf8');
     const saved = JSON.parse(raw);

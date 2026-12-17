@@ -164,6 +164,22 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
     ipcRenderer.on('agent:turnStatus', handler);
     return () => ipcRenderer.removeListener('agent:turnStatus', handler);
   },
+  // Hub Trader (v2.243.0): โหมด Server ให้ User เทรดผ่านเว็บ
+  hubTraderGetState: () => ipcRenderer.invoke('hubTrader:getState'),
+  hubTraderSetEnabled: (payload) => ipcRenderer.invoke('hubTrader:setEnabled', payload),
+  hubTraderRemoveSession: (sessionId) => ipcRenderer.invoke('hubTrader:removeSession', { sessionId }),
+  onHubTraderChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = () => cb();
+    ipcRenderer.on('hubTrader:changed', handler);
+    return () => ipcRenderer.removeListener('hubTrader:changed', handler);
+  },
+  onHubTraderExitBlocked: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = () => cb();
+    ipcRenderer.on('hubTrader:exitBlocked', handler);
+    return () => ipcRenderer.removeListener('hubTrader:exitBlocked', handler);
+  },
   cloudGetState: () => ipcRenderer.invoke('cloud:getState'),
   cloudLogin: (payload) => ipcRenderer.invoke('cloud:login', payload),
   cloudLoginWeb: (payload) => ipcRenderer.invoke('cloud:loginWeb', payload),
