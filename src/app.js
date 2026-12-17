@@ -2467,6 +2467,33 @@ function buildAiCardView(m, state) {
 }
 
 /**
+ * ViewModel แถบโหมดเงากฎ SL ทอง: ผลจริงเทียบกับผลถ้าใช้กฎใหม่ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-14, RULE-20]
+ */
+function buildGoldShadowView(state) {
+  const s = state?.goldSlShadow;
+  if (!s && state?.executionMode !== 'MT5_LOCAL') return null;
+  const t = (th, en, ja) => (currentLang === 'th' ? th : (currentLang === 'ja' ? ja : en));
+  const tip = t(
+    'โหมดเงา: ลองกฎ SL ใหม่กับไม้ทองโดยไม่แตะไม้จริง',
+    'Shadow mode: tries the new gold SL rules without touching real trades',
+    'シャドーモード：実際の注文に触れずに金の新SLルールを検証'
+  );
+  if (!s?.trades) return { text: `🧪🥇 ${t('รอไม้ทองไม้แรก', 'Waiting for the first gold trade', '最初の金取引待ち')}`, tip, color: '#94a3b8' };
+  const signed = (n) => `${n >= 0 ? '+' : ''}${Number(n).toFixed(2)}`;
+  const diff = Number(s.shadowUsd) - Number(s.actualUsd);
+  const detail = t(
+    `ตั้งแต่ ${new Date(s.since).toLocaleDateString('th-TH')} • ${s.trades} ไม้ • กฎใหม่ปิดต่างจากเดิม ${s.changed} ไม้ (ดีขึ้น ${s.better} / แย่ลง ${s.worse})`,
+    `Since ${new Date(s.since).toLocaleDateString('en-GB')} • ${s.trades} trades • ${s.changed} closed differently (${s.better} better / ${s.worse} worse)`,
+    `${new Date(s.since).toLocaleDateString('ja-JP')}から • ${s.trades}件 • ${s.changed}件が別の決済（改善 ${s.better} / 悪化 ${s.worse}）`
+  );
+  return {
+    text: `🧪🥇 ${s.trades} • 📊 ${signed(s.actualUsd)} → 🧪 ${signed(s.shadowUsd)} (${signed(diff)})`,
+    tip: `${tip}\n${detail}`,
+    color: diff > 0 ? '#34d399' : (diff < 0 ? '#f87171' : '#94a3b8')
+  };
+}
+
+/**
  * ป้ายสถานะหน้าเทรด: รันอยู่บอกเวลาสแกน, หยุดอยู่บอกว่าหยุดและข้อมูลสดถึงกี่โมง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-14]
  */
 function buildTradingStatusLabel(state) {
@@ -2766,6 +2793,16 @@ function renderTradingMonitor(state) {
         if (res?.state) renderTradingMonitor(res.state);
       };
     });
+  }
+  const shadowRow = $('trading-gold-shadow');
+  if (shadowRow) {
+    const view = buildGoldShadowView(state);
+    shadowRow.classList.toggle('hidden', !view);
+    if (view) {
+      shadowRow.textContent = view.text;
+      shadowRow.title = view.tip;
+      shadowRow.style.color = view.color;
+    }
   }
   const closedList = $('trading-closed-list');
   if (closedList) {

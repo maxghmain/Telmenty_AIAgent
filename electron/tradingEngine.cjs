@@ -28,6 +28,7 @@ const {
   validateSlSide: validateOrderManagerSlSide,
   isSlImprovement: isOrderManagerSlImprovement
 } = require('./orderManager.cjs');
+const goldSlShadow = require('./goldSlShadow.cjs');
 
 const TRADING_MARKETS = {
   XAUUSD: {
@@ -5425,6 +5426,8 @@ class AutoTradingEngine {
       slippageOvershoot: exitSlip ? exitSlip.overshootPrice : 0,
       closedAt: new Date().toISOString()
     };
+    // โหมดเงากฎ SL ทอง: เทียบผลจริงกับผลเงา และถอด slShadow ออกก่อนบันทึกประวัติ/ส่งขึ้น Cloud (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    try { goldSlShadow.finalize(this.ledger, closed, path.join(path.dirname(this.ledgerPath), 'gold-sl-shadow.jsonl')); } catch { delete closed.slShadow; }
     this.ledger.closedTrades.unshift(closed);
     this.ledger.closedTrades = this.ledger.closedTrades.slice(0, 100);
     this.recordTradeExperience(closed);
@@ -6023,6 +6026,11 @@ class AutoTradingEngine {
       const advDist = pos.side === 'BUY' ? Math.max(0, Number(pos.entryPrice || 0) - price) : Math.max(0, price - Number(pos.entryPrice || 0));
       pos.mfePoints = Math.max(Number(pos.mfePoints || 0), Number(favDist.toFixed(spec.decimals + 1)));
       pos.maePoints = Math.max(Number(pos.maePoints || 0), Number(advDist.toFixed(spec.decimals + 1)));
+
+      // โหมดเงากฎ SL ทอง: จดผลอย่างเดียว ไม่ปิดไม้และไม่ขยับ SL จริง (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (isMt5) {
+        try { goldSlShadow.observe(pos, { candles, brokerCap, nowMs }); } catch { /* เงาพังต้องไม่กระทบการดูแลไม้ */ }
+      }
 
       // คำนวณและเลื่อน SL อัตโนมัติทุก Scan (สูตร Order Manager อิงเส้นราคา: กันทุน → ล็อกกำไรขยับตามเรื่อยๆ)
       const trail = computeM1OrderManagerTrailingSl({
