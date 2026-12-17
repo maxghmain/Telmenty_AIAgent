@@ -1,11 +1,11 @@
 {
   "name": "telmenty-agent-ai",
-  "version": "2.236.0",
+  "version": "2.237.0",
   "description": "Telmenty Agent AI - Electron MVVM Prompt Studio, Global Free API Key Hub & Antigravity-Style Session Orchestrator",
   "main": "electron/main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/security-and-mvvm.test.mjs tests/paused-scan-and-mt5-isolation.test.mjs tests/per-profile-mt5.test.mjs tests/ai-card-display.test.mjs tests/mt5-sl-close-recording.test.mjs tests/broker-mt5-match.test.mjs tests/mt5-brand-guard.test.mjs tests/mt5-guard-audit.test.mjs tests/mt5-quit-own-only.test.mjs",
+    "test": "node --test tests/security-and-mvvm.test.mjs tests/paused-scan-and-mt5-isolation.test.mjs tests/per-profile-mt5.test.mjs tests/ai-card-display.test.mjs tests/mt5-sl-close-recording.test.mjs tests/broker-mt5-match.test.mjs tests/mt5-brand-guard.test.mjs tests/mt5-guard-audit.test.mjs tests/mt5-quit-own-only.test.mjs tests/mt5-hide-own-only.test.mjs",
     "build:win": "electron-builder --win nsis"
   },
   "build": {

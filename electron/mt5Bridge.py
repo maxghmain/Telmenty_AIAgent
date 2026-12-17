@@ -173,8 +173,66 @@ def _start_hide_mt5_guard(duration_sec: float = 10.0, interval_sec: float = 0.15
         pass
 
 
+# (Path, PID ที่มีอยู่ก่อนแล้ว) ระหว่างที่ mt5.initialize() อาจกำลังเปิด Terminal เอง ตัวที่โผล่มาใหม่ที่ Path นี้นับว่า Telmenty เปิด
+_pending_launch: Optional[tuple] = None
+
+
+def _process_created(pid: int) -> int:
+    """เวลาเริ่มของ Process (FILETIME) ใช้คู่กับ Path เพื่อกัน PID ถูกใช้ซ้ำ คืน 0 ถ้าอ่านไม่ได้"""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return 0
+        finally:
+            kernel32.CloseHandle(handle)
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    except Exception:
+        return 0
+
+
+def _owned_mt5_pids() -> set[int]:
+    """PID ของ terminal64.exe ที่ Telmenty เป็นคนเปิด (เกณฑ์เดียวกับตอนปิดโปรแกรมใน mt5Bridge.cjs)"""
+    trading_dir = os.path.join(os.path.expanduser("~"), ".telmenty", "trading")
+    profiles_root = _norm_win_path(os.path.join(trading_dir, "profiles")) + os.sep
+    owned_dir = os.path.join(trading_dir, "mt5-owned")
+    pending = _pending_launch
+    owned: set[int] = set()
+    for pid in _get_mt5_pids():
+        exe = _norm_win_path(_get_process_exe_path(pid))
+        if not exe:
+            continue
+        if exe.startswith(profiles_root) or (pending and exe == pending[0] and pid not in pending[1]):
+            owned.add(pid)
+            continue
+        try:
+            with open(os.path.join(owned_dir, f"{int(pid)}.json"), "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            if _norm_win_path(str(rec["exe"])) == exe and abs(_process_created(pid) - int(rec["created"])) < 10_000_000:
+                owned.add(pid)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return owned
+
+
 def _hide_mt5_windows() -> int:
-    """บังคับซ่อนหน้าต่าง MetaTrader 5 (SW_HIDE = 0) ตาม PID และ Class เพื่อไม่ให้เด้งโชว์บนหน้าจอ (1 ธ.ค. อัปเกรด)"""
+    """
+    ซ่อนหน้าต่างของ MT5 ที่ Telmenty เปิดเองเท่านั้น (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+    ตัดสินจาก PID อย่างเดียว ห้ามเทียบ Class หรือชื่อหน้าต่าง เพราะจะโดน MT5 ของผู้ใช้ และแท็บเบราว์เซอร์ที่มีคำว่า MetaTrader 5
+    """
     if sys.platform != "win32":
         return 0
     hidden_count = 0
@@ -182,7 +240,9 @@ def _hide_mt5_windows() -> int:
         import ctypes
         from ctypes import wintypes
 
-        mt5_pids = _get_mt5_pids()
+        owned_pids = _owned_mt5_pids()
+        if not owned_pids:
+            return 0
         user32 = ctypes.windll.user32
         enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -192,20 +252,7 @@ def _hide_mt5_windows() -> int:
                 return True
             pid_val = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-            matched = int(pid_val.value) in mt5_pids
-            if not matched:
-                buf = ctypes.create_unicode_buffer(256)
-                user32.GetClassNameW(hwnd, buf, 256)
-                cls_name = buf.value or ""
-                title_buf = ctypes.create_unicode_buffer(512)
-                user32.GetWindowTextW(hwnd, title_buf, 512)
-                title = title_buf.value or ""
-                matched = (
-                    "MetaQuotes::MetaTrader" in cls_name
-                    or "MetaTrader 5" in title
-                    or ("Exness" in title and "MetaTrader" in title)
-                )
-            if matched:
+            if int(pid_val.value) in owned_pids:
                 user32.ShowWindow(hwnd, 0)  # SW_HIDE
                 user32.SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, 0x0001 | 0x0004 | 0x0010)
                 hidden_count += 1
@@ -311,33 +358,18 @@ def _enable_algo_trading_via_win32(mt5: Any) -> bool:
 
 
 def _record_owned_terminal(pid: int, terminal_path: str) -> None:
-    """จดว่า Telmenty เป็นคนเปิด terminal64.exe ตัวนี้ เพื่อให้ตอนออกจากโปรแกรมปิดเฉพาะตัวนี้ ไม่โดน MT5 ของผู้ใช้ (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
+    """จดว่า Telmenty เป็นคนเปิด terminal64.exe ตัวนี้ ใช้ตัดสินทั้งการซ่อนหน้าต่างและการปิดตอนออกจากโปรแกรม (17 ธ.ค. 2026 ผู้ใช้สั่ง)"""
     if sys.platform != "win32" or pid <= 0 or not terminal_path:
         return
+    created = _process_created(pid)
+    if not created:
+        return
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
-            return
-        try:
-            times = [wintypes.FILETIME() for _ in range(4)]
-            if not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
-                return
-        finally:
-            kernel32.CloseHandle(handle)
-        created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
         owned_dir = os.path.join(os.path.expanduser("~"), ".telmenty", "trading", "mt5-owned")
         os.makedirs(owned_dir, exist_ok=True)
         with open(os.path.join(owned_dir, f"{int(pid)}.json"), "w", encoding="utf-8") as fh:
             json.dump({"exe": os.path.abspath(terminal_path), "created": str(created)}, fh)
-    except Exception:
+    except OSError:
         pass
 
 
@@ -567,14 +599,19 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
         max_attempts = 4 if (just_launched or has_credentials) else 3
         if just_launched:
             time.sleep(2.5)
-        global _last_zombie_kill_ts
+        global _last_zombie_kill_ts, _pending_launch
         for attempt in range(max_attempts):
             pids_before_init = _get_mt5_pids()
-            initialized = mt5.initialize(**init_kwargs)
             # initialize() เปิด Terminal เองได้ถ้ายังไม่มีตัวรันอยู่ ตัวที่เพิ่งโผล่ที่ Path นี้นับว่า Telmenty เปิด
             if mt5_path and "path" in init_kwargs:
-                for new_pid in _mt5_pids_for_path(mt5_path) - pids_before_init:
-                    _record_owned_terminal(new_pid, mt5_path)
+                _pending_launch = (_norm_win_path(mt5_path), frozenset(pids_before_init))
+            try:
+                initialized = mt5.initialize(**init_kwargs)
+                if _pending_launch:
+                    for new_pid in _mt5_pids_for_path(mt5_path) - pids_before_init:
+                        _record_owned_terminal(new_pid, mt5_path)
+            finally:
+                _pending_launch = None
             _hide_mt5_windows()
             if initialized:
                 break
