@@ -16,6 +16,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
+const os = require('os');
 const fsSync = require('node:fs');
 const { isMt5PythonPkgInstalled, checkMt5Status, sendMt5Order, sendMt5PendingOrder, cancelMt5PendingOrder, modifyMt5PendingOrder, closeMt5Position, getMt5ClosedDealInfo, getMt5HistoryPositions, modifyMt5Position, getMt5Positions, getMt5Candles, getMt5Ticks, getMt5MarketSnapshot, launchMt5Minimized } = require('./mt5Bridge.cjs');
 const {
@@ -5115,10 +5116,12 @@ class AutoTradingEngine {
       try {
         await this.scanAndTradeOnce();
       } catch {}
-      // Reconcile ประวัติ MT5 ↔ D1 ทุก 5 นาที (ไม่บล็อก Loop) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
-      if (typeof this.reconcileMt5HistoryToCloud === 'function' && Date.now() - Number(this.lastReconcileAt || 0) > 300_000) {
+      // Reconcile ประวัติ MT5 ↔ D1 ทุก 5 นาที หรือทุก 1 นาทีถ้ายังมีไม้ค้างส่ง (ไม่บล็อก Loop) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
+      if (typeof this.reconcileMt5HistoryToCloud === 'function' && Date.now() - Number(this.lastReconcileAt || 0) > (this.reconcilePending > 0 ? 60_000 : 300_000)) {
         this.lastReconcileAt = Date.now();
-        this.reconcileMt5HistoryToCloud().catch(() => {});
+        this.reconcileMt5HistoryToCloud().catch((err) => {
+          this.pushActivity('MT5_RECONCILE', 'SYSTEM', `ซิงก์ประวัติ MT5 → D1 ไม่สำเร็จ: ${err?.message || err}`);
+        });
       }
       if (this.loopActive && this.ledger.autoEnabled) {
         this.scheduleNextScan();
@@ -10738,7 +10741,7 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
   if (typeof this.fetchCloudTradeOrders !== 'function' || typeof this.pushCloudTradeOrder !== 'function') return { ok: false, skipped: 'NO_CLOUD' };
   this.reconcileBusy = true;
   try {
-    const hours = Number(lookbackHours) > 0 ? Number(lookbackHours) : (this.reconcileDoneOnce ? 6 : 72);
+    const hours = Number(lookbackHours) > 0 ? Number(lookbackHours) : (this.reconcileDoneOnce ? 6 : 120);
     const mt5Auth = await Promise.resolve(this.getMt5Auth?.() || {}).catch(() => ({}));
     const hist = await getMt5HistoryPositions(Math.floor(Date.now() / 1000) - hours * 3600, 0, mt5Auth || {}).catch(() => null);
     if (!hist?.ok || !Array.isArray(hist.positions)) return { ok: false, skipped: 'NO_HISTORY' };
@@ -10754,29 +10757,50 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
     const used = new Set();
     let added = 0;
     let fixed = 0;
+    let pending = 0;
+    let sent = 0;
+    let refused = false;
+    /*
+        ปัญหาเดิม : จำ ticket ว่าส่งแล้วแม้ Server ปฏิเสธ (Rate limit 60 ครั้ง/นาที) ไม้นั้นจึงหายถาวร
+        แก้ไข (17 ธ.ค. 2026 ผู้ใช้สั่ง) : ส่งรอบละไม่เกิน 20 ไม้ จำเฉพาะไม้ที่ Server รับจริง ที่เหลือส่งรอบถัดไป [RULE-17]
+    */
+    const send = async (payload) => {
+      if (refused || sent >= 20) { pending += 1; return false; }
+      if (sent > 0) await new Promise((r) => setTimeout(r, this.reconcileGapMs ?? 400));
+      sent += 1;
+      const res = await Promise.resolve(this.pushCloudTradeOrder(payload)).catch(() => null);
+      if (res?.ok) return true;
+      refused = true;
+      pending += 1;
+      return false;
+    };
     for (const p of hist.positions) {
       const tk = String(p.ticket);
       const symU = String(p.symbol || '').toUpperCase();
       const marketId = marketIds.find((m) => symU.startsWith(m));
       if (!marketId) continue;
       const closeMs = Number(p.closeTime) * 1000;
-      const cand = cloud.orders.find((o) => !used.has(o.id)
+      // จับคู่ด้วย ticket ก่อน แล้วค่อยราคาตรง สุดท้ายราคาใกล้เคียงและปิดห่างกันไม่เกิน 2 นาที (ราคาที่บอทบันทึกอาจไม่ใช่ราคา Fill จริง)
+      const fits = (o, priceTol, timeTolMs) => !used.has(o.id)
         && String(o.marketId) === marketId && String(o.side) === p.side
-        && Math.abs(Number(o.entryPrice) - Number(p.openPrice)) <= Math.abs(Number(p.openPrice)) * 1e-6 + 1e-9
+        && Math.abs(Number(o.entryPrice) - Number(p.openPrice)) <= Math.abs(Number(p.openPrice)) * priceTol + 1e-9
         && Math.abs(Number(o.lot) - Number(p.volume)) < 1e-6
-        && Math.abs(Date.parse(o.closedAt || '') - closeMs) <= 1_800_000);
+        && Math.abs(Date.parse(o.closedAt || '') - closeMs) <= timeTolMs;
+      const cand = cloud.orders.find((o) => !used.has(o.id) && (o.id === `MT5_${tk}` || o.id === `mt5pos_${tk}`))
+        || cloud.orders.find((o) => fits(o, 1e-6, 1_800_000))
+        || cloud.orders.find((o) => !/^(MT5_|mt5pos_)/.test(String(o.id)) && fits(o, 5e-4, 120_000));
       if (cand) {
         used.add(cand.id);
         if (reg[tk] === 'OK') continue;
         if (Math.abs(Number(cand.pnlUsd) - Number(p.netProfit)) > 0.02) {
-          await this.pushCloudTradeOrder({ id: cand.id, reconcile: true, marketId, side: p.side, pnlUsd: Number(p.netProfit), exitPrice: Number(p.closePrice) });
+          if (!(await send({ id: cand.id, reconcile: true, marketId, side: p.side, pnlUsd: Number(p.netProfit), exitPrice: Number(p.closePrice) }))) continue;
           fixed += 1;
         }
         reg[tk] = 'OK';
         continue;
       }
       if (reg[tk]) continue;
-      await this.pushCloudTradeOrder({
+      const accepted = await send({
         id: `mt5pos_${tk}`,
         marketId,
         side: p.side,
@@ -10792,6 +10816,7 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
         closedAt: new Date(closeMs).toISOString(),
         durationSec: Math.max(0, Number(p.closeTime) - Number(p.openTime))
       });
+      if (!accepted) continue;
       reg[tk] = 'ADDED';
       added += 1;
     }
@@ -10799,9 +10824,10 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
       if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
       fsSync.writeFileSync(regPath, JSON.stringify(reg), 'utf8');
     } catch { /* ไม่ให้ไฟล์บันทึกขัดจังหวะเทรด */ }
-    this.reconcileDoneOnce = true;
+    this.reconcilePending = pending;
+    if (pending === 0) this.reconcileDoneOnce = true;
     if (added || fixed) this.pushActivity('MT5_RECONCILE', 'SYSTEM', `ซิงก์ประวัติ MT5 → D1: เติม ${added} ไม้ / แก้กำไร ${fixed} ไม้`);
-    return { ok: true, added, fixed, scanned: hist.positions.length };
+    return { ok: true, added, fixed, pending, scanned: hist.positions.length };
   } finally {
     this.reconcileBusy = false;
   }
