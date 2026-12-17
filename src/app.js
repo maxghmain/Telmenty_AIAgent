@@ -2355,6 +2355,7 @@ function buildTradingRenderSig(state) {
   const chartCandleSig = lastC ? `${selCandles.length}:${lastC.time || ''}:${lastC.high || ''}:${lastC.low || ''}:${lastC.close || ''}` : '0';
   return [
     state.lastScanAt || '',
+    `${state.liveView?.at || 0}:${state.liveView?.error || ''}`,
     state.scanning ? 1 : 0,
     state.isRunning ? 1 : 0,
     state.balanceUsd ?? '',
@@ -2462,6 +2463,31 @@ function buildAiCardView(m, state) {
     return view('🔌', t('รอเชื่อมต่อ MT5 ก่อน AI จึงวิเคราะห์ได้', 'Connect MT5 to get AI analysis', 'AI分析にはMT5接続が必要です'), state?.mt5Status?.error || '');
   }
   return view('⏳', t('รอข้อมูลราคาสำหรับ AI', 'Waiting for price data', '価格データ待ち'));
+}
+
+/**
+ * ป้ายสถานะหน้าเทรด: รันอยู่บอกเวลาสแกน, หยุดอยู่บอกว่าหยุดและข้อมูลสดถึงกี่โมง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-14]
+ */
+function buildTradingStatusLabel(state) {
+  const t = (th, en, ja) => (currentLang === 'th' ? th : (currentLang === 'ja' ? ja : en));
+  const clock = (v) => new Date(v).toLocaleTimeString('th-TH');
+  if (state.isRunning) {
+    return {
+      text: state.lastScanAt
+        ? t(`สแกนล่าสุด: ${clock(state.lastScanAt)}`, `Last scan: ${clock(state.lastScanAt)}`, `最終スキャン: ${clock(state.lastScanAt)}`)
+        : t('ยังไม่เคยสแกน', 'Not scanned yet', '未スキャン'),
+      tip: '',
+      color: ''
+    };
+  }
+  const stopped = t('บอทหยุดอยู่', 'Bot stopped', 'ボット停止中');
+  const at = Number(state.liveView?.at || 0);
+  const error = state.liveView?.error || '';
+  const fresh = at > 0 ? ` • ${t('ข้อมูลล่าสุด', 'data as of', '最新データ')} ${clock(at)}` : '';
+  if (error) {
+    return { text: `⚠️ ${stopped} • ${t('ดึงข้อมูลไม่ได้', 'cannot fetch data', 'データ取得不可')}${fresh}`, tip: error, color: '#fbbf24' };
+  }
+  return { text: stopped + (fresh || ` • ${t('กำลังดึงข้อมูล...', 'fetching data...', 'データ取得中...')}`), tip: '', color: '' };
 }
 
 function renderTradingMonitor(state) {
@@ -2670,13 +2696,15 @@ function renderTradingMonitor(state) {
         <div class="trading-market-card" style="opacity:${isOn ? '1' : '0.48'};">
           <div class="inline-row" style="justify-content:space-between; align-items:center;">
             <strong>${escapeHtml(m.name)}</strong>
-            <span class="badge ${!isOn ? '' : (m.signal === 'BUY' ? 'badge-ok' : (m.signal === 'SELL' ? 'badge-warn' : ''))}">${isOn ? `${escapeHtml(m.signal)} (${m.winProbability}%)` : 'PAUSED'}</span>
+            <span class="badge ${!isOn ? '' : (m.signal === 'BUY' ? 'badge-ok' : (m.signal === 'SELL' ? 'badge-warn' : ''))}">${isOn && !m.paused ? `${escapeHtml(m.signal)} (${m.winProbability}%)` : 'PAUSED'}</span>
           </div>
           <div style="font-size:16px; font-weight:700; margin:4px 0;">${m.price} <span class="badge" style="font-size:10px;">${escapeHtml(m.zoneStatus || 'FRACTAL_WAIT')}</span> <span class="badge ${m.activePlan === 'STAND_BY' ? 'badge-warn' : 'badge-ok'}" style="font-size:10px;">${escapeHtml(m.activePlan || 'PLAN_A_FRACTALS')}</span></div>
           ${m.todaySim?.reason ? `<div class="muted" style="font-size:11px; color:#7dd3fc;">🧪 Sim วันนี้ (${m.todaySim.todayBars || 0} แท่ง): ${escapeHtml(m.todaySim.reason)}</div>` : ''}
           <div class="muted" style="font-size:12px;">แนวรับ: <strong>${m.supportLevel ?? '-'}</strong> • แนวต้าน: <strong>${m.resistanceLevel ?? '-'}</strong></div>
-          <div class="muted" style="font-size:12px;">Score: <strong>${m.compositeScore}/100</strong> • M1 Scalping (P${m.fractal?.period || state.fractalPeriod || 2}) • Lot ${Number(state.minLot || 0.01).toFixed(2)}–${Number(state.maxLot || 1).toFixed(2)}</div>
-          <div class="muted" style="font-size:12px;">SL: ${m.stopLoss} | Trailing Cap: ${m.takeProfit} | RSI: ${m.rsi14}</div>
+          ${m.paused
+            ? `<div class="muted" style="font-size:12px;">RSI: ${m.rsi14}</div>`
+            : `<div class="muted" style="font-size:12px;">Score: <strong>${m.compositeScore}/100</strong> • M1 Scalping (P${m.fractal?.period || state.fractalPeriod || 2}) • Lot ${Number(state.minLot || 0.01).toFixed(2)}–${Number(state.maxLot || 1).toFixed(2)}</div>
+          <div class="muted" style="font-size:12px;">SL: ${m.stopLoss} | Trailing Cap: ${m.takeProfit} | RSI: ${m.rsi14}</div>`}
           <div class="muted" style="font-size:11px; color:#c4b5fd;">📐 ${escapeHtml(m.patternSummary?.labelTh || 'ไซด์เวย์ปกติ')}</div>
           ${vis ? `<div class="muted" style="font-size:11px; color:#f9a8d4;">👁️ Vision (${escapeHtml(vis.visionBias)} ${vis.confidence}% • ${escapeHtml(vis.pattern || '')}): ${escapeHtml(vis.reasonTh || '-')}</div>` : ''}
           <div class="muted" style="font-size:11px; margin-top:4px; color:#93c5fd;">🌐 ${escapeHtml(sc.sessionName || '-')} (${escapeHtml(sc.ictHour || '')})</div>
@@ -2755,9 +2783,10 @@ function renderTradingMonitor(state) {
   }
   const lastScanLbl = $('lbl-trading-last-scan');
   if (lastScanLbl) {
-    lastScanLbl.textContent = state.lastScanAt
-      ? `สแกนล่าสุด: ${new Date(state.lastScanAt).toLocaleTimeString('th-TH')}`
-      : 'ยังไม่เคยสแกน';
+    const statusLabel = buildTradingStatusLabel(state);
+    lastScanLbl.textContent = statusLabel.text;
+    lastScanLbl.title = statusLabel.tip;
+    lastScanLbl.style.color = statusLabel.color;
   }
   const logEl = $('trading-activity-log');
   if (logEl) {

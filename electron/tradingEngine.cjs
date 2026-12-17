@@ -5015,6 +5015,7 @@ class AutoTradingEngine {
         enabledMarkets: normalizeEnabledMarkets(this.ledger.enabledMarkets),
         availableMarkets: Object.keys(TRADING_MARKETS),
         latestAnalyses: hydratedAnalyses,
+        liveView: this.liveViewStatus || null,
         accountCurrency: this.ledger.mt5Status.currency || this.ledger.accountCurrency,
         balanceUsd: realBalance,
         equityUsd: realEquity,
@@ -5038,6 +5039,7 @@ class AutoTradingEngine {
       enabledMarkets: normalizeEnabledMarkets(this.ledger.enabledMarkets),
       availableMarkets: Object.keys(TRADING_MARKETS),
       latestAnalyses: hydratedAnalyses,
+      liveView: this.liveViewStatus || null,
       isRunning: Boolean(this.loopActive || this.timer),
       scanIntervalMs: this.resolveEffectiveScanIntervalMs(),
       aiMemorySummary: this.getAiMemorySummary(),
@@ -6474,6 +6476,7 @@ class AutoTradingEngine {
       reasons,
       // ใส่แท่งล่าสุดทุกรอบ ไม่งั้นแท่งที่ค้างมาจากตอน PAUSED จะถูกก๊อปต่อและกราฟไม่ขยับ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
       recentCandles: this.runtimeCandles[marketId],
+      paused: false,
       disabledByUser: !isMarketEnabled,
       updatedAt: new Date().toISOString()
     };
@@ -7401,11 +7404,56 @@ class AutoTradingEngine {
     this.onStateUpdate(this.getState());
   }
 
+  // บอทหยุดอยู่: คำนวณตัวชี้วัดใหม่จากแท่งสด ส่วนสัญญาณ/คะแนน/SL ไม่ได้ประเมิน จึงล้างออกไม่ให้ดูเหมือนค่าปัจจุบัน (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+  buildPausedAnalysis(marketId, candles, price, prev = {}) {
+    const decimals = TRADING_MARKETS[marketId].decimals;
+    const last20 = candles.slice(-20);
+    const rsi14 = calcRSI(candles.slice(-30).map((c) => Number(c.close)), 14);
+    const session = detectMarketSessionContext(candles, rsi14, 'MID_RANGE', 'NEUTRAL', new Date());
+    return {
+      ...prev,
+      marketId,
+      name: prev.name || TRADING_MARKETS[marketId].name || marketId,
+      feedError: null,
+      paused: true,
+      price,
+      atr14: Number(calcATR(candles.slice(-30), 14).toFixed(decimals + 2)),
+      rsi14: Number(rsi14.toFixed(1)),
+      supportLevel: Number(Math.min(...last20.map((c) => Number(c.low))).toFixed(decimals)),
+      resistanceLevel: Number(Math.max(...last20.map((c) => Number(c.high))).toFixed(decimals)),
+      sessionContext: {
+        ...session,
+        yesterdayBias: prev.sessionContext?.yesterdayBias || session.yesterdayBias,
+        yesterdaySummary: prev.sessionContext?.yesterdaySummary || session.yesterdaySummary
+      },
+      marketNews: evaluateEconomicCalendarLock(this.calendarCache?.events || [], Date.now(), marketId),
+      htfTrend: null,
+      htfTrendM5: null,
+      signal: 'HOLD',
+      confirmedSignal: 'HOLD',
+      zoneStatus: 'PAUSED',
+      compositeScore: null,
+      winProbability: null,
+      stopLoss: 0,
+      takeProfit: 0,
+      aiAnalysis: null,
+      visionAnalysis: null,
+      reasons: [],
+      recentCandles: candles,
+      updatedAt: new Date().toISOString()
+    };
+  }
+
   refreshLiveViewReadOnly() {
     if (this.loopActive && this.ledger.autoEnabled) return Promise.resolve(this.getState());
     if (this.liveViewInFlight) return this.liveViewInFlight;
     if ((Date.now() - Number(this.lastLiveViewAt || 0)) < 2500) return Promise.resolve(this.getState());
     this.liveViewInFlight = (async () => {
+      const reportFailure = (error) => {
+        this.liveViewStatus = { at: this.liveViewStatus?.at || 0, error: String(error).slice(0, 160) };
+        this.onStateUpdate(this.getState());
+        return this.getState();
+      };
       try {
         const enabled = new Set(normalizeEnabledMarkets(this.ledger.enabledMarkets));
         for (const p of (this.ledger.openPositions || [])) enabled.add(p.marketId);
@@ -7413,9 +7461,10 @@ class AutoTradingEngine {
         const feeds = {};
         if (this.ledger.executionMode === 'MT5_LOCAL') {
           const auth = (await this.getMt5Auth().catch(() => ({}))) || {};
-          if (auth.profileId && auth.profileId !== 'default' && !String(auth.login || '').trim()) return this.getState();
-          const snap = await getMt5MarketSnapshot(symbols, M5_ONLY_TIMEFRAME, 120, { ...auth, allowLaunch: false, readOnly: true }).catch(() => null);
-          if (!snap?.ok || (this.loopActive && this.ledger.autoEnabled)) return this.getState();
+          if (auth.profileId && auth.profileId !== 'default' && !String(auth.login || '').trim()) return reportFailure('MT5 account is not configured');
+          const snap = await getMt5MarketSnapshot(symbols, M5_ONLY_TIMEFRAME, 120, { ...auth, allowLaunch: false, readOnly: true }).catch((e) => ({ ok: false, error: e?.message }));
+          if (this.loopActive && this.ledger.autoEnabled) return this.getState();
+          if (!snap?.ok) return reportFailure(snap?.error || 'MT5 is not responding');
           this.ledger.mt5Status = {
             ...this.ledger.mt5Status,
             ok: true,
@@ -7450,22 +7499,22 @@ class AutoTradingEngine {
         }
         if (!this.runtimeCandles) this.runtimeCandles = {};
         if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+        if (symbols.length > 0 && Object.keys(feeds).length === 0) return reportFailure('No price data received');
+        for (const m of symbols) {
+          if (!feeds[m]) this.markMarketFeedError(m, 'No candles received');
+        }
         for (const [m, feed] of Object.entries(feeds)) {
           const recent = feed.candles.slice(-120);
           this.runtimeCandles[m] = recent;
-          const prev = this.ledger.latestAnalyses[m] || { marketId: m, signal: 'HOLD', confirmedSignal: 'HOLD' };
-          this.ledger.latestAnalyses[m] = {
-            ...prev,
-            feedError: null,
-            price: feed.price || Number(recent[recent.length - 1]?.close || prev.price || 0),
-            recentCandles: recent,
-            updatedAt: new Date().toISOString()
-          };
+          const prev = this.ledger.latestAnalyses[m] || {};
+          this.ledger.latestAnalyses[m] = this.buildPausedAnalysis(m, recent, feed.price || Number(recent[recent.length - 1]?.close || prev.price || 0), prev);
           if (enabled.has(m)) this.requestAiDisplay(m, buildPausedAiSnapshot(m, recent, this.ledger.latestAnalyses[m].price), { paused: true });
         }
+        this.liveViewStatus = { at: Date.now(), error: '' };
         this.onStateUpdate(this.getState());
       } catch (err) {
         this.logError('trading:liveViewRefresh', err);
+        return reportFailure(err?.message || err);
       }
       return this.getState();
     })().finally(() => {
