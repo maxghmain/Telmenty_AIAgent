@@ -7972,6 +7972,7 @@ test('Tick-by-Tick Realistic Backtest (Zero-Order Fix, Capital/Leverage/Margin &
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-bt-v2194-'));
   try {
     const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    engine.ledger.chaseGuardEnabled = false; // แท่งจำลองเป็นคลื่นสังเคราะห์ ตัวกันไล่ราคามีเทสต์แยกใน chase-guard.test.mjs
     // 2A) ทดสอบทุนเพียงพอ ($500, Leverage 1:500, Lot 0.05) -> ต้องออก Order จริงและแนบ ticks สำหรับ Replay
     const repOk = await engine.runSevenDayBacktest({
       days: 7,
@@ -8473,6 +8474,7 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
     const engine = new AutoTradingEngine({ dataDir: tmpDir });
     engine.ledger.enabledMarkets = ['XAUUSD', 'BTCUSD'];
     const phases = [];
+    engine.ledger.chaseGuardEnabled = false; // แท่งจำลองเป็นคลื่นสังเคราะห์ ตัวกันไล่ราคามีเทสต์แยกใน chase-guard.test.mjs
     const rep = await engine.runSevenDayBacktest({
       backtestBalance: 5000,
       onProgress: (p) => phases.push(p.phase),
@@ -8490,7 +8492,7 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
     assert.ok(phases.includes('LOAD') && phases.includes('RUN') && phases.includes('DONE'));
     assert.equal(rep.approximate, false);
     // v2.248.0: ต้องไม่มีการพักเทรดตามกำไรรายวัน (ผู้ใช้สั่งให้เทรด 24 ชม.)
-    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['brainRest', 'impulse', 'slCooldown']);
+    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['brainRest', 'chase', 'impulse', 'slCooldown']);
     assert.equal(rep.aiVetoBlocked, 0);
     const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
     assert.doesNotMatch(engineSrc, /evaluateDailyProfitLock|DAILY_PROFIT_LOCKED/);

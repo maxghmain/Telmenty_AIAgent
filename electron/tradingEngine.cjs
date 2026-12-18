@@ -2019,6 +2019,26 @@ const MTF_AVG_STATS_TPSL = {
   AUDUSD: { slDist: 0.00101, tpDist: 0.00184 }
 };
 
+/**
+ * ตัวกันไล่ราคา (18 ธ.ค. 2026 ผู้ใช้สั่ง: บอทชอบ Buy บนยอดตอนกราฟกำลังลง) [RULE-17]
+ * ดูกรอบ High-Low ของแท่ง M1 ที่ปิดแล้ว 30 แท่งล่าสุด: ห้าม Buy ใน 30% บนสุด และห้าม Sell ใน 30% ล่างสุด
+ */
+const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['BTCUSD', 'XAUUSD'], lookbackBars: 30, edge: 0.7 });
+
+function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles = [], config = CHASE_GUARD_CONFIG } = {}) {
+  if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
+  const bars = closedCandles.slice(-config.lookbackBars);
+  if (bars.length < config.lookbackBars || !(price > 0)) return { blocked: false };
+  const high = Math.max(...bars.map((b) => Number(b.high)));
+  const low = Math.min(...bars.map((b) => Number(b.low)));
+  if (!(high > low)) return { blocked: false };
+  const position = (price - low) / (high - low);
+  const blocked = (side === 'BUY' && position > config.edge) || (side === 'SELL' && position < 1 - config.edge);
+  if (!blocked) return { blocked: false, position };
+  const where = side === 'BUY' ? 'ใกล้ยอด' : 'ใกล้ก้น';
+  return { blocked: true, position, reason: `ข้าม ${side}: ราคาอยู่${where}ของกรอบ ${config.lookbackBars} นาที (${Math.round(position * 100)}%) รอให้${side === 'BUY' ? 'ย่อ' : 'เด้ง'}ก่อน` };
+}
+
 /** ตรวจสี/ทิศทางแท่งเทียน: เขียว/ฟ้า (close > open) = BUY, แดง (close < open) = SELL */
 function getCandleDirection(candle) {
   if (!candle || typeof candle !== 'object') return 'HOLD';
@@ -6035,7 +6055,8 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard } = {}) {
+    if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
     // บังคับใช้โหมดหลักเดียว M1_ENGULF_BOUNCE (14 ธ.ค. 2026 ผู้ใช้สั่งแทนที่ MTF_4H_1D_FOLLOW ทั้งหมด) [RULE-17]
     this.ledger.strategyMode = STRATEGY_MODE_M1_ENGULF_BOUNCE;
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
@@ -6773,6 +6794,15 @@ class AutoTradingEngine {
       this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_HTF_TREND_FILTER';
       this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้าม ${m1Eval.signal} เพื่อกันโดนลาก SL: ${htfTrend.reason}`);
       return;
+    }
+    // 3.45) กันไล่ราคา (เปิด/ปิดได้จากหน้าเทรด) แท่งสุดท้ายยังไม่ปิดจึงไม่นับ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (this.ledger.chaseGuardEnabled !== false) {
+      const chase = evaluateChaseGuard({ marketId, side: m1Eval.signal, price, closedCandles: candles.slice(0, -1) });
+      if (chase.blocked) {
+        this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_CHASE_GUARD';
+        this.ledger.latestAnalyses[marketId].reasons.unshift(chase.reason);
+        return;
+      }
     }
     // 3.5) Spike Guard เฉพาะ 5 คู่ที่กำไรต่ำกว่า $100 (ไม่แตะ BTCUSD 100%) (17 ธ.ค. 2026 ผู้ใช้สั่ง)
     const spikeGuard = evaluateNonBtcSpikeGuard({ marketId, candles, atrM1: atr14 });
@@ -9428,7 +9458,7 @@ class AutoTradingEngine {
     };
     let approximate = false;
     let doneBars = 0;
-    let gateCounts = { slCooldown: 0, impulse: 0, brainRest: 0 };
+    let gateCounts = { slCooldown: 0, impulse: 0, brainRest: 0, chase: 0 };
     // บัญชีเดียวใช้ร่วมกันทุกคู่: Free Margin และ Stop-Out ต้องนับไม้ที่เปิดค้างของคู่อื่นด้วย
     const openBook = new Map();
     const readAccount = () => {
@@ -10029,6 +10059,11 @@ class AutoTradingEngine {
             }
             if (cachedHtfBias?.hasHtfData && htfAllowedSide !== m1Eval.signal) {
               mHtfFiltered += 1;
+              continue;
+            }
+            // กันไล่ราคาเหมือน Live [RULE-28]
+            if (this.ledger.chaseGuardEnabled !== false && evaluateChaseGuard({ marketId: mId, side: m1Eval.signal, price: px, closedCandles: closedBars }).blocked) {
+              gateCounts.chase += 1;
               continue;
             }
             // ซิงค์ Spike Guard เฉพาะ 5 คู่ที่ไม่ใช่ BTCUSD ใน Backtest ตาม [RULE-28] (17 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -11245,6 +11280,8 @@ module.exports = {
   isChronicLosingBucket,
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,
+  CHASE_GUARD_CONFIG,
+  evaluateChaseGuard,
   evaluateSlZoneReverseSync,
   updateRecoveryLedgerOnClose,
   evaluateRecoveryBreakevenClose,
