@@ -10,6 +10,8 @@ after(() => {
   try { stopMt5Daemon('TEST_SUITE_END'); } catch {}
   setTimeout(() => process.exit(process.exitCode || 0), 500);
 });
+// เทสต์รุ่นเก่าตรวจสูตร SL/TP เดิมที่ยังใช้จริงกับ BTC/Forex: ปิดโหมด SL อิงแนวรับ-แนวต้านของทองไว้ในชุดนี้ (18 ธ.ค. 2026) — โหมดใหม่มีเทสต์ของตัวเองใน sr-stop-targets.test.mjs
+require('../electron/tradingEngine.cjs').SR_STOP_CONFIG.enabled = false;
 const security = require('../electron/security.cjs');
 const telemetry = require('../electron/telemetry.cjs');
 const { toSafeArray, toLines, countWords, buildMasterPrompt } = await import('../src/services/normalize.js');
@@ -8087,7 +8089,7 @@ test('Profit-Protection Guard Spread Buffer & Backtest Sync (v2.200.0)', async (
   assert.match(engSrc, /const guardTrigger = Math\.max\(guardTrailDist \* 0\.25, guardPipSize \* 2, guardFloor \+ guardPipSize \* 2\);/);
   // Backtest Sync [RULE-28]: ต้องมี btGuardFloor / btProfitProtectHit / PROFIT_PROTECT_GUARD_CLOSE ตรงกัน
   assert.match(engSrc, /const btGuardFloor = Math\.max\(btPipSize \* 2, btTrailDist \* 0\.08, btSpread \* 1\.5\);/);
-  assert.match(engSrc, /const btProfitProtectHit = btTrailDist > 0/);
+  assert.match(engSrc, /const btProfitProtectHit = !openPos\.srManaged\s*&& btTrailDist > 0/);
   assert.match(engSrc, /btProfitProtectHit \? 'PROFIT_PROTECT_GUARD_CLOSE' : 'PEAK_PROFIT_RETRACE_CLOSE'/);
 });
 

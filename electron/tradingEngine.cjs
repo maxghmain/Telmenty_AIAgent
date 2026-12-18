@@ -1766,6 +1766,77 @@ function evaluateM1EngulfBounceSignal({ candles = [], livePrice = 0, brokerCap =
 }
 
 /**
+ * ตั้งค่า SL/TP อิงแนวรับ-แนวต้าน (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
+ * - SL วางต่ำกว่าแนวรับ (BUY) / สูงกว่าแนวต้าน (SELL) แล้วเผื่อระยะ bufferAtr x ATR(M5) ให้ทะลุจริงจึงโดน
+ * - TP วางที่ tpFraction (65%) ของระยะไปแนวตรงข้ามที่ใกล้ที่สุด ไม่ชิดแนวเกินไป
+ * - ไม่มีแนวรองรับ/แนวเป้าหมายชัดเจน = ไม่เข้าไม้ (กันเข้าตอนไม่มีโครงสร้างราคารองรับ)
+ * - ใช้เฉพาะ XAUUSD: Backtest ในเอนจินจริง (1 ไม้ต่อคู่) 7 วัน เทรดน้อยลง ~70% (634→181 ไม้) กำไรไม่น้อยกว่าเดิม ($52→$59)
+ *   ส่วน BTCUSD ผลแย่ลง ($102→$38) จึงคงสูตรเดิมไว้ ส่วนคู่ Forex ไม่ได้ทดสอบ ใช้สูตรเดิม
+ * - ไม้ที่ใช้โหมดนี้ (srManaged) ไม่เลื่อน SL ตาม Trailing และไม่ใช้ Peak Retrace/Profit-Protect เดิม ปล่อยให้ชน SL หรือ TP ตามแนว
+ */
+const SR_STOP_CONFIG = {
+  enabled: true,
+  markets: ['XAUUSD'],
+  lookbackBars: 60,
+  pivotWidth: 2,
+  atrBars: 14,
+  minStopAtr: 0.5,
+  minTargetAtr: 0.8,
+  bufferAtr: 0.6,
+  tpFraction: 0.65,
+  maxStopAtr: 8
+};
+
+function isSrStopMarket(marketId, cfg = SR_STOP_CONFIG) {
+  return Boolean(cfg.enabled) && cfg.markets.includes(String(marketId || '').toUpperCase());
+}
+
+function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null, decimals = 2, config = SR_STOP_CONFIG } = {}) {
+  const px = Number(entryPrice || 0);
+  if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return { ok: false, reason: 'INVALID_INPUT' };
+  // ตัดแท่ง M5 ที่ยังไม่ปิด (แท่งสุดท้าย) ออก เพื่อไม่ให้แนวขยับตามราคาสด
+  const bars = aggregateM1ToM5Candles(candles).slice(0, -1).slice(-config.lookbackBars);
+  if (bars.length < config.atrBars + config.pivotWidth * 2 + 2) return { ok: false, reason: 'NOT_ENOUGH_BARS' };
+  const rng = bars.slice(-config.atrBars).map((b) => b.high - b.low);
+  const atr = rng.reduce((a, b) => a + b, 0) / rng.length;
+  if (!(atr > 0)) return { ok: false, reason: 'NO_ATR' };
+  const w = config.pivotWidth;
+  const pivotLows = [];
+  const pivotHighs = [];
+  for (let k = w; k < bars.length - w; k++) {
+    const win = bars.slice(k - w, k + w + 1);
+    if (bars[k].low === Math.min(...win.map((b) => b.low))) pivotLows.push(bars[k].low);
+    if (bars[k].high === Math.max(...win.map((b) => b.high))) pivotHighs.push(bars[k].high);
+  }
+  const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
+  const tickSize = Number(brokerCap?.tickSize || brokerCap?.point || 0);
+  const isBuy = side === 'BUY';
+  const supports = (isBuy ? pivotLows : pivotHighs).filter((x) => (isBuy ? x < px - config.minStopAtr * atr : x > px + config.minStopAtr * atr));
+  const targets = (isBuy ? pivotHighs : pivotLows).filter((x) => (isBuy ? x > px + config.minTargetAtr * atr : x < px - config.minTargetAtr * atr));
+  if (!supports.length) return { ok: false, reason: 'NO_SUPPORT_LEVEL', atr };
+  if (!targets.length) return { ok: false, reason: 'NO_TARGET_LEVEL', atr };
+  const guardLevel = isBuy ? Math.max(...supports) : Math.min(...supports);
+  const farLevel = isBuy ? Math.min(...targets) : Math.max(...targets);
+  const rawSl = isBuy ? guardLevel - config.bufferAtr * atr : guardLevel + config.bufferAtr * atr;
+  const rawTp = px + (farLevel - px) * config.tpFraction;
+  const stopLoss = alignPriceToTickSize(rawSl, tickSize, digits);
+  const takeProfit = alignPriceToTickSize(rawTp, tickSize, digits);
+  const stopDist = Math.abs(px - stopLoss);
+  const minStop = Math.max(0, Number(brokerCap?.minStopDist || 0)) + Math.max(0, Number(brokerCap?.spread || 0));
+  if (stopDist < minStop) return { ok: false, reason: 'STOP_TOO_CLOSE_TO_BROKER_LIMIT', atr };
+  if (stopDist > config.maxStopAtr * atr) return { ok: false, reason: 'STOP_TOO_FAR', atr };
+  return {
+    ok: true,
+    stopLoss,
+    takeProfit,
+    stopDist: Number(stopDist.toFixed(digits + 2)),
+    supportLevel: Number(guardLevel.toFixed(digits)),
+    targetLevel: Number(farLevel.toFixed(digits)),
+    atr: Number(atr.toFixed(digits + 2))
+  };
+}
+
+/**
  * คำนวณ Initial SL ตอนเปิดไม้ตามสูตร Order Manager อิงเส้นราคา (ไม่ตั้ง Hard TP — ใช้ Trailing SL ปิด Order)
  */
 function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSettings = null, decimals = 2, atrM1 = 0 } = {}) {
@@ -1798,6 +1869,8 @@ function resolveM1InitialSl({ marketId, side, entryPrice, brokerCap = null, slSe
  */
 function computeM1OrderManagerTrailingSl({ pos, marketId, livePrice = 0, brokerCap = null, slSettings = null, decimals = 2 } = {}) {
   if (!pos || (pos.side !== 'BUY' && pos.side !== 'SELL')) return { shouldMove: false, reason: 'INVALID_POS' };
+  // ไม้ที่ตั้ง SL/TP อิงแนวรับ-แนวต้าน ให้ SL คงที่ตามแนว ไม่ถูกลากเข้าใกล้ราคาจนโดนไส้เทียนสะบัด (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+  if (pos.srManaged) return { shouldMove: false, reason: 'SR_MANAGED' };
   const dynamicPipSize = resolveBrokerPipSize(marketId, brokerCap);
   const cfg = normalizeOrderManagerSlSettings({ ...(slSettings || {}), pipSize: dynamicPipSize, keepBetterSl: true }, marketId);
   const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
@@ -6271,7 +6344,7 @@ class AutoTradingEngine {
       const curSlInLoss = pos.side === 'BUY'
         ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
         : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
-      if (guardTrailDist > 0 && curSlInLoss && Number(pos.mfePoints || 0) >= guardTrigger && favDist <= guardFloor && favDist >= 0) {
+      if (!pos.srManaged && guardTrailDist > 0 && curSlInLoss && Number(pos.mfePoints || 0) >= guardTrigger && favDist <= guardFloor && favDist >= 0) {
         let closedOk = true;
         if (isMt5 && pos.mt5Ticket) {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -6303,7 +6376,7 @@ class AutoTradingEngine {
       const hitUsdPeakRetrace = peakPnlUsd >= 6.0
         && curFavPnlUsd > 0
         && curFavPnlUsd <= peakPnlUsd * 0.60;
-      if (hitDistPeakRetrace || hitUsdPeakRetrace) {
+      if (!pos.srManaged && (hitDistPeakRetrace || hitUsdPeakRetrace)) {
         let peakClosedOk = true;
         if (isMt5 && pos.mt5Ticket) {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -6442,9 +6515,15 @@ class AutoTradingEngine {
     const trendGap = atr14 > 0 ? (ema20Now - ema50Now) / atr14 : 0;
     const htfTrendM5 = trendGap >= 0.45 ? 'UP' : (trendGap <= -0.45 ? 'DOWN' : 'SIDEWAY');
 
-    const previewSl = m1Eval.signal !== 'HOLD'
+    let previewSl = m1Eval.signal !== 'HOLD'
       ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals, atrM1: atr14 })
       : null;
+    // SL/TP อิงแนวรับ-แนวต้านบนแท่ง M5 (18 ธ.ค. 2026 ผู้ใช้สั่ง): SL พ้นแนวจริง, TP 65% ของระยะไปแนวตรงข้าม
+    let srPlan = null;
+    if (previewSl && isSrStopMarket(marketId)) {
+      srPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: price, candles, brokerCap, decimals: spec.decimals });
+      if (srPlan.ok) previewSl = { ...previewSl, stopLoss: srPlan.stopLoss, stopDist: srPlan.stopDist };
+    }
 
     const highs = candles.slice(-20).map((c) => Number(c.high));
     const lows = candles.slice(-20).map((c) => Number(c.low));
@@ -6523,6 +6602,15 @@ class AutoTradingEngine {
     // 3) เข้า 1 ไม้ต่อคู่เงินเมื่อราคาเด้งผ่าน High (SELL) หรือ Low (BUY) ของแท่งก่อนหน้า
     const hasOwnPos = kept.some((p) => p.marketId === marketId);
     if (this.scanAbortRequested || !isMarketEnabled || hasOwnPos || m1Eval.signal === 'HOLD' || !previewSl) return;
+    // ไม่มีแนวรับ/แนวต้านรองรับชัดเจน = ไม่เข้าไม้ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (srPlan && !srPlan.ok) {
+      analysisSnapshot.zoneStatus = 'M1_SR_NO_LEVEL';
+      analysisSnapshot.signal = 'HOLD';
+      analysisSnapshot.confirmedSignal = 'HOLD';
+      analysisSnapshot.reasons = [...(analysisSnapshot.reasons || []), `ข้ามไม้: ไม่มีแนวรับ/แนวต้านรองรับชัดเจน (${srPlan.reason})`];
+      this.ledger.latestAnalyses[marketId] = analysisSnapshot;
+      return;
+    }
     // ตรวจ AI Direction Veto Gate: หาก AI มั่นใจ >= 70% ว่าสวนทางกับสัญญาณ M1 ให้บล็อกไม้เพื่อลดโอกาสโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     const aiVeto = evaluateAiDirectionVeto({ signal: m1Eval.signal, aiData, minConfidence: 70 });
     if (aiVeto.blocked) {
@@ -6616,6 +6704,7 @@ class AutoTradingEngine {
     let tp = hardTpDist > 0
       ? Number((side === 'BUY' ? (entryPrice + hardTpDist) : (entryPrice - hardTpDist)).toFixed(spec.decimals))
       : 0;
+    if (srPlan?.ok) tp = srPlan.takeProfit; // TP = 65% ของระยะไปแนวตรงข้าม (18 ธ.ค. 2026 ผู้ใช้สั่ง)
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     // ผู้ใช้อาจเพิ่งกดปิดคู่นี้ระหว่างรอบสแกน: เช็คค่าล่าสุดอีกครั้งก่อนส่ง Order
@@ -6709,6 +6798,9 @@ class AutoTradingEngine {
       side,
       lot,
       entryPrice,
+      srManaged: Boolean(srPlan?.ok),
+      srSupportLevel: srPlan?.ok ? srPlan.supportLevel : 0,
+      srTargetLevel: srPlan?.ok ? srPlan.targetLevel : 0,
       initialStopLoss: sl,
       stopLoss: sl,
       takeProfit: tp,
@@ -9553,7 +9645,8 @@ class AutoTradingEngine {
             const btCurSlInLoss = openPos.side === 'BUY'
               ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
               : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
-            const btProfitProtectHit = btTrailDist > 0
+            const btProfitProtectHit = !openPos.srManaged
+              && btTrailDist > 0
               && btCurSlInLoss
               && openPos.mfePoints >= btGuardTrigger
               && btFavDist <= btGuardFloor
@@ -9568,7 +9661,7 @@ class AutoTradingEngine {
             const btUsdPeakHit = btPeakPnlUsd >= 6.0
               && btCurFavPnlUsd > 0
               && btCurFavPnlUsd <= (btPeakPnlUsd * 0.60);
-            const btPeakRetraceHit = btDistPeakHit || btUsdPeakHit;
+            const btPeakRetraceHit = !openPos.srManaged && (btDistPeakHit || btUsdPeakHit);
             if (btHardTpHit || btProfitProtectHit || btPeakRetraceHit) {
               // จำลอง Realistic Slippage (12%-48% ของ Spread จริง) เพื่อให้ยอดกำไร/ขาดทุนสะท้อนตลาดจริงไม่เป็นเลขกลมเป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
               const btSlip = calcBacktestSlippage(btSpread, idx + closedTrades.length);
@@ -9856,7 +9949,7 @@ class AutoTradingEngine {
             }
             // ราคาเปิดไม้จริงตาม MT5: BUY เข้าที่ Ask (โดนหัก Spread จริง), SELL เข้าที่ Bid (15 ธ.ค. 2026 ผู้ใช้สั่ง)
             const realEntryPx = m1Eval.signal === 'BUY' ? curCap.ask : curCap.bid;
-            const initSl = resolveM1InitialSl({
+            let initSl = resolveM1InitialSl({
               marketId: mId,
               side: m1Eval.signal,
               entryPrice: realEntryPx,
@@ -9864,6 +9957,16 @@ class AutoTradingEngine {
               slSettings,
               decimals: spec.decimals, atrM1: curAtrM1
             });
+            // SL/TP อิงแนวรับ-แนวต้านเหมือน Live [RULE-28] (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+            let btSrPlan = null;
+            if (initSl && isSrStopMarket(mId)) {
+              btSrPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: realEntryPx, candles: valid.slice(Math.max(0, idx - 400), idx + 1), brokerCap: curCap, decimals: spec.decimals });
+              if (!btSrPlan.ok) {
+                gateCounts.srNoLevel = (gateCounts.srNoLevel || 0) + 1;
+                continue;
+              }
+              initSl = { ...initSl, stopLoss: btSrPlan.stopLoss, stopDist: btSrPlan.stopDist };
+            }
             if (initSl) {
               // ลด Lot 50% ช่วงค่ำ NY สำหรับคู่ที่ไม่ใช่ BTCUSD เหมือน Live [RULE-28]
               const lot = mId !== 'BTCUSD' && isNyEveningIct(barMs)
@@ -9880,9 +9983,11 @@ class AutoTradingEngine {
               lastTradedSetupKey = Number(m1Eval.activeSetup.setupKey || 0);
               pendingSetup = null;
               const btHardTpDist = Number(slSettings?.trailDistance || 0) * getHardTpMultiplier(mId);
-              const btTp = btHardTpDist > 0
-                ? Number((m1Eval.signal === 'BUY' ? (realEntryPx + btHardTpDist) : (realEntryPx - btHardTpDist)).toFixed(spec.decimals))
-                : 0;
+              const btTp = btSrPlan?.ok
+                ? btSrPlan.takeProfit
+                : (btHardTpDist > 0
+                  ? Number((m1Eval.signal === 'BUY' ? (realEntryPx + btHardTpDist) : (realEntryPx - btHardTpDist)).toFixed(spec.decimals))
+                  : 0);
               openPos = {
                 marketId: mId,
                 side: m1Eval.signal,
@@ -9890,6 +9995,7 @@ class AutoTradingEngine {
                 marginUsed: reqMargin,
                 units,
                 entryPrice: Number(realEntryPx.toFixed(spec.decimals)),
+                srManaged: Boolean(btSrPlan?.ok),
                 initialStopLoss: initSl.stopLoss,
                 stopLoss: initSl.stopLoss,
                 takeProfit: btTp,
@@ -10549,6 +10655,8 @@ const SL_RECOVERY_CONFIG = Object.freeze({
 function computeSlZoneReverseSetup({ side, stopLoss, lot = 0.01, marketId = 'XAUUSD', brokerCap = null, slSettings = null, decimals = 2, atrM1 = 0 } = {}) {
   const slPx = Number(stopLoss || 0);
   if (!(slPx > 0)) return { ok: false, reason: 'INVALID_SL' };
+  // โหมด SL อิงแนวรับ-แนวต้าน (ทอง): ไม่เปิดไม้สวนที่ SL เพราะทดสอบแล้วทองแย่ลงเมื่อเปิดสวน (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+  if (isSrStopMarket(marketId)) return { ok: false, reason: 'SR_MODE_NO_REVERSE_ON_GOLD' };
   const isBuy = String(side || '').toUpperCase() === 'BUY';
   const reverseSide = isBuy ? 'SELL' : 'BUY';
   const pendingType = isBuy ? 'SELL_STOP' : 'BUY_STOP';
@@ -11067,6 +11175,9 @@ module.exports = {
   isNyEveningIct,
   evaluateNonBtcSpikeGuard,
   resolveM1InitialSl,
+  SR_STOP_CONFIG,
+  isSrStopMarket,
+  computeSrStopTargets,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
   MTF_4H_1D_PLAN_ID,
