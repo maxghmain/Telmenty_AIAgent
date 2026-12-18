@@ -3,7 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { computeSrStopTargets, isSrStopMarket, SR_STOP_CONFIG } = require('../electron/tradingEngine.cjs');
+const { computeSrStopTargets, isSrStopMarket, getSrTrend, SR_STOP_CONFIG } = require('../electron/tradingEngine.cjs');
+// เทสต์ชุดแรกตรวจตำแหน่ง SL/TP ล้วน ๆ จึงปิดเงื่อนไขทิศกราฟ (มีเทสต์ของทิศกราฟแยกด้านล่าง)
+SR_STOP_CONFIG.requireTrend = false;
 
 // สร้างแท่ง M1 เป็นคลื่น sine คาบ 60 นาที ศูนย์กลาง 100 แอมพลิจูด 10 → มีจุดกลับตัว M5 ชัดเจน
 function wave(minutes = 400, fn = (i) => 100 + 10 * Math.sin((i / 60) * 2 * Math.PI)) {
@@ -14,7 +16,7 @@ function wave(minutes = 400, fn = (i) => 100 + 10 * Math.sin((i / 60) * 2 * Math
   });
 }
 
-test('BUY: SL sits below a real support and TP is 65% of the way to resistance', () => {
+test('BUY: SL sits below a real support and TP is 80% of the way to resistance', () => {
   const candles = wave(400);
   const px = Number(candles[candles.length - 1].close);
   const r = computeSrStopTargets({ side: 'BUY', entryPrice: px, candles });
@@ -57,11 +59,28 @@ test('the unfinished M5 bar is ignored so levels do not move with the live price
   assert.equal(ra.ok, rb.ok);
 });
 
-test('only gold uses the new rule; BTC and forex keep the old one', () => {
-  assert.equal(isSrStopMarket('XAUUSD'), true);
-  assert.equal(isSrStopMarket('BTCUSD'), false);
-  assert.equal(isSrStopMarket('EURUSD'), false);
+test('every traded pair uses the S/R entry rule, and it can be switched off', () => {
+  for (const m of ['XAUUSD', 'BTCUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD']) assert.equal(isSrStopMarket(m), true, m);
   assert.equal(isSrStopMarket('XAUUSD', { ...SR_STOP_CONFIG, enabled: false }), false);
+});
+
+test('price close to the level ahead waits instead of aiming at the next one', () => {
+  const candles = wave(400);
+  const far = computeSrStopTargets({ side: 'BUY', entryPrice: Number(candles.at(-1).close), candles });
+  const near = computeSrStopTargets({ side: 'BUY', entryPrice: far.targetLevel - 0.1, candles });
+  assert.equal(near.ok, false);
+  assert.equal(near.reason, 'NEAR_LEVEL');
+});
+
+test('the chart trend decides which side may be opened', () => {
+  assert.equal(getSrTrend(Array.from({ length: 40 }, (_, i) => 100 + i), 1), 'UP');
+  assert.equal(getSrTrend(Array.from({ length: 40 }, (_, i) => 100 - i), 1), 'DOWN');
+  assert.equal(getSrTrend(Array.from({ length: 40 }, () => 100), 1), 'SIDEWAY');
+  const candles = wave(400);
+  const config = { ...SR_STOP_CONFIG, requireTrend: true };
+  const px = Number(candles.at(-1).close);
+  const results = ['BUY', 'SELL'].map((side) => computeSrStopTargets({ side, entryPrice: px, candles, config }));
+  assert.ok(results.some((r) => r.reason === 'AGAINST_CHART_TREND'), 'at least one side must be against the trend');
 });
 
 test('bad input is rejected', () => {
@@ -69,10 +88,10 @@ test('bad input is rejected', () => {
   assert.equal(computeSrStopTargets({ side: 'BUY', entryPrice: 0, candles: wave(400) }).ok, false);
 });
 
-test('gold in S/R mode does not place a reverse order at its stop, BTC still does', () => {
+test('a pair in S/R mode does not place a reverse order at its stop', () => {
   const { computeSlZoneReverseSetup } = require('../electron/tradingEngine.cjs');
   assert.equal(computeSlZoneReverseSetup({ side: 'BUY', stopLoss: 3700, marketId: 'XAUUSD', decimals: 2, atrM1: 1 }).ok, false);
-  assert.equal(computeSlZoneReverseSetup({ side: 'BUY', stopLoss: 45000, marketId: 'BTCUSD', decimals: 2, atrM1: 20 }).ok, true);
+  assert.equal(computeSlZoneReverseSetup({ side: 'BUY', stopLoss: 45000, marketId: 'BTCUSD', decimals: 2, atrM1: 20 }).ok, false);
 });
 
 test('a position opened by the S/R rule keeps its SL (no trailing drag)', () => {

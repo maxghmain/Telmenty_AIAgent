@@ -1776,15 +1776,26 @@ function evaluateM1EngulfBounceSignal({ candles = [], livePrice = 0, brokerCap =
  */
 const SR_STOP_CONFIG = {
   enabled: true,
-  markets: ['XAUUSD'],
+  // ใช้กับทุกคู่ (18 ธ.ค. 2026 ผู้ใช้สั่ง: ดูแนวก่อนเข้าทุกครั้ง)
+  markets: ['XAUUSD', 'BTCUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD'],
+  // ต้องเข้าตามทิศกราฟ M5 (EMA 8/21) ถ้าเป็น true
+  requireTrend: true,
+  trendDeadZoneAtr: 0.1,
   lookbackBars: 60,
   pivotWidth: 2,
   atrBars: 14,
   minStopAtr: 0.5,
   minTargetAtr: 0.8,
   bufferAtr: 0.6,
-  tpFraction: 0.65,
+  // TP = 80% ของระยะถึงแนวที่ใกล้ที่สุดด้านหน้า (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+  tpFraction: 0.8,
   maxStopAtr: 8
+};
+
+// เหตุผลที่ไม่เข้าไม้ ให้ผู้ใช้อ่านเข้าใจ
+const SR_SKIP_TEXT = {
+  NEAR_LEVEL: 'ราคาใกล้หรือถึงแนวรับ/แนวต้านแล้ว รอก่อน',
+  AGAINST_CHART_TREND: 'สัญญาณสวนทิศกราฟ M5'
 };
 
 function isSrStopMarket(marketId, cfg = SR_STOP_CONFIG) {
@@ -1810,7 +1821,15 @@ function findSrPivots(candles = [], config = SR_STOP_CONFIG) {
     if (bars[k].low === Math.min(...win.map((b) => b.low))) pivotLows.push(bars[k].low);
     if (bars[k].high === Math.max(...win.map((b) => b.high))) pivotHighs.push(bars[k].high);
   }
-  return { ok: true, atr, pivotLows, pivotHighs };
+  return { ok: true, atr, pivotLows, pivotHighs, closes: bars.map((b) => b.close) };
+}
+
+/** ทิศกราฟสั้นจากแท่ง M5 ที่ปิดแล้ว: EMA8 เทียบ EMA21 ห่างกันน้อยกว่า deadZone × ATR ถือว่าไม่มีทิศ (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+function getSrTrend(closes = [], atr = 0, deadZoneAtr = SR_STOP_CONFIG.trendDeadZoneAtr) {
+  const ema = (period) => closes.reduce((acc, v, i) => (i === 0 ? v : v * (2 / (period + 1)) + acc * (1 - 2 / (period + 1))), 0);
+  const gap = ema(8) - ema(21);
+  if (!(Math.abs(gap) > atr * deadZoneAtr)) return 'SIDEWAY';
+  return gap > 0 ? 'UP' : 'DOWN';
 }
 
 /**
@@ -1891,13 +1910,18 @@ function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null
   const tickSize = Number(brokerCap?.tickSize || brokerCap?.point || 0);
   const isBuy = side === 'BUY';
   const supports = (isBuy ? pivotLows : pivotHighs).filter((x) => (isBuy ? x < px - config.minStopAtr * atr : x > px + config.minStopAtr * atr));
-  const targets = (isBuy ? pivotHighs : pivotLows).filter((x) => (isBuy ? x > px + config.minTargetAtr * atr : x < px - config.minTargetAtr * atr));
+  // กฎเข้าไม้ (18 ธ.ค. 2026 ผู้ใช้สั่ง): เข้าตามทิศกราฟ และถ้าใกล้/ถึงแนวด้านหน้าแล้วให้รอ ไม่ข้ามไปเล็งแนวถัดไป
+  if (config.requireTrend && getSrTrend(piv.closes, atr, config.trendDeadZoneAtr) !== (isBuy ? 'UP' : 'DOWN')) {
+    return { ok: false, reason: 'AGAINST_CHART_TREND', atr };
+  }
+  const targets = (isBuy ? pivotHighs : pivotLows).filter((x) => (isBuy ? x > px : x < px));
+  const nearest = isBuy ? Math.min(...targets) : Math.max(...targets);
+  if (targets.length && Math.abs(nearest - px) < config.minTargetAtr * atr) return { ok: false, reason: 'NEAR_LEVEL', atr };
   if (!supports.length) return { ok: false, reason: 'NO_SUPPORT_LEVEL', atr };
   if (!targets.length) return { ok: false, reason: 'NO_TARGET_LEVEL', atr };
   const guardLevel = isBuy ? Math.max(...supports) : Math.min(...supports);
-  const farLevel = isBuy ? Math.min(...targets) : Math.max(...targets);
   const rawSl = isBuy ? guardLevel - config.bufferAtr * atr : guardLevel + config.bufferAtr * atr;
-  const rawTp = px + (farLevel - px) * config.tpFraction;
+  const rawTp = px + (nearest - px) * config.tpFraction;
   const stopLoss = alignPriceToTickSize(rawSl, tickSize, digits);
   const takeProfit = alignPriceToTickSize(rawTp, tickSize, digits);
   const stopDist = Math.abs(px - stopLoss);
@@ -1910,7 +1934,7 @@ function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null
     takeProfit,
     stopDist: Number(stopDist.toFixed(digits + 2)),
     supportLevel: Number(guardLevel.toFixed(digits)),
-    targetLevel: Number(farLevel.toFixed(digits)),
+    targetLevel: Number(nearest.toFixed(digits)),
     atr: Number(atr.toFixed(digits + 2))
   };
 }
@@ -6624,7 +6648,7 @@ class AutoTradingEngine {
     let previewSl = m1Eval.signal !== 'HOLD'
       ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals, atrM1: atr14 })
       : null;
-    // SL/TP อิงแนวรับ-แนวต้านบนแท่ง M5 (18 ธ.ค. 2026 ผู้ใช้สั่ง): SL พ้นแนวจริง, TP 65% ของระยะไปแนวตรงข้าม
+    // SL/TP อิงแนวรับ-แนวต้านบนแท่ง M5 (18 ธ.ค. 2026 ผู้ใช้สั่ง): SL พ้นแนวจริง, เข้าตามทิศกราฟเมื่อยังไม่ถึงแนว, TP 80% ของระยะถึงแนวใกล้สุด
     let srPlan = null;
     if (previewSl && isSrStopMarket(marketId)) {
       srPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: price, candles, brokerCap, decimals: spec.decimals });
@@ -6715,7 +6739,7 @@ class AutoTradingEngine {
       analysisSnapshot.zoneStatus = 'M1_SR_NO_LEVEL';
       analysisSnapshot.signal = 'HOLD';
       analysisSnapshot.confirmedSignal = 'HOLD';
-      analysisSnapshot.reasons = [...(analysisSnapshot.reasons || []), `ข้ามไม้: ไม่มีแนวรับ/แนวต้านรองรับชัดเจน (${srPlan.reason})`];
+      analysisSnapshot.reasons = [...(analysisSnapshot.reasons || []), `ข้ามไม้: ${SR_SKIP_TEXT[srPlan.reason] || 'ไม่มีแนวรับ/แนวต้านรองรับชัดเจน'} (${srPlan.reason})`];
       this.ledger.latestAnalyses[marketId] = analysisSnapshot;
       return;
     }
@@ -6812,7 +6836,7 @@ class AutoTradingEngine {
     let tp = hardTpDist > 0
       ? Number((side === 'BUY' ? (entryPrice + hardTpDist) : (entryPrice - hardTpDist)).toFixed(spec.decimals))
       : 0;
-    if (srPlan?.ok) tp = srPlan.takeProfit; // TP = 65% ของระยะไปแนวตรงข้าม (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (srPlan?.ok) tp = srPlan.takeProfit; // TP = 80% ของระยะถึงแนวใกล้สุด (18 ธ.ค. 2026 ผู้ใช้สั่ง)
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     // ผู้ใช้อาจเพิ่งกดปิดคู่นี้ระหว่างรอบสแกน: เช็คค่าล่าสุดอีกครั้งก่อนส่ง Order
@@ -10767,7 +10791,7 @@ function computeSlZoneReverseSetup({ side, stopLoss, lot = 0.01, marketId = 'XAU
   const slPx = Number(stopLoss || 0);
   if (!(slPx > 0)) return { ok: false, reason: 'INVALID_SL' };
   // โหมด SL อิงแนวรับ-แนวต้าน (ทอง): ไม่เปิดไม้สวนที่ SL เพราะทดสอบแล้วทองแย่ลงเมื่อเปิดสวน (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
-  if (isSrStopMarket(marketId)) return { ok: false, reason: 'SR_MODE_NO_REVERSE_ON_GOLD' };
+  if (isSrStopMarket(marketId)) return { ok: false, reason: 'SR_MODE_NO_REVERSE' };
   const isBuy = String(side || '').toUpperCase() === 'BUY';
   const reverseSide = isBuy ? 'SELL' : 'BUY';
   const pendingType = isBuy ? 'SELL_STOP' : 'BUY_STOP';
@@ -11288,6 +11312,7 @@ module.exports = {
   resolveM1InitialSl,
   SR_STOP_CONFIG,
   isSrStopMarket,
+  getSrTrend,
   computeSrStopTargets,
   findSrPivots,
   buildChartLines,
