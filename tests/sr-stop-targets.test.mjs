@@ -81,3 +81,53 @@ test('a position opened by the S/R rule keeps its SL (no trailing drag)', () => 
   assert.equal(r.shouldMove, false);
   assert.equal(r.reason, 'SR_MANAGED');
 });
+
+// ---- เส้นวิเคราะห์บนกราฟ (18 ธ.ค. 2026 ผู้ใช้สั่ง: เห็นว่าบอทรอออก Order ตรงไหน) ----
+test('chart lines: nearest supports below and resistances above price, trigger and plan are passed through', () => {
+  const { buildChartLines } = require('../electron/tradingEngine.cjs');
+  const candles = wave(400);
+  const px = Number(candles[candles.length - 1].close);
+  const sr = computeSrStopTargets({ side: 'BUY', entryPrice: px, candles });
+  const cl = buildChartLines({
+    candles, price: px, signal: 'BUY', srPlan: sr,
+    activeSetup: { side: 'BUY', triggerPrice: px - 1, invalidatePrice: px + 5 }, decimals: 2
+  });
+  assert.ok(cl.supports.length >= 1 && cl.supports.every((v) => v < px));
+  assert.ok(cl.resistances.length >= 1 && cl.resistances.every((v) => v > px));
+  assert.ok(cl.supports.length <= 3 && cl.resistances.length <= 3);
+  assert.equal(cl.trigger.side, 'BUY');
+  assert.equal(cl.plan.sl, sr.stopLoss);
+  assert.equal(cl.plan.tp, sr.takeProfit);
+  assert.equal(cl.srStatus, 'OK');
+});
+
+test('chart lines: no signal means no plan, and too few candles gives empty levels instead of an error', () => {
+  const { buildChartLines } = require('../electron/tradingEngine.cjs');
+  const none = buildChartLines({ candles: wave(20), price: 100, signal: 'HOLD' });
+  assert.deepEqual(none.supports, []);
+  assert.deepEqual(none.resistances, []);
+  assert.equal(none.plan, null);
+  assert.equal(none.trigger, null);
+});
+
+test('chart draws support, resistance, waiting trigger, plan and open-trade labels', async () => {
+  const { renderCandlestickChart } = await import('../src/services/tradingChart.js');
+  const texts = [];
+  const ctx = new Proxy({}, {
+    get: (_, k) => (k === 'fillText' ? (t) => texts.push(String(t)) : (() => {})),
+    set: () => true
+  });
+  const canvas = { width: 760, height: 320, getContext: () => ctx };
+  const candles = Array.from({ length: 70 }, (_, i) => ({ open: 100 + i * 0.01, high: 101 + i * 0.01, low: 99 + i * 0.01, close: 100.5 + i * 0.01 }));
+  renderCandlestickChart(canvas, {
+    candles, price: 100.5, decimals: 2,
+    supports: [99.4], resistances: [101.2],
+    trigger: { side: 'SELL', price: 100.9, invalidate: 99.2 },
+    plan: { side: 'SELL', entry: 100.5, sl: 101.4, tp: 99.8 },
+    positions: [{ side: 'BUY', entry: 100.3, sl: 99.5, tp: 101.0 }]
+  });
+  const all = texts.join('|');
+  for (const label of ['SUP 99.40', 'RES 101.20', 'รอเด้งขึ้นถึง SELL 100.90', 'ยกเลิก 99.20', 'แผน SL 101.40', 'แผน TP 99.80', 'BUY เข้า 100.30', 'SL ไม้จริง 99.50']) {
+    assert.ok(all.includes(label), `missing label: ${label}\n${all}`);
+  }
+});

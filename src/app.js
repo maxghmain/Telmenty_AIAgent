@@ -2370,7 +2370,9 @@ function buildTradingRenderSig(state) {
   const selM = state.latestAnalyses?.[selectedChartMarketId];
   const selCandles = Array.isArray(selM?.recentCandles) ? selM.recentCandles : [];
   const lastC = selCandles.length > 0 ? selCandles[selCandles.length - 1] : null;
-  const chartCandleSig = lastC ? `${selCandles.length}:${lastC.time || ''}:${lastC.high || ''}:${lastC.low || ''}:${lastC.close || ''}` : '0';
+  const cl = selM?.chartLines;
+  const chartLinesSig = cl ? `${(cl.supports || []).join('/')}|${(cl.resistances || []).join('/')}|${cl.trigger?.price || ''}|${cl.plan?.sl || ''}:${cl.plan?.tp || ''}` : '';
+  const chartCandleSig = (lastC ? `${selCandles.length}:${lastC.time || ''}:${lastC.high || ''}:${lastC.low || ''}:${lastC.close || ''}` : '0') + `#${chartLinesSig}`;
   return [
     state.lastScanAt || '',
     `${state.liveView?.at || 0}:${state.liveView?.error || ''}`,
@@ -2456,6 +2458,14 @@ function renderTradingChartNow(state) {
     takeProfit: m?.takeProfit,
     supportZone: m?.supportZone,
     resistanceZone: m?.resistanceZone,
+    // เส้นที่บอทใช้วิเคราะห์ + ไม้ที่เปิดอยู่ของคู่นี้ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+    supports: m?.chartLines?.supports || [],
+    resistances: m?.chartLines?.resistances || [],
+    trigger: m?.chartLines?.trigger || null,
+    plan: m?.chartLines?.plan || null,
+    positions: (state.openPositions || [])
+      .filter((p) => p.marketId === selectedChartMarketId)
+      .map((p) => ({ side: p.side, entry: Number(p.entryPrice), sl: Number(p.stopLoss), tp: Number(p.takeProfit) })),
     decimals: selectedChartMarketId === 'USDJPY' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
     title: `${m?.name || selectedChartMarketId} • M1 (${feedLabel})`
   });

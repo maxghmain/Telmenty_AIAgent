@@ -43,8 +43,9 @@ export function renderCandlestickChart(canvas, opts = {}) {
     (c) => c && Number.isFinite(c.open) && Number.isFinite(c.high) && Number.isFinite(c.low) && Number.isFinite(c.close)
       && c.open > 0 && c.high > 0 && c.low > 0 && c.close > 0 && c.high >= c.low
   );
-  const recentPositive = positiveCandles.slice(-32);
-  const sortedCloses = recentPositive.map((c) => c.close).sort((a, b) => a - b);
+  // แสดง 60 แท่งล่าสุด (เดิม 32) เพื่อให้เห็นแนวรับ-ต้านที่เกิดก่อนหน้าด้วย (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const recentPositive = positiveCandles.slice(-60);
+  const sortedCloses = recentPositive.slice(-32).map((c) => c.close).sort((a, b) => a - b);
   const medianClose = sortedCloses.length ? sortedCloses[Math.floor(sortedCloses.length / 2)] : 0;
   const candles = medianClose > 0
     ? recentPositive.filter((c) => c.low >= medianClose * 0.5 && c.high <= medianClose * 1.5)
@@ -77,6 +78,20 @@ export function renderCandlestickChart(canvas, opts = {}) {
   if (Number.isFinite(opts.takeProfit) && opts.takeProfit > 0) {
     minP = Math.min(minP, opts.takeProfit);
     maxP = Math.max(maxP, opts.takeProfit);
+  }
+  // เส้นวิเคราะห์ที่อยู่ไม่ไกลจากช่วงแท่งเทียน (ไม่เกิน 60% ของช่วง) ให้รวมในสเกล ไม่งั้นบีบแท่งเทียนแบนจนอ่านไม่ออก
+  const baseRange = Math.max(maxP - minP, 0.0001);
+  const levelOf = (arr) => (Array.isArray(arr) ? arr.filter((v) => Number.isFinite(v) && v > 0) : []);
+  const extraLevels = [
+    ...levelOf(opts.supports), ...levelOf(opts.resistances),
+    ...(opts.trigger && Number(opts.trigger.price) > 0 ? [Number(opts.trigger.price)] : []),
+    ...(Array.isArray(opts.positions) ? opts.positions.flatMap((p) => [p.entry, p.sl, p.tp]) : [])
+  ].filter((v) => Number.isFinite(v) && v > 0);
+  for (const v of extraLevels) {
+    if (v >= minP - baseRange * 0.6 && v <= maxP + baseRange * 0.6) {
+      minP = Math.min(minP, v);
+      maxP = Math.max(maxP, v);
+    }
   }
   const range = Math.max(maxP - minP, 0.0001);
   minP -= range * 0.03;
@@ -179,6 +194,44 @@ export function renderCandlestickChart(canvas, opts = {}) {
     ctx.font = '10px sans-serif';
     ctx.fillText(`${label} ${val.toFixed(decimals)}`, padLeft + 4, y - 3);
   };
+
+  // เส้นแนวรับ/แนวต้านที่บอทใช้วิเคราะห์ + จุดรอยิงไม้ + ไม้ที่เปิดอยู่ (18 ธ.ค. 2026 ผู้ใช้สั่ง: ให้เห็นว่ารอออก Order ตรงไหน)
+  const drawSolid = (val, color, label, dash = []) => {
+    if (!Number.isFinite(val) || val <= 0 || val < minP || val > maxP) return;
+    const y = yOf(val);
+    ctx.save();
+    ctx.setLineDash(dash);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(padLeft, y);
+    ctx.lineTo(width - padRight, y);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = color;
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(`${label} ${val.toFixed(decimals)}`, width - padRight - 4, y - 3);
+    ctx.textAlign = 'left';
+  };
+  for (const v of levelOf(opts.supports)) drawSolid(v, '#22c55e', '▲ SUP', [2, 2]);
+  for (const v of levelOf(opts.resistances)) drawSolid(v, '#f97316', '▼ RES', [2, 2]);
+  const trg = opts.trigger;
+  if (trg && Number(trg.price) > 0) {
+    drawSolid(Number(trg.price), '#facc15', trg.side === 'SELL' ? '⏳ รอเด้งขึ้นถึง SELL' : '⏳ รอเด้งลงถึง BUY');
+    if (Number(trg.invalidate) > 0) drawSolid(Number(trg.invalidate), '#94a3b8', '✕ ยกเลิก', [1, 3]);
+  }
+  const plan = opts.plan;
+  if (plan && Number(plan.entry) > 0) {
+    drawSolid(Number(plan.sl), '#f87171', `แผน SL`, [6, 3]);
+    drawSolid(Number(plan.tp), '#34d399', `แผน TP`, [6, 3]);
+  }
+  for (const p of (Array.isArray(opts.positions) ? opts.positions : [])) {
+    const col = p.side === 'BUY' ? '#38bdf8' : '#e879f9';
+    drawSolid(Number(p.entry), col, `${p.side === 'BUY' ? '🟢' : '🔴'} ${p.side} เข้า`);
+    drawSolid(Number(p.sl), '#f87171', 'SL ไม้จริง', [6, 3]);
+    drawSolid(Number(p.tp), '#34d399', 'TP ไม้จริง', [6, 3]);
+  }
 
   drawLevel(opts.takeProfit, '#34d399', 'TP');
   drawLevel(opts.stopLoss, '#f87171', 'SL');

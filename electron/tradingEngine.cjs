@@ -1791,9 +1791,11 @@ function isSrStopMarket(marketId, cfg = SR_STOP_CONFIG) {
   return Boolean(cfg.enabled) && cfg.markets.includes(String(marketId || '').toUpperCase());
 }
 
-function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null, decimals = 2, config = SR_STOP_CONFIG } = {}) {
-  const px = Number(entryPrice || 0);
-  if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return { ok: false, reason: 'INVALID_INPUT' };
+/**
+ * หาแนวรับ-แนวต้านจากจุดกลับตัว (Swing) บนแท่ง M5 ที่ปิดแล้ว ใช้ร่วมกันทั้งตัวตั้ง SL/TP และเส้นที่วาดบนกราฟ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * คืน { ok, atr, pivotLows, pivotHighs } — ไม่พอข้อมูลจะคืน ok=false พร้อมเหตุผล
+ */
+function findSrPivots(candles = [], config = SR_STOP_CONFIG) {
   // ตัดแท่ง M5 ที่ยังไม่ปิด (แท่งสุดท้าย) ออก เพื่อไม่ให้แนวขยับตามราคาสด
   const bars = aggregateM1ToM5Candles(candles).slice(0, -1).slice(-config.lookbackBars);
   if (bars.length < config.atrBars + config.pivotWidth * 2 + 2) return { ok: false, reason: 'NOT_ENOUGH_BARS' };
@@ -1808,6 +1810,44 @@ function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null
     if (bars[k].low === Math.min(...win.map((b) => b.low))) pivotLows.push(bars[k].low);
     if (bars[k].high === Math.max(...win.map((b) => b.high))) pivotHighs.push(bars[k].high);
   }
+  return { ok: true, atr, pivotLows, pivotHighs };
+}
+
+/**
+ * เส้นที่ใช้วิเคราะห์ส่งไปวาดบนกราฟ (18 ธ.ค. 2026 ผู้ใช้สั่ง: เพราะมองไม่เห็นว่าบอทรอออก Order ตรงไหน)
+ * - supports/resistances = แนวรับที่ใกล้ใต้ราคาสุด 3 เส้น / แนวต้านใกล้เหนือราคาสุด 3 เส้น
+ * - trigger = ราคาที่รอเด้งเพื่อยิงไม้ (จาก Setup 2 แท่ง) และราคาที่ยกเลิก Setup
+ * - plan = SL/TP ที่จะใช้ถ้าเข้าไม้ตอนนี้ (ว่างเมื่อไม่มีสัญญาณ)
+ */
+function buildChartLines({ candles = [], price = 0, activeSetup = null, signal = 'HOLD', srPlan = null, previewSl = null, decimals = 2, config = SR_STOP_CONFIG } = {}) {
+  const px = Number(price || 0);
+  const piv = findSrPivots(candles, config);
+  const near = (arr, above) => Array.from(new Set(arr.filter((x) => (above ? x > px : x < px)).map((x) => Number(x.toFixed(decimals)))))
+    .sort((a, b) => (above ? a - b : b - a)).slice(0, 3);
+  const trig = activeSetup && Number(activeSetup.triggerPrice) > 0
+    ? { side: activeSetup.side, price: Number(Number(activeSetup.triggerPrice).toFixed(decimals)), invalidate: Number(activeSetup.invalidatePrice) > 0 ? Number(Number(activeSetup.invalidatePrice).toFixed(decimals)) : 0 }
+    : null;
+  let plan = null;
+  if (signal === 'BUY' || signal === 'SELL') {
+    plan = srPlan?.ok
+      ? { side: signal, entry: Number(px.toFixed(decimals)), sl: srPlan.stopLoss, tp: srPlan.takeProfit, source: 'SR' }
+      : (previewSl ? { side: signal, entry: Number(px.toFixed(decimals)), sl: previewSl.stopLoss, tp: 0, source: 'ATR' } : null);
+  }
+  return {
+    supports: piv.ok ? near(piv.pivotLows, false) : [],
+    resistances: piv.ok ? near(piv.pivotHighs, true) : [],
+    trigger: trig,
+    plan,
+    srStatus: srPlan ? (srPlan.ok ? 'OK' : srPlan.reason) : ''
+  };
+}
+
+function computeSrStopTargets({ side, entryPrice, candles = [], brokerCap = null, decimals = 2, config = SR_STOP_CONFIG } = {}) {
+  const px = Number(entryPrice || 0);
+  if (!(px > 0) || (side !== 'BUY' && side !== 'SELL')) return { ok: false, reason: 'INVALID_INPUT' };
+  const piv = findSrPivots(candles, config);
+  if (!piv.ok) return { ok: false, reason: piv.reason };
+  const { atr, pivotLows, pivotHighs } = piv;
   const digits = Math.max(0, Math.min(10, Math.round(Number(brokerCap?.digits ?? decimals ?? 2))));
   const tickSize = Number(brokerCap?.tickSize || brokerCap?.point || 0);
   const isBuy = side === 'BUY';
@@ -6574,7 +6614,9 @@ class AutoTradingEngine {
       compositeScore: m1Eval.score,
       winProbability: m1Eval.score,
       stopLoss: previewSl ? previewSl.stopLoss : 0,
-      takeProfit: 0,
+      takeProfit: srPlan?.ok ? srPlan.takeProfit : 0,
+      // เส้นแนวรับ/แนวต้าน/จุดรอเข้า/แผน SL-TP ให้กราฟวาดทับ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+      chartLines: buildChartLines({ candles, price, activeSetup: m1Eval.activeSetup, signal: m1Eval.signal, srPlan, previewSl, decimals: spec.decimals }),
       signal: m1Eval.signal,
       confirmedSignal: m1Eval.signal,
       activePlan: M1_ENGULF_BOUNCE_PLAN_ID,
@@ -11178,6 +11220,8 @@ module.exports = {
   SR_STOP_CONFIG,
   isSrStopMarket,
   computeSrStopTargets,
+  findSrPivots,
+  buildChartLines,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
   MTF_4H_1D_PLAN_ID,
