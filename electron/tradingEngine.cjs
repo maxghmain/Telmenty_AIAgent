@@ -5546,6 +5546,31 @@ class AutoTradingEngine {
     return out;
   }
 
+  /**
+   * บันทึกไม้ใน Ledger ที่ MT5 ปิดไปแล้วขณะบอทไม่ได้วนรอบ (ใช้กับ Hub ก่อนลบโปรไฟล์ผู้เล่น) (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+   * บันทึกเฉพาะไม้ที่ MT5 ยืนยันราคาปิดจริง ไม้ที่ยืนยันไม่ได้คงไว้ใน Ledger ตามเดิม
+   * @returns {Promise<number>} จำนวนไม้ที่บันทึก
+   */
+  async recordClosedBrokerPositions(openTickets = [], mt5Auth = {}) {
+    const stillOpen = new Set((Array.isArray(openTickets) ? openTickets : []).map(Number));
+    let recorded = 0;
+    for (const pos of [...(this.ledger.openPositions || [])]) {
+      if (!pos.mt5Ticket || stillOpen.has(Number(pos.mt5Ticket))) continue;
+      const info = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+      if (!(info?.ok && info.closed !== false && Number(info.closePrice) > 0)) continue;
+      const reason = info.dealReason === 'TP' ? 'MT5_TP_HIT'
+        : info.dealReason === 'SL' ? 'MT5_SL_HIT'
+          : info.dealReason === 'STOP_OUT' ? 'MT5_STOP_OUT' : 'MANUAL_CLOSE';
+      this.ledger.openPositions = this.ledger.openPositions.filter((p) => p.id !== pos.id);
+      this.closePositionRecord(pos, Number(info.closePrice), reason, {
+        exactPnlUsd: Number.isFinite(Number(info.netProfit)) ? Number(info.netProfit) : null
+      });
+      recorded += 1;
+    }
+    if (recorded) await this.saveLedger().catch(() => {});
+    return recorded;
+  }
+
   closePositionRecord(pos, exitPrice, reason, { exactPnlUsd = null } = {}) {
     const diff = pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
     const pnlUsd = (exactPnlUsd !== null && Number.isFinite(Number(exactPnlUsd)))

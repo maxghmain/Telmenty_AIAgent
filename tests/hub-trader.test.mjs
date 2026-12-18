@@ -665,3 +665,19 @@ test('the web dashboard carries the support, resistance, trigger and plan lines 
   assert.equal(out.pairs[0].lines.trigger.price, 3703);
   assert.equal(out.pairs[0].lines.plan.tp, 3688);
 });
+
+test('trades closed while the bot is stopped are sent even though the player leaves, and survive a restart', async (t) => {
+  const { home, calls, step, joinReady } = setup(t);
+  await joinReady();
+  const eng = calls.engines[0];
+  eng.recordClosedBrokerPositions = async () => { eng.pushCloudTradeOrder({ id: 'left_1', marketId: 'XAUUSD', side: 'BUY' }); return 1; };
+  await step({ sessions: [{ id: SID, userId: 'alice', username: 'alice', broker: 'XM', status: 'LEAVING', credEnc: '' }] });
+  await step({ sessions: [] });
+  const report = calls.sync.flatMap((b) => b.sessions).filter((s) => s.id === SID && s.trades.length);
+  assert.ok(report.length >= 1, 'the closed trade must reach the web');
+  assert.equal(report.at(-1).trades[0].id, 'left_1');
+  const file = path.join(home, '.telmenty', 'hub-trading', 'trade-outbox.json');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[SID][0].order.id, 'left_1');
+  await step({ sessions: [], tradeAck: ['left_1'] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
+});

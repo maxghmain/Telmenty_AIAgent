@@ -173,6 +173,10 @@ function createHubTrader({
   const hubDir = path.join(home, '.telmenty', 'hub-trading');
   const stateFile = path.join(hubDir, 'hub.json');
   const keyFile = path.join(hubDir, 'key.json');
+  // คิวไม้ปิดแล้วที่รอส่งขึ้นเว็บ เก็บลงดิสก์ ปิด/อัปเดตโปรแกรมหรือผู้เล่นออกจาก Server แล้วไม้ไม่หาย (ไม่มีรหัสบัญชีในไฟล์) (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+  const outboxFile = path.join(hubDir, 'trade-outbox.json');
+  const OUTBOX_PER_SESSION = 40;
+  const OUTBOX_MAX_AGE_MS = 14 * 24 * 3600_000;
   const profilesRoot = path.join(home, '.telmenty', 'trading', 'profiles');
   const sampleCpu = createCpuSampler(os);
 
@@ -187,10 +191,70 @@ function createHubTrader({
   let cleanupAt = 0;
   let lastSync = { at: 0, ok: false, error: '', capacityLeft: 0, fullReason: '' };
   let saveChain = Promise.resolve();
+  /** sessionId -> [{ at, order }] */
+  let outbox = {};
+
+  /** เขียนแบบ Sync: ต้องลงดิสก์ก่อนโปรไฟล์ของผู้เล่นถูกลบ */
+  function saveOutbox() {
+    try {
+      nodeFs.mkdirSync(hubDir, { recursive: true });
+      nodeFs.writeFileSync(`${outboxFile}.tmp`, JSON.stringify(outbox), 'utf8');
+      nodeFs.renameSync(`${outboxFile}.tmp`, outboxFile);
+    } catch (err) {
+      logError('hubTrader:outbox', err);
+    }
+  }
+
+  function queueTrade(sessionId, order) {
+    if (!order || !order.id) return;
+    load();
+    outbox[sessionId] = [...(outbox[sessionId] || []).filter((x) => x.order.id !== order.id), { at: now(), order }].slice(-OUTBOX_PER_SESSION);
+    saveOutbox();
+  }
+
+  const queuedTrades = (sessionId) => (outbox[sessionId] || []).slice(0, 10).map((x) => x.order);
+
+  /** ลบไม้ที่เว็บตอบรับแล้ว และไม้ค้างเกิน 14 วัน (Session ถูกลบบนเว็บ ส่งไม่ได้อีก) */
+  function pruneOutbox(acked) {
+    let changed = false;
+    for (const [sid, list] of Object.entries(outbox)) {
+      const left = list.filter((x) => !acked.has(String(x.order.id).slice(0, 128)) && now() - x.at < OUTBOX_MAX_AGE_MS);
+      if (left.length === list.length) continue;
+      changed = true;
+      if (left.length) outbox[sid] = left;
+      else delete outbox[sid];
+    }
+    if (changed) saveOutbox();
+  }
+
+  /**
+   * ไม้ที่ปิดไปแล้วบน MT5 ขณะที่บอทไม่ได้วนรอบ (User กดปิด / ชน SL-TP ตอนบอทหยุด) ให้ engine บันทึกเข้าประวัติ
+   * ก่อนโปรไฟล์ถูกลบ ไม่ทำตอนบอทยังวิ่งอยู่ เพราะรอบสแกนบันทึกเองแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+   */
+  async function recordClosedTrades(id) {
+    try {
+      if (!cfg.sessions[id]?.ready) return;
+      const eng = engineFor(id);
+      await eng.ensureInitialized();
+      if (eng.getState().isRunning || eng.scanning || typeof eng.recordClosedBrokerPositions !== 'function') return;
+      const res = await liveSnapshot(id);
+      if (!res?.ok) return;
+      const auth = await getMt5Auth(profileIdForSession(id));
+      await eng.recordClosedBrokerPositions((res.positions || []).map((p) => Number(p.ticket)), auth);
+    } catch (err) {
+      logError('hubTrader:recordClosed', err, { sessionId: id });
+    }
+  }
 
   function load() {
     if (loaded) return;
     loaded = true;
+    try {
+      const saved = JSON.parse(nodeFs.readFileSync(outboxFile, 'utf8'));
+      for (const [sid, list] of Object.entries(saved || {})) {
+        if (/^[a-f0-9]{32}$/.test(sid) && Array.isArray(list)) outbox[sid] = list.filter((x) => x?.order?.id && Number.isFinite(x.at));
+      }
+    } catch { /* ยังไม่มีไม้ค้างส่ง */ }
     try {
       const raw = JSON.parse(nodeFs.readFileSync(stateFile, 'utf8'));
       cfg = {
@@ -261,11 +325,8 @@ function createHubTrader({
     if (!s.engine) {
       s.engine = createEngine(profileIdForSession(id));
       // ไม้ที่ปิดแล้วของผู้เล่นคนนี้ เข้าคิวส่งขึ้นเว็บพร้อมภาพกราฟ (เว็บบันทึกใต้ user_id ของ Session ไม่ปนกับประวัติของเจ้าของ Server)
-      // เก็บในหน่วยความจำไม่เกิน 40 ไม้ ส่งซ้ำได้ปลอดภัยเพราะเว็บข้าม id ที่มีแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
-      s.engine.pushCloudTradeOrder = (order) => {
-        if (!order || !order.id) return;
-        s.tradeOutbox = [...(s.tradeOutbox || []).filter((o) => o.id !== order.id), order].slice(-40);
-      };
+      // เก็บลงดิสก์ไม่เกิน 40 ไม้ต่อคน ส่งซ้ำได้ปลอดภัยเพราะเว็บข้าม id ที่มีแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+      s.engine.pushCloudTradeOrder = (order) => queueTrade(id, order);
     }
     return s.engine;
   }
@@ -477,6 +538,7 @@ function createHubTrader({
         if (rec.ready) {
           await stopEngine(id);
           await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
+          await recordClosedTrades(id);
         }
         await discardFailedSession(id);
         return report(id, 'CLOSED');
@@ -488,6 +550,7 @@ function createHubTrader({
         if (!res?.ok) return report(id, 'LEAVE_BLOCKED', `ยังออกไม่ได้ เพราะตรวจไม้ค้างกับ MT5 ไม่ได้: ${res?.error || ''}`);
         const open = (res.positions || []).length + (res.pendingOrders || []).length;
         if (open > 0) return report(id, 'LEAVE_BLOCKED', `ยังมีไม้/คำสั่งค้าง ${open} รายการ กรุณาปิดให้หมดก่อนออกจาก Server`);
+        await recordClosedTrades(id);
       }
       await wipeProfile(id);
       report(id, 'CLOSED');
@@ -648,6 +711,7 @@ function createHubTrader({
           pendingResults.push({ id: cmd.id, ok: false, error: err?.message || String(err) });
         }
         if (cfg.sessions[cmd.sessionId]?.ready) {
+          await recordClosedTrades(cmd.sessionId);
           await refreshSnapshot(cmd.sessionId);
           report(cmd.sessionId, 'READY');
         }
@@ -682,9 +746,10 @@ function createHubTrader({
       const sending = [];
       for (const [id, s] of runtime) {
         if (s.report) sending.push({ id, rep: s.report });
-        // มีไม้ปิดค้างคิวส่งแต่ยังไม่มีรายงาน: ส่งสถานะ READY ไปด้วยเพื่อให้ไม้ขึ้นเว็บทันที ไม่ต้องรอรอบ Snapshot ถัดไป (18 ธ.ค. 2026 ผู้ใช้สั่ง)
-        else if (s.tradeOutbox?.length && cfg.sessions[id]?.ready) sending.push({ id, rep: { status: 'READY', error: '' } });
       }
+      // ไม้ค้างส่งของ Session ที่ไม่มีรายงานรอบนี้ (รวมคนที่ออกไปแล้ว): ส่งแบบไม่มีสถานะ เว็บบันทึกไม้อย่างเดียว ไม่แก้สถานะ Session
+      const reporting = new Set(sending.map((x) => x.id));
+      for (const id of Object.keys(outbox)) if (!reporting.has(id)) sending.push({ id, rep: { status: '', error: '' } });
       const results = pendingResults.slice();
       let res;
       try {
@@ -697,7 +762,7 @@ function createHubTrader({
           fullReason: capacity.reason,
           brokers: accepting ? listBrokers() : [],
           appVersion,
-          sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: slot(id).snapshot, trades: (runtime.get(id)?.tradeOutbox || []).slice(0, 10) })),
+          sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: runtime.get(id)?.snapshot || {}, trades: queuedTrades(id) })),
           results
         });
       } catch (err) {
@@ -716,7 +781,7 @@ function createHubTrader({
         pendingResults.splice(0, results.length);
         // ลบเฉพาะไม้ที่เว็บยืนยันว่าบันทึกแล้ว (tradeAck) ที่เหลือส่งใหม่รอบหน้า
         const acked = new Set(Array.isArray(res.tradeAck) ? res.tradeAck : []);
-        if (acked.size) for (const [, s] of runtime) if (s.tradeOutbox) s.tradeOutbox = s.tradeOutbox.filter((o) => !acked.has(String(o.id).slice(0, 128)));
+        pruneOutbox(acked);
         if (cfg.enabled && accepting) applyRemote(res);
       }
       onChanged();
@@ -798,6 +863,7 @@ function createHubTrader({
       if (cfg.sessions[id]?.ready) {
         await stopEngine(id);
         await cancelBotPending(id).catch((err) => logError('hubTrader:cancelPending', err, { sessionId: id }));
+        await recordClosedTrades(id);
       }
       await wipeProfile(id);
       report(id, 'FAILED', 'Admin ถอดบัญชีนี้ออกจาก Server');
