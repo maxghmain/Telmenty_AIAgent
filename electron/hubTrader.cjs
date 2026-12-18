@@ -68,8 +68,17 @@ function buildDashboard(st = {}) {
     }).filter((r) => r[2] > 0 && r[3] > 0);
     if (rows.length) charts[id] = rows;
     const reasons = Array.isArray(a.reasons) ? a.reasons.filter((r) => typeof r === 'string') : [];
+    // เส้นแนวรับ/แนวต้าน/จุดรอยิง/แผน SL-TP ให้กราฟบนเว็บวาดทับ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const cl = a.chartLines || {};
+    const prices = (v) => (Array.isArray(v) ? v.map(num).filter((x) => x > 0).slice(0, 3) : []);
     pairs.push({
       id,
+      lines: {
+        supports: prices(cl.supports),
+        resistances: prices(cl.resistances),
+        trigger: cl.trigger && num(cl.trigger.price) > 0 ? { side: text(cl.trigger.side, 4), price: num(cl.trigger.price), invalidate: num(cl.trigger.invalidate) } : null,
+        plan: cl.plan && num(cl.plan.sl) > 0 ? { side: text(cl.plan.side, 4), entry: num(cl.plan.entry), sl: num(cl.plan.sl), tp: num(cl.plan.tp) } : null
+      },
       price: num(a.price),
       signal: text(a.signal || 'HOLD', 12),
       zone: text(a.zoneStatus, 48),
@@ -249,7 +258,15 @@ function createHubTrader({
 
   function engineFor(id) {
     const s = slot(id);
-    if (!s.engine) s.engine = createEngine(profileIdForSession(id));
+    if (!s.engine) {
+      s.engine = createEngine(profileIdForSession(id));
+      // ไม้ที่ปิดแล้วของผู้เล่นคนนี้ เข้าคิวส่งขึ้นเว็บพร้อมภาพกราฟ (เว็บบันทึกใต้ user_id ของ Session ไม่ปนกับประวัติของเจ้าของ Server)
+      // เก็บในหน่วยความจำไม่เกิน 40 ไม้ ส่งซ้ำได้ปลอดภัยเพราะเว็บข้าม id ที่มีแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
+      s.engine.pushCloudTradeOrder = (order) => {
+        if (!order || !order.id) return;
+        s.tradeOutbox = [...(s.tradeOutbox || []).filter((o) => o.id !== order.id), order].slice(-40);
+      };
+    }
     return s.engine;
   }
 
@@ -665,6 +682,8 @@ function createHubTrader({
       const sending = [];
       for (const [id, s] of runtime) {
         if (s.report) sending.push({ id, rep: s.report });
+        // มีไม้ปิดค้างคิวส่งแต่ยังไม่มีรายงาน: ส่งสถานะ READY ไปด้วยเพื่อให้ไม้ขึ้นเว็บทันที ไม่ต้องรอรอบ Snapshot ถัดไป (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+        else if (s.tradeOutbox?.length && cfg.sessions[id]?.ready) sending.push({ id, rep: { status: 'READY', error: '' } });
       }
       const results = pendingResults.slice();
       let res;
@@ -678,7 +697,7 @@ function createHubTrader({
           fullReason: capacity.reason,
           brokers: accepting ? listBrokers() : [],
           appVersion,
-          sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: slot(id).snapshot })),
+          sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: slot(id).snapshot, trades: (runtime.get(id)?.tradeOutbox || []).slice(0, 10) })),
           results
         });
       } catch (err) {
@@ -695,6 +714,9 @@ function createHubTrader({
           }
         }
         pendingResults.splice(0, results.length);
+        // ลบเฉพาะไม้ที่เว็บยืนยันว่าบันทึกแล้ว (tradeAck) ที่เหลือส่งใหม่รอบหน้า
+        const acked = new Set(Array.isArray(res.tradeAck) ? res.tradeAck : []);
+        if (acked.size) for (const [, s] of runtime) if (s.tradeOutbox) s.tradeOutbox = s.tradeOutbox.filter((o) => !acked.has(String(o.id).slice(0, 128)));
         if (cfg.enabled && accepting) applyRemote(res);
       }
       onChanged();

@@ -633,3 +633,35 @@ test('the lot and pairs a user saved on the web are applied when they join again
   assert.equal(st.maxLot, 0.1);
   assert.deepEqual(st.enabledMarkets, ['XAUUSD']);
 });
+
+test('a closed trade of a joined player is sent to the web with its chart and removed once acknowledged', async (t) => {
+  const { calls, step, joinReady } = setup(t);
+  await joinReady();
+  const eng = calls.engines[0];
+  assert.equal(typeof eng.pushCloudTradeOrder, 'function');
+  eng.pushCloudTradeOrder({ id: 'pos_XAUUSD_1', marketId: 'XAUUSD', side: 'BUY', chartJson: '{"candles":[]}' });
+  await step({ sessions: [{ ...(await (async () => ({ id: SID, userId: 'alice', username: 'alice', broker: 'XM', status: 'READY', credEnc: '' }))()) }] });
+  const sent = calls.sync.at(-1).sessions.find((s) => s.id === SID);
+  assert.deepEqual(sent.trades.map((o) => o.id), ['pos_XAUUSD_1']);
+  // เว็บยังไม่ตอบรับ → ส่งซ้ำรอบหน้า
+  await step({ sessions: [{ id: SID, userId: 'alice', username: 'alice', broker: 'XM', status: 'READY', credEnc: '' }] });
+  assert.deepEqual(calls.sync.at(-1).sessions.find((s) => s.id === SID).trades.map((o) => o.id), ['pos_XAUUSD_1']);
+  // เว็บตอบรับแล้ว → ไม่ส่งอีก
+  await step({ sessions: [{ id: SID, userId: 'alice', username: 'alice', broker: 'XM', status: 'READY', credEnc: '' }], tradeAck: ['pos_XAUUSD_1'] });
+  await step({ sessions: [{ id: SID, userId: 'alice', username: 'alice', broker: 'XM', status: 'READY', credEnc: '' }] });
+  const after = calls.sync.at(-1).sessions.find((s) => s.id === SID);
+  assert.ok(!after || after.trades.length === 0, 'an acknowledged trade must not be sent again');
+});
+
+test('the web dashboard carries the support, resistance, trigger and plan lines of each pair', () => {
+  const { buildDashboard } = require('../electron/hubTrader.cjs');
+  const out = buildDashboard({
+    enabledMarkets: ['XAUUSD'],
+    latestAnalyses: { XAUUSD: { price: 3700, signal: 'HOLD', zoneStatus: 'M1_WAIT', chartLines: {
+      supports: [3690.5, 3688], resistances: [3712], trigger: { side: 'SELL', price: 3703, invalidate: 3690 }, plan: { side: 'SELL', entry: 3700, sl: 3715, tp: 3688 }
+    } } }
+  });
+  assert.deepEqual(out.pairs[0].lines.supports, [3690.5, 3688]);
+  assert.equal(out.pairs[0].lines.trigger.price, 3703);
+  assert.equal(out.pairs[0].lines.plan.tp, 3688);
+});

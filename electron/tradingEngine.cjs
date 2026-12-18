@@ -1814,6 +1814,45 @@ function findSrPivots(candles = [], config = SR_STOP_CONFIG) {
 }
 
 /**
+ * ภาพกราฟย่อของไม้หนึ่งไม้ ส่งขึ้นตาราง agent_trade_orders คอลัมน์ chart_json ให้หน้าเว็บเปิด Popup ดูย้อนหลัง (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * - แท่ง M1 ตั้งแต่ 30 นาทีก่อนเข้าไม้ ถึง 2 นาทีหลังปิด (สูงสุด 150 แท่ง) แถวละ [เวลาวินาที, O, H, L, C]
+ * - เส้นแนวรับ/แนวต้าน/จุดรอยิง ที่บอทเห็น ณ ตอนเข้าไม้ (srLines ที่เก็บไว้กับไม้)
+ * - คืนค่า '' ถ้าไม่มีแท่งพอ หรือก้อนใหญ่เกิน 15,000 ตัวอักษร (ไม้ยังบันทึกปกติ แค่ไม่มีภาพ)
+ */
+function buildOrderChartJson({ candles = [], entryRows = [], openedMs = 0, closedMs = 0, srLines = null, srManaged = false } = {}) {
+  if (!Array.isArray(candles) || !(openedMs > 0) || !(closedMs >= openedMs)) return '';
+  const from = openedMs - 30 * 60_000;
+  const to = closedMs + 2 * 60_000;
+  // แท่งที่เก็บไว้ตอนเข้าไม้ (entryRows) กันกรณีถือไม้นานจนแท่งช่วงเข้าไม้หลุดจากบัฟเฟอร์ 120 นาที แล้วรวมกับแท่งปัจจุบัน ตัดซ้ำตามเวลา
+  const byTime = new Map();
+  for (const r of Array.isArray(entryRows) ? entryRows : []) {
+    if (Array.isArray(r) && r.length === 5 && r[0] * 1000 >= from && r[0] * 1000 <= to) byTime.set(r[0], r);
+  }
+  for (const c of candles) {
+    const ms = parseCandleTimeMs(c?.openTime ?? c?.time ?? 0);
+    if (!Number.isFinite(ms) || ms < from || ms > to) continue;
+    const r = [Math.round(ms / 1000), Number(c.open), Number(c.high), Number(c.low), Number(c.close)];
+    if (r.slice(1).every((x) => Number.isFinite(x) && x > 0)) byTime.set(r[0], r);
+  }
+  const rows = Array.from(byTime.values()).sort((a, b) => a[0] - b[0]);
+  if (rows.length < 2) return '';
+  const pack = (list) => JSON.stringify({
+    candles: list,
+    lines: {
+      supports: Array.isArray(srLines?.supports) ? srLines.supports.slice(0, 3) : [],
+      resistances: Array.isArray(srLines?.resistances) ? srLines.resistances.slice(0, 3) : [],
+      trigger: srLines?.trigger || null
+    },
+    openedSec: Math.round(openedMs / 1000),
+    closedSec: Math.round(closedMs / 1000),
+    srSource: srManaged ? 'SR' : 'ATR'
+  });
+  let text = pack(rows.slice(-150));
+  if (text.length > 15_000) text = pack(rows.slice(-90));
+  return text.length <= 15_000 ? text : '';
+}
+
+/**
  * เส้นที่ใช้วิเคราะห์ส่งไปวาดบนกราฟ (18 ธ.ค. 2026 ผู้ใช้สั่ง: เพราะมองไม่เห็นว่าบอทรอออก Order ตรงไหน)
  * - supports/resistances = แนวรับที่ใกล้ใต้ราคาสุด 3 เส้น / แนวต้านใกล้เหนือราคาสุด 3 เส้น
  * - trigger = ราคาที่รอเด้งเพื่อยิงไม้ (จาก Setup 2 แท่ง) และราคาที่ยกเลิก Setup
@@ -5403,7 +5442,9 @@ class AutoTradingEngine {
       spreadAtEntry: Number(closed.spreadAtEntry || 0),
       htfTrendM5: String(closed.htfTrendM5 || 'SIDEWAY'),
       slTrailCount: Number(closed.slTrailCount || 0),
-      beReached: Boolean(closed.breakEvenActivated || closed.beReached)
+      beReached: Boolean(closed.breakEvenActivated || closed.beReached),
+      // ภาพกราฟย่อให้หน้าเว็บเปิด Popup ดูย้อนหลัง (ตาราง agent_trade_orders คอลัมน์ chart_json) (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+      chartJson: buildOrderChartJson({ candles: this.runtimeCandles?.[marketId] || [], entryRows: closed.entryRows, openedMs, closedMs, srLines: closed.srLines, srManaged: closed.srManaged })
     };
 
     // หลังโดน SL ขาดทุน ให้พักคู่เงินนั้น 3 นาที (180s) ป้องกันยิงไม้ใหม่ซ้ำเข้าแท่งเดิมทันที (15 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -6841,6 +6882,9 @@ class AutoTradingEngine {
       lot,
       entryPrice,
       srManaged: Boolean(srPlan?.ok),
+      // เส้นแนวรับ/แนวต้าน ณ ตอนเข้าไม้ เก็บไว้ทำภาพกราฟย่อตอนปิดไม้ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
+      srLines: analysisSnapshot.chartLines || null,
+      entryRows: candles.slice(-30).map((c) => [Math.round(parseCandleTimeMs(c.openTime ?? c.time ?? 0) / 1000), Number(c.open), Number(c.high), Number(c.low), Number(c.close)]).filter((r) => r[0] > 0 && r.slice(1).every((x) => Number.isFinite(x) && x > 0)),
       srSupportLevel: srPlan?.ok ? srPlan.supportLevel : 0,
       srTargetLevel: srPlan?.ok ? srPlan.targetLevel : 0,
       initialStopLoss: sl,
@@ -11222,6 +11266,7 @@ module.exports = {
   computeSrStopTargets,
   findSrPivots,
   buildChartLines,
+  buildOrderChartJson,
   computeM1OrderManagerTrailingSl,
   STRATEGY_MODE_MTF_4H_1D_FOLLOW,
   MTF_4H_1D_PLAN_ID,
