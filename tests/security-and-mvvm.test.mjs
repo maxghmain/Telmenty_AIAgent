@@ -8492,7 +8492,7 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
     assert.ok(phases.includes('LOAD') && phases.includes('RUN') && phases.includes('DONE'));
     assert.equal(rep.approximate, false);
     // v2.248.0: ต้องไม่มีการพักเทรดตามกำไรรายวัน (ผู้ใช้สั่งให้เทรด 24 ชม.)
-    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['brainRest', 'chase', 'impulse', 'slCooldown']);
+    assert.deepEqual(Object.keys(rep.gateCounts).sort(), ['brainRest', 'chase', 'cloud', 'impulse', 'slCooldown']);
     assert.equal(rep.aiVetoBlocked, 0);
     const engineSrc = fs.readFileSync(path.join(ROOT, 'electron/tradingEngine.cjs'), 'utf8');
     assert.doesNotMatch(engineSrc, /evaluateDailyProfitLock|DAILY_PROFIT_LOCKED/);

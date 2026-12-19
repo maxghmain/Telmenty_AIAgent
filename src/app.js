@@ -2700,6 +2700,13 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ chaseGuard: latestTradingState?.chaseGuardEnabled === false });
       if (st) renderTradingMonitor(st);
     };
+    // กันเมฆ Ichimoku เฉพาะทอง (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นเปิด
+    const cloudOn = state.cloudGuardEnabled !== false;
+    togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs cloud-guard-btn ${cloudOn ? 'active' : ''}" data-tip="ทอง: ไม่เปิดไม้ตอนราคาอยู่ในเมฆ Ichimoku • Gold: no entry inside the cloud" style="opacity:${cloudOn ? '1' : '0.45'};">${cloudOn ? '✓' : '✕'} ☁ กันเมฆทอง</button>`);
+    togglesEl.querySelector('.cloud-guard-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ cloudGuard: latestTradingState?.cloudGuardEnabled === false });
+      if (st) renderTradingMonitor(st);
+    };
     // สวิตช์ไม้สวนที่ SL (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
     const reverseOn = state.slReverseEnabled === true;
     togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sl-reverse-btn ${reverseOn ? 'active' : ''}" data-tip="วาง Stop Order ฝั่งตรงข้ามที่จุด SL (ไม่ผ่านตัวกรอง) • Reverse order at stop loss" style="opacity:${reverseOn ? '1' : '0.45'};">${reverseOn ? '✓' : '✕'} 🔁 ไม้สวนที่ SL</button>`);

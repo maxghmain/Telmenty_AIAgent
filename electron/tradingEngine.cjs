@@ -2039,6 +2039,28 @@ function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles
   return { blocked: true, position, reason: `ข้าม ${side}: ราคาอยู่${where}ของกรอบ ${config.lookbackBars} นาที (${Math.round(position * 100)}%) รอให้${side === 'BUY' ? 'ย่อ' : 'เด้ง'}ก่อน` };
 }
 
+/**
+ * กันเมฆ Ichimoku เฉพาะทอง (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ * ราคาอยู่ในเมฆ (Kumo) = ตลาดยังไม่เลือกข้าง จึงไม่เปิดไม้ใหม่ เมฆของแท่งปัจจุบันคำนวณจากข้อมูลเมื่อ 26 แท่งก่อน
+ */
+const CLOUD_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD'], tenkan: 9, kijun: 26, senkouB: 52 });
+
+function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], config = CLOUD_GUARD_CONFIG } = {}) {
+  if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
+  const end = closedCandles.length - config.kijun;
+  if (end < config.senkouB || !(price > 0)) return { blocked: false };
+  const mid = (period) => {
+    const bars = closedCandles.slice(end - period, end);
+    return (Math.max(...bars.map((b) => Number(b.high))) + Math.min(...bars.map((b) => Number(b.low)))) / 2;
+  };
+  const spanA = (mid(config.tenkan) + mid(config.kijun)) / 2;
+  const spanB = mid(config.senkouB);
+  const top = Math.max(spanA, spanB);
+  const bottom = Math.min(spanA, spanB);
+  if (price < bottom || price > top) return { blocked: false, top, bottom };
+  return { blocked: true, top, bottom, reason: `ข้าม: ราคาอยู่ในเมฆ Ichimoku (${bottom.toFixed(2)}–${top.toFixed(2)}) รอให้หลุดเมฆก่อน` };
+}
+
 /** ตรวจสี/ทิศทางแท่งเทียน: เขียว/ฟ้า (close > open) = BUY, แดง (close < open) = SELL */
 function getCandleDirection(candle) {
   if (!candle || typeof candle !== 'object') return 'HOLD';
@@ -6055,7 +6077,8 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard } = {}) {
+    if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
     if (typeof slReverse === 'boolean') {
       this.ledger.slReverseEnabled = slReverse;
@@ -6824,6 +6847,15 @@ class AutoTradingEngine {
       if (chase.blocked) {
         this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_CHASE_GUARD';
         this.ledger.latestAnalyses[marketId].reasons.unshift(chase.reason);
+        return;
+      }
+    }
+    // 3.47) กันเมฆ Ichimoku ของทอง (เปิด/ปิดได้จากหน้าเทรด) (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+    if (this.ledger.cloudGuardEnabled !== false) {
+      const cloud = evaluateCloudGuard({ marketId, price, closedCandles: candles.slice(0, -1) });
+      if (cloud.blocked) {
+        this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_CLOUD_GUARD';
+        this.ledger.latestAnalyses[marketId].reasons.unshift(cloud.reason);
         return;
       }
     }
@@ -9481,7 +9513,7 @@ class AutoTradingEngine {
     };
     let approximate = false;
     let doneBars = 0;
-    let gateCounts = { slCooldown: 0, impulse: 0, brainRest: 0, chase: 0 };
+    let gateCounts = { slCooldown: 0, impulse: 0, brainRest: 0, chase: 0, cloud: 0 };
     // บัญชีเดียวใช้ร่วมกันทุกคู่: Free Margin และ Stop-Out ต้องนับไม้ที่เปิดค้างของคู่อื่นด้วย
     const openBook = new Map();
     const readAccount = () => {
@@ -10087,6 +10119,11 @@ class AutoTradingEngine {
             // กันไล่ราคาเหมือน Live [RULE-28]
             if (this.ledger.chaseGuardEnabled !== false && evaluateChaseGuard({ marketId: mId, side: m1Eval.signal, price: px, closedCandles: closedBars }).blocked) {
               gateCounts.chase += 1;
+              continue;
+            }
+            // กันเมฆ Ichimoku เหมือน Live ใช้ประวัติ 100 แท่งเพราะเมฆต้องการอย่างน้อย 78 แท่ง [RULE-28]
+            if (this.ledger.cloudGuardEnabled !== false && evaluateCloudGuard({ marketId: mId, price: px, closedCandles: valid.slice(Math.max(0, idx - 100), idx) }).blocked) {
+              gateCounts.cloud += 1;
               continue;
             }
             // ซิงค์ Spike Guard เฉพาะ 5 คู่ที่ไม่ใช่ BTCUSD ใน Backtest ตาม [RULE-28] (17 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -11305,6 +11342,8 @@ module.exports = {
   computeSlZoneReverseSetup,
   CHASE_GUARD_CONFIG,
   evaluateChaseGuard,
+  CLOUD_GUARD_CONFIG,
+  evaluateCloudGuard,
   evaluateSlZoneReverseSync,
   updateRecoveryLedgerOnClose,
   evaluateRecoveryBreakevenClose,
