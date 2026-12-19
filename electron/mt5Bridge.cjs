@@ -1325,6 +1325,17 @@ function findBrokerMt5TerminalPath(brokerId = 'global') {
 }
 
 /**
+ * อาร์กิวเมนต์ของตัวติดตั้ง MT5 (19 ธ.ค. 2026 ผู้ใช้สั่ง: ติดตั้งโบรก Interstellar ไม่ได้) [RULE-17]
+ * โบรกที่ใช้ตัวติดตั้งกลางของ MetaQuotes จะลงในโฟลเดอร์ "MetaTrader 5" เสมอ ทำให้ findBrokerMt5TerminalPath หาไม่เจอ
+ * จึงต้องระบุ /path: ให้เป็นโฟลเดอร์ชื่อโบรกนั้น ส่วนตัวติดตั้งของโบรกเองและ Global ใช้ Path เดิม
+ */
+function brokerInstallArgs(entry) {
+  if (entry.id === 'global' || entry.installerUrl !== GLOBAL_MT5_INSTALLER_URL) return ['/auto'];
+  const folder = `${entry.label.replace(/\s*\(.*\)\s*$/, '')} MT5`;
+  return ['/auto', `/path:"${path.win32.join(process.env.ProgramFiles || 'C:\\Program Files', folder)}"`];
+}
+
+/**
  * ดาวน์โหลดและติดตั้งตัว MT5 Official ของ Broker ที่เลือกแบบอัตโนมัติ (/auto) (16 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
  */
 async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = path.join(os.homedir(), '.telmenty', 'trading', 'installers')) {
@@ -1347,11 +1358,18 @@ async function downloadAndInstallBrokerMt5(brokerId = 'global', downloadDir = pa
       clearTimeout(timer);
     }
     // รันตัวติดตั้งแบบ /auto เพื่อติดตั้ง MT5 ของโบรกเกอร์นั้นให้เสร็จสรรพโดยไม่ต้องกด Next เอง
-    const child = spawn(installerPath, ['/auto'], { detached: true, windowsHide: true, stdio: 'ignore' });
+    // verbatim: ตัวติดตั้งต้องได้ /path:"C:\..." ตรงตัว Node ห้ามครอบเครื่องหมายคำพูดซ้ำ
+    const child = spawn(installerPath, brokerInstallArgs(entry), {
+      argv0: `"${installerPath}"`, windowsVerbatimArguments: true, detached: true, windowsHide: true, stdio: 'ignore'
+    });
+    // ไม่มี handler = error ของ spawn (เช่น ไม่ได้รับสิทธิ์) จะล้มทั้งโปรแกรม
+    let spawnError = '';
+    child.on('error', (err) => { spawnError = err?.message || 'เปิดตัวติดตั้งไม่สำเร็จ'; });
     child.unref();
     const deadline = Date.now() + 75_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 2500));
+      if (spawnError) return { ok: false, error: `ติดตั้ง ${entry.label} ไม่สำเร็จ: ${spawnError}` };
       const found = findBrokerMt5TerminalPath(brokerId);
       if (found) {
         return { ok: true, installed: true, terminalPath: found, broker: entry };
@@ -1428,6 +1446,7 @@ function listAvailableMt5Brokers() {
 module.exports = {
   BROKER_MT5_CATALOG,
   findBrokerMt5TerminalPath,
+  brokerInstallArgs,
   downloadAndInstallBrokerMt5,
   listAvailableMt5Brokers,
   GLOBAL_MT5_INSTALLER_URL,

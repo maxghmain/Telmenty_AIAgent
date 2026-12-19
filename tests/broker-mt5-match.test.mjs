@@ -90,3 +90,18 @@ test('after a slow Install the next call copies the right terminal in', async ()
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+// v2.272.0: ตัวติดตั้งกลางต้องลงโฟลเดอร์ชื่อโบรก ไม่งั้นโปรแกรมหาไม่เจอ (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+test('every broker on the shared installer gets a folder that its own lookup finds', () => {
+  const { brokerInstallArgs } = require('../electron/mt5Bridge.cjs');
+  const shared = catalog.global.installerUrl;
+  for (const entry of Object.values(catalog)) {
+    const args = brokerInstallArgs(entry);
+    assert.equal(args[0], '/auto', entry.id);
+    if (entry.id === 'global' || entry.installerUrl !== shared) { assert.equal(args.length, 1, entry.id); continue; }
+    const folder = path.win32.basename(args[1].slice('/path:"'.length, -1)).toLowerCase();
+    assert.ok(entry.folderKeywords.some((kw) => folder.includes(kw)), `${entry.id}: ${folder}`);
+    assert.notEqual(folder, 'metatrader 5');
+  }
+  assert.match(brokerInstallArgs(catalog.interstellar)[1], /Interstellar MT5"$/);
+});
