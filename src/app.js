@@ -2466,7 +2466,7 @@ function renderTradingChartNow(state) {
     positions: (state.openPositions || [])
       .filter((p) => p.marketId === selectedChartMarketId)
       .map((p) => ({ side: p.side, entry: Number(p.entryPrice), sl: Number(p.stopLoss), tp: Number(p.takeProfit) })),
-    decimals: selectedChartMarketId === 'USDJPY' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
+    decimals: selectedChartMarketId === 'USDJPY' || selectedChartMarketId === 'SOLUSD' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
     title: `${m?.name || selectedChartMarketId} • M1 (${feedLabel})`
   });
 }
@@ -2684,12 +2684,12 @@ function renderTradingMonitor(state) {
       newsBanner.innerHTML = `<div class="muted" style="font-size:11px;" title="ดึงจากปฏิทินข่าวเศรษฐกิจรายสัปดาห์ (ForexFactory) ทุก 30 นาที">🟢 <strong>ข่าวเศรษฐกิจวันนี้:</strong> ไม่มีข่าวแรง (High/Medium) ที่มีผลต่อทองคำและคู่เงินหลัก</div>`;
     }
   }
-  const allMarkets = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD'];
+  const allMarkets = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
   const enabledList = Array.isArray(state.enabledMarkets) ? state.enabledMarkets : allMarkets;
   const enabledSet = new Set(enabledList);
   const togglesEl = $('trading-market-toggles');
   if (togglesEl) {
-    togglesEl.innerHTML = `<span class="muted" style="font-size:11px; margin-right:4px;">เลือกคู่เทรด (${enabledSet.size}/6):</span>` + allMarkets.map((sym) => {
+    togglesEl.innerHTML = `<span class="muted" style="font-size:11px; margin-right:4px;">เลือกคู่เทรด (${enabledSet.size}/${allMarkets.length}):</span>` + allMarkets.map((sym) => {
       const on = enabledSet.has(sym);
       return `<button type="button" class="icon-btn btn-xs market-toggle-btn ${on ? 'active' : ''}" data-sym="${sym}" data-tip="${on ? 'คลิกเพื่อปิดการเทรด' : 'คลิกเพื่อเปิดการเทรด'} ${sym}" style="opacity:${on ? '1' : '0.45'};">${on ? '✓' : '✕'} ${sym}</button>`;
     }).join('');

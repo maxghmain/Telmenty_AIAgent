@@ -469,6 +469,8 @@ _SYMBOL_CACHE: Dict[str, str] = {}
 _SYMBOL_ALIASES: Dict[str, List[str]] = {
     "XAUUSD": ["XAUUSD", "GOLD", "XAU/USD"],
     "BTCUSD": ["BTCUSD", "BTCUSDT", "BITCOIN", "BTC/USD"],
+    "ETHUSD": ["ETHUSD", "ETHUSDT", "ETH/USD"],
+    "SOLUSD": ["SOLUSD", "SOLUSDT", "SOL/USD"],
     "USDJPY": ["USDJPY", "USD/JPY"],
     "EURUSD": ["EURUSD", "EUR/USD"],
     "GBPUSD": ["GBPUSD", "GBP/USD"],

@@ -1916,7 +1916,7 @@ test('Always-On Paper Trading Engine (XAU/USD & USD/JPY), Scoring, Probability &
   const req = createRequire(import.meta.url);
   const { TRADING_MARKETS, analyzeMarketSnapshot, AutoTradingEngine } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
 
-  assert.deepEqual(Object.keys(TRADING_MARKETS), ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD']);
+  assert.deepEqual(Object.keys(TRADING_MARKETS), ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'AUDUSD']);
 
   // สร้างแท่งเทียนขาขึ้นต่อเนื่องแบบมีจังหวะย่อ + Down Fractal (ลูกศรลง -> BUY) + ข่าว Bullish
   let bullP = 3600;
@@ -4999,7 +4999,7 @@ test('6-Pair Selection (enabledMarkets + AUDUSD) & Chromium Visual Chart Scanner
 
     // 1) All 6 markets including AUDUSD are enabled by default
     const st0 = engine.getState();
-    assert.deepEqual(st0.availableMarkets, ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD']);
+    assert.deepEqual(st0.availableMarkets, ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'AUDUSD']);
     assert.deepEqual(st0.enabledMarkets, ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD']);
 
     // 2) setEnabledMarkets persists selective pairs and allows empty array cleanly
@@ -6401,7 +6401,7 @@ test('Startup Race Guard (MT5_LOCAL & 6-Pair Preservation) & High-Confidence >=7
 
   // 1) normalizeEnabledMarkets(null/undefined) ต้อง fallback เป็นครบทั้ง 6 คู่เงินเสมอ
   const allKeys = Object.keys(TRADING_MARKETS);
-  assert.equal(allKeys.length, 6);
+  assert.equal(allKeys.length, 8);
   assert.deepEqual(normalizeEnabledMarkets([]), []);
   assert.deepEqual(normalizeEnabledMarkets(null), allKeys);
 

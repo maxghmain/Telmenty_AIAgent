@@ -3363,7 +3363,9 @@ ipcMain.handle('trading:fetchPublicQuote', async (_event, { symbol = 'XAUUSD', i
     JPYUSD: 'JPY=X',
     'JPY=X': 'JPY=X',
     AUDUSD: 'AUDUSD=X',
-    'AUDUSD=X': 'AUDUSD=X'
+    'AUDUSD=X': 'AUDUSD=X',
+    ETHUSD: 'ETH-USD',
+    SOLUSD: 'SOL-USD'
   };
   if (yahooMap[cleanSymbol]) {
     const yahooSym = yahooMap[cleanSymbol];
@@ -3700,7 +3702,7 @@ async function askAiTrailingSl({ pos, analysis }) {
     if (!apiKey) return { ok: false };
   }
 
-  const pipSize = analysis.marketId === 'XAUUSD' ? 0.1 : (analysis.marketId === 'USDJPY' ? 0.01 : (analysis.marketId === 'BTCUSD' ? 1.0 : 0.0001));
+  const pipSize = analysis.marketId === 'XAUUSD' ? 0.1 : (analysis.marketId === 'USDJPY' ? 0.01 : (analysis.marketId === 'BTCUSD' ? 1.0 : (analysis.marketId === 'ETHUSD' ? 0.1 : (analysis.marketId === 'SOLUSD' ? 0.001 : 0.0001))));
   const spreadVal = Number(analysis.brokerCap?.spread || 0);
   const prompt = [
     `คู่เงิน ${analysis.marketId} (pipSize=${pipSize}, ATR14=${analysis.atr14}, Spread=${spreadVal})`,
@@ -3812,6 +3814,8 @@ async function captureTradingChartWithChromium(marketId, candles = []) {
     EURUSD: 'OANDA:EURUSD',
     GBPUSD: 'OANDA:GBPUSD',
     BTCUSD: 'BITSTAMP:BTCUSD',
+    ETHUSD: 'BITSTAMP:ETHUSD',
+    SOLUSD: 'COINBASE:SOLUSD',
     AUDUSD: 'OANDA:AUDUSD'
   };
   const tvSym = tvSymbols[String(marketId || '').toUpperCase()] || 'OANDA:XAUUSD';

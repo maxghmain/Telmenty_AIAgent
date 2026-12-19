@@ -50,6 +50,9 @@ const PREVIEW_TTL_MS = 60_000;
 const DEFAULT_SL_SETTINGS = Object.freeze({
   XAUUSD: { trailDistance: 2, minLockProfit: 1, breakEvenPips: 10, pipSize: 0.1 },
   BTCUSD: { trailDistance: 200, minLockProfit: 100, breakEvenPips: 10, pipSize: 1 },
+  // คริปโทใหม่: ย่อจากสัดส่วนของ BTC ตามระดับราคา (19 ธ.ค. 2026)
+  ETHUSD: { trailDistance: 6, minLockProfit: 3, breakEvenPips: 3, pipSize: 0.1 },
+  SOLUSD: { trailDistance: 0.26, minLockProfit: 0.13, breakEvenPips: 13, pipSize: 0.001 },
   // ปรับจูนคู่ Forex (v2.205.0): ขยาย SL พ้น Noise M1 + Spread จริง และตั้ง Lock/BE ให้ไม่โดนไส้กวาดก่อนถึง TP (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
   USDJPY: { trailDistance: 0.22, minLockProfit: 0.10, breakEvenPips: 6, pipSize: 0.01 },
   EURUSD: { trailDistance: 0.0018, minLockProfit: 0.0008, breakEvenPips: 6, pipSize: 0.0001 },
@@ -91,6 +94,7 @@ function resolveBrokerPipSize(market = 'XAUUSD', brokerCap = null) {
   if (!(point > 0) || !Number.isFinite(digits)) return base.pipSize;
   if (m === 'XAUUSD') return Math.max(0.1, point * (digits >= 3 ? 100 : 10));
   if (m === 'BTCUSD') return Math.max(1.0, point);
+  if (m === 'ETHUSD' || m === 'SOLUSD') return Math.max(base.pipSize, point);
   if (m.endsWith('JPY')) return digits >= 3 ? roundTo(point * 10, digits) : roundTo(point, digits);
   return digits >= 5 ? roundTo(point * 10, digits) : roundTo(point, digits);
 }

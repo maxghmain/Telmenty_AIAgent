@@ -77,6 +77,24 @@ const TRADING_MARKETS = {
     pipSize: 1.0,
     riskPct: 1.0
   },
+  ETHUSD: {
+    id: 'ETHUSD',
+    name: 'Ethereum / USD (ETH/USD)',
+    yahooSymbol: 'ETH-USD',
+    newsQuery: 'Ethereum ETHUSD crypto ETF',
+    decimals: 2,
+    pipSize: 0.1,
+    riskPct: 1.0
+  },
+  SOLUSD: {
+    id: 'SOLUSD',
+    name: 'Solana / USD (SOL/USD)',
+    yahooSymbol: 'SOL-USD',
+    newsQuery: 'Solana SOLUSD crypto',
+    decimals: 3,
+    pipSize: 0.001,
+    riskPct: 1.0
+  },
   AUDUSD: {
     id: 'AUDUSD',
     name: 'AUD / USD',
@@ -446,6 +464,8 @@ function scoreNewsHeadlines(headlines = []) {
  * กรอบเวลาหลักที่ระบบใช้: M1 (1 นาที) สำหรับ Scalping Pullback + Imbalance (3 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
 const M1_TIMEFRAME = 'M1';
+// คริปโท: 1 lot = 1 เหรียญ เทรดได้เสาร์อาทิตย์
+const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 
 /**
@@ -490,7 +510,7 @@ function computeRequiredMarginUsd(marketId = 'XAUUSD', lot = 0.01, entryPrice = 
     notional = safeLot * 100_000;
   } else if (marketId === 'EURUSD' || marketId === 'GBPUSD' || marketId === 'AUDUSD') {
     notional = safeLot * 100_000 * px;
-  } else if (marketId === 'BTCUSD') {
+  } else if (CRYPTO_MARKETS.includes(marketId)) {
     notional = safeLot * 1 * px;
   } else if (marketId === 'XAUUSD') {
     notional = safeLot * 100 * px;
@@ -505,6 +525,8 @@ function computeRequiredMarginUsd(marketId = 'XAUUSD', lot = 0.01, entryPrice = 
 const PER_TRADE_MAX_RISK_PCT = {
   XAUUSD: 1.25,
   BTCUSD: 1.50,
+  ETHUSD: 1.50,
+  SOLUSD: 1.50,
   USDJPY: 1.00,
   GBPUSD: 1.25,
   EURUSD: 1.25,
@@ -517,7 +539,7 @@ function getValuePerLotPerPoint(marketId, refPrice = 0) {
     return (Number.isFinite(px) && px > 20) ? (100_000 / px) : 650;
   }
   if (marketId === 'EURUSD' || marketId === 'GBPUSD' || marketId === 'AUDUSD') return 100_000;
-  if (marketId === 'BTCUSD') return 1;
+  if (CRYPTO_MARKETS.includes(marketId)) return 1;
   return 100;
 }
 
@@ -1352,6 +1374,8 @@ function computePendingOrderSetup({ signal, price, atr14 = 0, stopLoss, takeProf
 const PAIR_DIRECTION_MIN_SL_FLOOR = {
   XAUUSD: { BUY: 6.90, SELL: 6.40 },
   BTCUSD: { BUY: 225.0, SELL: 215.0 },
+  ETHUSD: { BUY: 7.5, SELL: 7.2 },
+  SOLUSD: { BUY: 0.29, SELL: 0.27 },
   EURUSD: { BUY: 0.00180, SELL: 0.00190 },
   GBPUSD: { BUY: 0.00210, SELL: 0.00190 },
   USDJPY: { BUY: 0.250, SELL: 0.240 },
@@ -2013,6 +2037,8 @@ const MTF_4H_1D_PLAN_ID = 'MTF_4H_1D_FOLLOW';
 const MTF_AVG_STATS_TPSL = {
   XAUUSD: { slDist: 5.27,    tpDist: 10.83 },
   BTCUSD: { slDist: 138.48,  tpDist: 276.31 },
+  ETHUSD: { slDist: 4.6, tpDist: 9.2 },
+  SOLUSD: { slDist: 0.18, tpDist: 0.36 },
   USDJPY: { slDist: 0.215,   tpDist: 0.412 },
   EURUSD: { slDist: 0.00152, tpDist: 0.00284 },
   GBPUSD: { slDist: 0.00180, tpDist: 0.00332 },
@@ -2024,7 +2050,7 @@ const MTF_AVG_STATS_TPSL = {
  * ดูกรอบ High-Low ของแท่ง M1 ที่ปิดแล้ว 30 แท่งล่าสุด: ห้าม Buy ใน 30% บนสุด และห้าม Sell ใน 30% ล่างสุด
  */
 // ใช้กันยอดก้นและกันเมฆกับทุกคู่ (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
-const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD'], lookbackBars: 30, edge: 0.7 });
+const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'], lookbackBars: 30, edge: 0.7 });
 
 function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles = [], config = CHASE_GUARD_CONFIG } = {}) {
   if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
@@ -2044,7 +2070,7 @@ function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles
  * กันเมฆ Ichimoku ทุกคู่ (เริ่มจากทอง) (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
  * ราคาอยู่ในเมฆ (Kumo) = ตลาดยังไม่เลือกข้าง จึงไม่เปิดไม้ใหม่ เมฆของแท่งปัจจุบันคำนวณจากข้อมูลเมื่อ 26 แท่งก่อน
  */
-const CLOUD_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD'], tenkan: 9, kijun: 26, senkouB: 52 });
+const CLOUD_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'], tenkan: 9, kijun: 26, senkouB: 52 });
 
 function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], config = CLOUD_GUARD_CONFIG } = {}) {
   if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
@@ -2066,7 +2092,7 @@ function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], conf
  * spread สำรองของ Backtest เมื่อไม่มีค่าสดจาก MT5 (หน่วยราคา) เฉลี่ยจากไม้จริงตั้งแต่ 15 ธ.ค. 2026 (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
  * ค่าเดิมคิดจาก pip ทำให้ BTC เหลือ 1.2 และทอง 0.12 ผลย้อนหลังจึงดีเกินจริง
  */
-const BACKTEST_SPREAD = Object.freeze({ XAUUSD: 0.23, BTCUSD: 9.1, USDJPY: 0.0124, EURUSD: 0.00008, GBPUSD: 0.0001, AUDUSD: 0.00009 });
+const BACKTEST_SPREAD = Object.freeze({ XAUUSD: 0.23, BTCUSD: 9.1, USDJPY: 0.0124, EURUSD: 0.00008, GBPUSD: 0.0001, AUDUSD: 0.00009, ETHUSD: 0.3, SOLUSD: 0.012 });
 
 /**
  * ราคาที่ไม้จะได้จริง: BUY ได้ Ask, SELL ได้ Bid ใช้คิด SL/TP ให้ตรงกับ Backtest (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
@@ -2077,6 +2103,33 @@ function resolveEntryFillPrice(side, price, brokerCap = null) {
   if (side !== 'BUY' || !(bid > 0)) return bid;
   const ask = Number(brokerCap?.ask || 0);
   return ask >= bid ? ask : bid + Math.max(0, Number(brokerCap?.spread || 0));
+}
+
+/**
+ * ด่านต้นทุน spread ของเหรียญที่เพิ่มใหม่ (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ * spread ของโบรกต้องไม่เกิน 11% ของช่วงแกว่ง M5 (ค่ากลางจากแท่ง M1 ล่าสุด) ข้อมูลไม่พอถือว่าไม่ผ่าน
+ */
+const SPREAD_GATE_CONFIG = Object.freeze({ markets: ['ETHUSD', 'SOLUSD'], maxRatio: 0.11, minBars: 12, maxBars: 60 });
+
+function evaluateSpreadCost({ marketId = '', spread = 0, closedCandles = [], config = SPREAD_GATE_CONFIG } = {}) {
+  if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
+  // จัดกลุ่มตามเวลาจริงช่วง 5 นาที (ใช้ได้ทั้งแท่ง M1 และ M5) ไม่มีเวลาให้นับทีละ 5 แท่ง
+  const buckets = new Map();
+  closedCandles.forEach((bar, i) => {
+    const ms = parseCandleTimeMs(bar.openTime ?? bar.time ?? 0);
+    const key = ms > 0 ? Math.floor(ms / 300_000) : Math.floor(i / 5);
+    const box = buckets.get(key) || { high: -Infinity, low: Infinity };
+    box.high = Math.max(box.high, Number(bar.high));
+    box.low = Math.min(box.low, Number(bar.low));
+    buckets.set(key, box);
+  });
+  const ranges = [...buckets.values()].slice(-config.maxBars).map((x) => x.high - x.low);
+  if (!(spread > 0) || ranges.length < config.minBars) return { blocked: true, reason: 'ข้าม: ยังไม่มีข้อมูลพอเทียบ spread กับช่วงแกว่ง' };
+  ranges.sort((a, b) => a - b);
+  const median = ranges[Math.floor(ranges.length / 2)];
+  const ratio = median > 0 ? spread / median : Infinity;
+  if (ratio <= config.maxRatio) return { blocked: false, ratio };
+  return { blocked: true, ratio, reason: `ข้าม: spread กินช่วงแกว่ง ${Math.round(ratio * 100)}% (เกิน ${Math.round(config.maxRatio * 100)}%)` };
 }
 
 /** ตรวจสี/ทิศทางแท่งเทียน: เขียว/ฟ้า (close > open) = BUY, แดง (close < open) = SELL */
@@ -4226,9 +4279,11 @@ function analyzeMarketSnapshot(marketId, candles = [], headlines = [], livePrice
   const brokerMinDist = Math.max(0, Number(brokerCap?.minStopDist || 0));
   const isGold = spec.id === 'XAUUSD';
   const isJpy = spec.id === 'USDJPY';
-  const isBtc = spec.id === 'BTCUSD';
-  const btcAdaptiveMin = Math.max(25, Number((atr14 * 0.65).toFixed(spec.decimals)));
-  const btcAdaptiveMax = Math.max(60, Number((atr14 * 1.25).toFixed(spec.decimals)));
+  const isBtc = CRYPTO_MARKETS.includes(spec.id);
+  // ระยะขั้นต่ำ/สูงสุดของคริปโทย่อตามระดับราคา (19 ธ.ค. 2026)
+  const [cryptoMin, cryptoMax] = { BTCUSD: [25, 60], ETHUSD: [0.75, 1.8], SOLUSD: [0.0325, 0.078] }[spec.id] || [0, 0];
+  const btcAdaptiveMin = Math.max(cryptoMin, Number((atr14 * 0.65).toFixed(spec.decimals)));
+  const btcAdaptiveMax = Math.max(cryptoMax, Number((atr14 * 1.25).toFixed(spec.decimals)));
   const goldAdaptiveMax = Math.max(2.5, Number((atr14 * 0.65).toFixed(spec.decimals)));
   const goldAdaptiveMin = Math.min(goldAdaptiveMax, Math.max(1.2, Number((atr14 * 0.50).toFixed(spec.decimals))));
   const minStop = Math.max(isGold ? goldAdaptiveMin : (isJpy ? 0.05 : (isBtc ? btcAdaptiveMin : 0.0005)), brokerMinDist);
@@ -4592,7 +4647,9 @@ const MARKET_NEWS_CURRENCIES = {
   GBPUSD: ['GBP', 'USD'],
   USDJPY: ['USD', 'JPY'],
   AUDUSD: ['AUD', 'USD'],
-  BTCUSD: ['USD']
+  BTCUSD: ['USD'],
+  ETHUSD: ['USD'],
+  SOLUSD: ['USD']
 };
 
 /**
@@ -6210,7 +6267,7 @@ class AutoTradingEngine {
 
   /** ปิดเมื่อย่อจากยอด: ทองกับ BTC ปิดเป็นค่าเริ่มต้นเพราะตัดไม้ชนะเร็วเกินไป คู่อื่นใช้ตามเดิม (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
   isPeakRetraceOn(marketId) {
-    return !['XAUUSD', 'BTCUSD'].includes(String(marketId || '').toUpperCase()) || this.ledger?.peakRetraceEnabled === true;
+    return !['XAUUSD', ...CRYPTO_MARKETS].includes(String(marketId || '').toUpperCase()) || this.ledger?.peakRetraceEnabled === true;
   }
 
   async cancelStaleStopOrdersForMarket(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null) {
@@ -6870,6 +6927,13 @@ class AutoTradingEngine {
     if (htfTrend?.hasHtfData && htfTrend.allowedSide !== m1Eval.signal) {
       this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_HTF_TREND_FILTER';
       this.ledger.latestAnalyses[marketId].reasons.unshift(`ข้าม ${m1Eval.signal} เพื่อกันโดนลาก SL: ${htfTrend.reason}`);
+      return;
+    }
+    // 3.43) ต้นทุน spread ของ ETH/SOL เทียบกับช่วงแกว่ง (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const spreadCost = evaluateSpreadCost({ marketId, spread: Number(brokerCap?.spread || 0), closedCandles: candles.slice(0, -1) });
+    if (spreadCost.blocked) {
+      this.ledger.latestAnalyses[marketId].zoneStatus = 'M1_SPREAD_COST';
+      this.ledger.latestAnalyses[marketId].reasons.unshift(spreadCost.reason);
       return;
     }
     // 3.45) กันไล่ราคา (เปิด/ปิดได้จากหน้าเทรด) แท่งสุดท้ายยังไม่ปิดจึงไม่นับ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -10147,6 +10211,11 @@ class AutoTradingEngine {
               mHtfFiltered += 1;
               continue;
             }
+            // ด่านต้นทุน spread เหมือน Live [RULE-28]
+            if (evaluateSpreadCost({ marketId: mId, spread: Number(curCap.ask) - Number(curCap.bid), closedCandles: valid.slice(Math.max(0, idx - 300), idx) }).blocked) {
+              gateCounts.spread = (gateCounts.spread || 0) + 1;
+              continue;
+            }
             // กันไล่ราคาเหมือน Live [RULE-28]
             if (this.ledger.chaseGuardEnabled !== false && evaluateChaseGuard({ marketId: mId, side: m1Eval.signal, price: px, closedCandles: closedBars }).blocked) {
               gateCounts.chase += 1;
@@ -11201,7 +11270,7 @@ AutoTradingEngine.prototype.resumeOrdersAfterRestart = async function resumeOrde
  */
 function getHardTpMultiplier(marketId = 'XAUUSD') {
   const m = String(marketId || '').toUpperCase();
-  if (m === 'XAUUSD' || m === 'BTCUSD') return 3.0;
+  if (m === 'XAUUSD' || CRYPTO_MARKETS.includes(m)) return 3.0;
   return 2.1;
 }
 
@@ -11374,6 +11443,7 @@ module.exports = {
   CHASE_GUARD_CONFIG,
   evaluateChaseGuard,
   CLOUD_GUARD_CONFIG,
+  evaluateSpreadCost,
   resolveEntryFillPrice,
   BACKTEST_SPREAD,
   evaluateCloudGuard,

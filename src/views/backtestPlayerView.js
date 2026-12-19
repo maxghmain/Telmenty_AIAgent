@@ -17,7 +17,9 @@ const MARKET_DECIMALS = {
   USDJPY: 3,
   EURUSD: 5,
   GBPUSD: 5,
-  AUDUSD: 5
+  AUDUSD: 5,
+  ETHUSD: 2,
+  SOLUSD: 3
 };
 
 function esc(v) {
