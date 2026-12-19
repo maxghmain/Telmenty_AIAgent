@@ -32,7 +32,7 @@ const CPU_FULL_MANUAL_PCT = 95;
 /** magic ของ Order ที่บอทส่ง (ตรงกับ mt5Bridge.py) ใช้แยกไม้ที่วางรอของบอทออกจากของที่ User ตั้งเอง */
 const BOT_MAGIC = 20261130;
 
-// สวิตช์ที่เว็บสั่งได้ ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+// สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
 const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse'];
 
 function normalizeMaxLot(value) {
@@ -323,6 +323,8 @@ function createHubTrader({
     return Number(rec?.expiresAt) > 0 && now() >= Number(rec.expiresAt);
   }
 
+  let hubOptions = null;
+
   function engineFor(id) {
     const s = slot(id);
     if (!s.engine) {
@@ -358,9 +360,6 @@ function createHubTrader({
       botRunning: Boolean(st.isRunning),
       markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
       lotCap: normalizeMaxLot(rec?.maxLot),
-      // สวิตช์ตัวกันของ User คนนี้ ให้เว็บแสดงแยกจากคู่เงิน (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-      ...(s.engine ? { options: Object.fromEntries(HUB_OPTIONS.map((key) => [key, st[`${key}Enabled`] === true])) } : {}),
-      ...(res?.ok ? { real: res.tradeMode === 2 } : {}),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
       note: res?.ok ? '' : String(res?.error || 'ติดต่อ MT5 ไม่ได้'),
@@ -500,10 +499,8 @@ function createHubTrader({
         const minLot = Math.min(cap, normalizeMaxLot(prefs.minLot));
         await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot });
         if (Array.isArray(prefs.markets) && prefs.markets.length) await eng.setEnabledMarkets(prefs.markets.map(String));
-        for (const key of HUB_OPTIONS) {
-          if (typeof prefs.options?.[key] === 'boolean') await eng.setStrategyConfig({ [key]: prefs.options[key] });
-        }
       }
+      await applyOptions(eng);
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
       // เปิดครั้งแรกบนเครื่อง Server อาจใช้หลายนาที (MT5 compile ไฟล์ตัวเอง) รอได้ถึง 6 นาที ส่วนรหัสผิดซ้ำ 3 ครั้งให้จบเลย
@@ -625,10 +622,6 @@ function createHubTrader({
         await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, Number(p.maxLot)), lotSize: minLot });
         return;
       }
-      case 'SET_OPTION':
-        if (!HUB_OPTIONS.includes(p.name) || typeof p.on !== 'boolean') throw new Error('ตัวตั้งค่าไม่ถูกต้อง');
-        await eng.setStrategyConfig({ [p.name]: p.on });
-        return;
       case 'SET_SL': {
         const auth = await getMt5Auth(profileIdForSession(id));
         const res = await bridge.setSl(Number(p.ticket), Number(p.price), auth);
@@ -665,7 +658,16 @@ function createHubTrader({
     await save();
   }
 
+  /** ปรับ Engine ของ User ให้ตรงกับค่ากลางของ Admin เฉพาะตัวที่ต่าง (19 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  async function applyOptions(eng) {
+    if (!hubOptions || !eng.initialized) return;
+    const st = eng.getState();
+    const changed = HUB_OPTIONS.filter((key) => typeof hubOptions[key] === 'boolean' && (st[`${key}Enabled`] === true) !== hubOptions[key]);
+    if (changed.length) await eng.setStrategyConfig(Object.fromEntries(changed.map((key) => [key, hubOptions[key]])));
+  }
+
   function applyRemote(data) {
+    if (data.options && typeof data.options === 'object') hubOptions = data.options;
     for (const remote of data.sessions || []) {
       let id;
       try { profileIdForSession(remote.id); id = remote.id; } catch { continue; }
@@ -698,6 +700,7 @@ function createHubTrader({
         // โปรแกรมเพิ่งเปิดใหม่: สร้าง Engine กลับมา บอทจะทำต่อเองถ้า User เปิดค้างไว้
         const eng = engineFor(id);
         if (!eng.initialized) eng.ensureInitialized().catch((err) => logError('hubTrader:resume', err, { sessionId: id }));
+        applyOptions(eng).catch((err) => logError('hubTrader:options', err, { sessionId: id }));
         if (now() - s.snapshotAt >= SNAPSHOT_MS) {
           s.busy = true;
           enqueue(id, async () => {
