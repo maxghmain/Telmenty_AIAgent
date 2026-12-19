@@ -324,6 +324,7 @@ function createHubTrader({
   }
 
   let hubOptions = null;
+  let hubBlocked = null;
 
   function engineFor(id) {
     const s = slot(id);
@@ -660,14 +661,17 @@ function createHubTrader({
 
   /** ปรับ Engine ของ User ให้ตรงกับค่ากลางของ Admin เฉพาะตัวที่ต่าง (19 ธ.ค. 2026 ผู้ใช้สั่ง) */
   async function applyOptions(eng) {
-    if (!hubOptions || !eng.initialized) return;
+    if (!eng.initialized) return;
     const st = eng.getState();
+    if (hubBlocked && [...hubBlocked].sort().join() !== [...(st.blockedMarkets || [])].sort().join()) await eng.setBlockedMarkets(hubBlocked);
+    if (!hubOptions) return;
     const changed = HUB_OPTIONS.filter((key) => typeof hubOptions[key] === 'boolean' && (st[`${key}Enabled`] === true) !== hubOptions[key]);
     if (changed.length) await eng.setStrategyConfig(Object.fromEntries(changed.map((key) => [key, hubOptions[key]])));
   }
 
   function applyRemote(data) {
     if (data.options && typeof data.options === 'object') hubOptions = data.options;
+    if (Array.isArray(data.blockedMarkets)) hubBlocked = data.blockedMarkets.map(String);
     for (const remote of data.sessions || []) {
       let id;
       try { profileIdForSession(remote.id); id = remote.id; } catch { continue; }

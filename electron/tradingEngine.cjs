@@ -5310,6 +5310,7 @@ class AutoTradingEngine {
         ...this.ledger,
         openPositions: this.getDisplayOpenPositions(),
         enabledMarkets: normalizeEnabledMarkets(this.ledger.enabledMarkets),
+        blockedMarkets: this.ledger.blockedMarkets || [],
         availableMarkets: Object.keys(TRADING_MARKETS),
         latestAnalyses: hydratedAnalyses,
         liveView: this.liveViewStatus || null,
@@ -6170,6 +6171,31 @@ class AutoTradingEngine {
   /**
    * เปิด/ปิดคู่เงินที่ต้องการให้ AI Agent สแกนและออกออเดอร์ (5 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
+  /** คู่เงินที่เปิดไม้ใหม่ได้จริง = ที่ผู้ใช้เลือก ลบคู่ที่ Admin ปิด (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  tradableMarkets() {
+    const blocked = new Set(this.ledger.blockedMarkets || []);
+    return normalizeEnabledMarkets(this.ledger.enabledMarkets).filter((m) => !blocked.has(m));
+  }
+
+  /** Admin ปิดคู่เงินของ Hub: ไม่แก้รายการที่ผู้ใช้เลือกไว้ เปิดคืนแล้วกลับมาเทรดเอง ไม้ที่เปิดอยู่ยังดูแลต่อ */
+  async setBlockedMarkets(markets = []) {
+    const clean = (Array.isArray(markets) ? markets : []).map((m) => String(m).toUpperCase()).filter((m) => TRADING_MARKETS[m]);
+    const before = this.tradableMarkets();
+    this.ledger.blockedMarkets = clean;
+    const after = new Set(this.tradableMarkets());
+    const turnedOff = before.filter((m) => !after.has(m));
+    if (turnedOff.length > 0 && this.ledger.executionMode === 'MT5_LOCAL') {
+      const auth = (await this.getMt5Auth().catch(() => ({}))) || {};
+      const snap = await getMt5Positions(auth).catch(() => null);
+      if (snap?.ok) {
+        for (const m of turnedOff) await this.cancelStaleStopOrdersForMarket(m, 0, auth, snap.pendingOrders || []);
+      }
+    }
+    await this.saveLedger();
+    this.onStateUpdate(this.getState());
+    return this.getState();
+  }
+
   async setEnabledMarkets(markets = []) {
     const clean = normalizeEnabledMarkets(markets);
     const turnedOff = normalizeEnabledMarkets(this.ledger.enabledMarkets).filter((m) => !clean.includes(m));
@@ -7041,7 +7067,7 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     // ผู้ใช้อาจเพิ่งกดปิดคู่นี้ระหว่างรอบสแกน: เช็คค่าล่าสุดอีกครั้งก่อนส่ง Order
-    if (!normalizeEnabledMarkets(this.ledger.enabledMarkets).includes(marketId)) return;
+    if (!this.tradableMarkets().includes(marketId)) return;
     if (isMt5) {
       const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
@@ -7903,7 +7929,7 @@ class AutoTradingEngine {
         return this.getState();
       };
       try {
-        const enabled = new Set(normalizeEnabledMarkets(this.ledger.enabledMarkets));
+        const enabled = new Set(this.tradableMarkets());
         for (const p of (this.ledger.openPositions || [])) enabled.add(p.marketId);
         const symbols = Object.keys(TRADING_MARKETS).filter((m) => enabled.has(m));
         const feeds = {};
@@ -8010,7 +8036,7 @@ class AutoTradingEngine {
       let mt5PositionsSynced = false;
       let mt5Auth = null;
       let mt5BatchMarkets = null;
-      const enabledMarketsList = normalizeEnabledMarkets(this.ledger.enabledMarkets);
+      const enabledMarketsList = this.tradableMarkets();
       const enabledMarketsSet = new Set(enabledMarketsList);
       const exposureMarkets = new Set([
         ...enabledMarketsList,
@@ -9643,7 +9669,7 @@ class AutoTradingEngine {
     // ทดสอบเฉพาะคู่เงินที่เปิดเทรดจริงอยู่ (ledger.enabledMarkets) ให้ผลตรงกับพอร์ตจริง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
     const targetMarkets = marketId && marketId !== 'ALL' && TRADING_MARKETS[marketId]
       ? [marketId]
-      : normalizeEnabledMarkets(this.ledger.enabledMarkets);
+      : this.tradableMarkets();
     if (targetMarkets.length === 0) {
       return { ok: false, error: 'ยังไม่ได้เปิดคู่เงินสำหรับเทรด กรุณาเปิดอย่างน้อย 1 คู่ก่อนทดสอบย้อนหลัง / No trading pair is enabled.' };
     }
