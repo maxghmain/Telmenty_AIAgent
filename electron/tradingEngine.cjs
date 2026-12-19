@@ -6095,7 +6095,8 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace } = {}) {
+    if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
@@ -6205,6 +6206,11 @@ class AutoTradingEngine {
   /** SL/TP ทองตามแนวรับต้านใช้เมื่อผู้ใช้กดเปิดเท่านั้น ค่าเริ่มต้นใช้ SL แบบเดิมเพราะพลาดแล้วเสียเบากว่า (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
   isSrStopOn(marketId) {
     return this.ledger?.srStopEnabled === true && isSrStopMarket(marketId);
+  }
+
+  /** ปิดเมื่อย่อจากยอด: ทองกับ BTC ปิดเป็นค่าเริ่มต้นเพราะตัดไม้ชนะเร็วเกินไป คู่อื่นใช้ตามเดิม (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  isPeakRetraceOn(marketId) {
+    return !['XAUUSD', 'BTCUSD'].includes(String(marketId || '').toUpperCase()) || this.ledger?.peakRetraceEnabled === true;
   }
 
   async cancelStaleStopOrdersForMarket(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null) {
@@ -6569,7 +6575,7 @@ class AutoTradingEngine {
       const hitUsdPeakRetrace = peakPnlUsd >= 6.0
         && curFavPnlUsd > 0
         && curFavPnlUsd <= peakPnlUsd * 0.60;
-      if (!pos.srManaged && (hitDistPeakRetrace || hitUsdPeakRetrace)) {
+      if (!pos.srManaged && this.isPeakRetraceOn(marketId) && (hitDistPeakRetrace || hitUsdPeakRetrace)) {
         let peakClosedOk = true;
         if (isMt5 && pos.mt5Ticket) {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -9882,7 +9888,7 @@ class AutoTradingEngine {
             const btUsdPeakHit = btPeakPnlUsd >= 6.0
               && btCurFavPnlUsd > 0
               && btCurFavPnlUsd <= (btPeakPnlUsd * 0.60);
-            const btPeakRetraceHit = !openPos.srManaged && (btDistPeakHit || btUsdPeakHit);
+            const btPeakRetraceHit = !openPos.srManaged && this.isPeakRetraceOn(mId) && (btDistPeakHit || btUsdPeakHit);
             if (btHardTpHit || btProfitProtectHit || btPeakRetraceHit) {
               // จำลอง Realistic Slippage (12%-48% ของ Spread จริง) เพื่อให้ยอดกำไร/ขาดทุนสะท้อนตลาดจริงไม่เป็นเลขกลมเป๊ะ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
               const btSlip = calcBacktestSlippage(btSpread, idx + closedTrades.length);
