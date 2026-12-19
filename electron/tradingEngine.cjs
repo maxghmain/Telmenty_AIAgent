@@ -2052,8 +2052,53 @@ const MTF_AVG_STATS_TPSL = {
 // ใช้กันยอดก้นและกันเมฆกับทุกคู่ (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
 const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'], lookbackBars: 30, edge: 0.7 });
 
+/**
+ * ห้าม Buy บนยอดเมื่อยอดเขาต่ำลง และห้าม Sell ก้นเมื่อปลายเขาสูงขึ้น (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
+ * ยอด/ปลายเขา = แท่งที่ High/Low สุดกว่า 2 แท่งทั้งสองข้าง ใช้สวิตช์เดียวกับตัวกันไล่ราคา
+ */
+const PEAK_STRUCTURE_CONFIG = { lookbackBars: 60, wing: 2, pivots: 2, edge: 0.3 };
+
+function findPivots(bars, field, wing) {
+  const better = field === 'high' ? (a, b) => a > b : (a, b) => a < b;
+  const out = [];
+  for (let i = wing; i < bars.length - wing; i += 1) {
+    const value = Number(bars[i][field]);
+    let isPivot = true;
+    for (let k = 1; k <= wing && isPivot; k += 1) {
+      isPivot = better(value, Number(bars[i - k][field])) && !better(Number(bars[i + k][field]), value);
+    }
+    if (isPivot) out.push({ index: i, price: value });
+  }
+  return out;
+}
+
+function evaluatePeakStructureGuard({ side = '', price = 0, closedCandles = [], config = PEAK_STRUCTURE_CONFIG } = {}) {
+  const bars = closedCandles.slice(-config.lookbackBars);
+  if (!(price > 0) || (side !== 'BUY' && side !== 'SELL')) return { blocked: false };
+  const buy = side === 'BUY';
+  const found = findPivots(bars, buy ? 'high' : 'low', config.wing).slice(-config.pivots);
+  if (found.length < config.pivots) return { blocked: false };
+  const trending = found.every((p, i) => i === 0 || (buy ? p.price < found[i - 1].price : p.price > found[i - 1].price));
+  if (!trending) return { blocked: false };
+  // วัดตำแหน่งราคาในช่วงแกว่งล่าสุด: จากยอด/ปลายเขาล่าสุดถึงอีกฝั่งหนึ่งนับตั้งแต่จุดนั้น
+  const last = found[found.length - 1];
+  const after = bars.slice(last.index);
+  const far = buy ? Math.min(...after.map((b) => Number(b.low)), price) : Math.max(...after.map((b) => Number(b.high)), price);
+  const span = Math.abs(last.price - far);
+  if (!(span > 0)) return { blocked: false };
+  const position = buy ? (price - far) / span : (far - price) / span;
+  if (position <= config.edge) return { blocked: false, position };
+  return {
+    blocked: true,
+    position,
+    reason: buy ? 'ข้าม BUY: ยอดเขาต่ำลงเรื่อยๆ และราคาเด้งขึ้นมาใกล้ยอด' : 'ข้าม SELL: ปลายเขาสูงขึ้นเรื่อยๆ และราคาย่อลงมาใกล้ก้น'
+  };
+}
+
 function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles = [], config = CHASE_GUARD_CONFIG } = {}) {
   if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
+  const structure = evaluatePeakStructureGuard({ side, price, closedCandles });
+  if (structure.blocked) return structure;
   const bars = closedCandles.slice(-config.lookbackBars);
   if (bars.length < config.lookbackBars || !(price > 0)) return { blocked: false };
   const high = Math.max(...bars.map((b) => Number(b.high)));
@@ -11441,6 +11486,7 @@ module.exports = {
   SL_RECOVERY_CONFIG,
   computeSlZoneReverseSetup,
   CHASE_GUARD_CONFIG,
+  evaluatePeakStructureGuard,
   evaluateChaseGuard,
   CLOUD_GUARD_CONFIG,
   evaluateSpreadCost,

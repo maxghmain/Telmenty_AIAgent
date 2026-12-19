@@ -32,6 +32,9 @@ const CPU_FULL_MANUAL_PCT = 95;
 /** magic ของ Order ที่บอทส่ง (ตรงกับ mt5Bridge.py) ใช้แยกไม้ที่วางรอของบอทออกจากของที่ User ตั้งเอง */
 const BOT_MAGIC = 20261130;
 
+// สวิตช์ที่เว็บสั่งได้ ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse'];
+
 function normalizeMaxLot(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0.01 ? Math.min(100, Math.round(n * 100) / 100) : 0.01;
@@ -355,6 +358,8 @@ function createHubTrader({
       botRunning: Boolean(st.isRunning),
       markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
       lotCap: normalizeMaxLot(rec?.maxLot),
+      // สวิตช์ตัวกันของ User คนนี้ ให้เว็บแสดงแยกจากคู่เงิน (19 ธ.ค. 2026 ผู้ใช้สั่ง)
+      ...(s.engine ? { options: Object.fromEntries(HUB_OPTIONS.map((key) => [key, st[`${key}Enabled`] === true])) } : {}),
       ...(res?.ok ? { real: res.tradeMode === 2 } : {}),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
@@ -495,6 +500,9 @@ function createHubTrader({
         const minLot = Math.min(cap, normalizeMaxLot(prefs.minLot));
         await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot });
         if (Array.isArray(prefs.markets) && prefs.markets.length) await eng.setEnabledMarkets(prefs.markets.map(String));
+        for (const key of HUB_OPTIONS) {
+          if (typeof prefs.options?.[key] === 'boolean') await eng.setStrategyConfig({ [key]: prefs.options[key] });
+        }
       }
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
@@ -617,6 +625,10 @@ function createHubTrader({
         await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, Number(p.maxLot)), lotSize: minLot });
         return;
       }
+      case 'SET_OPTION':
+        if (!HUB_OPTIONS.includes(p.name) || typeof p.on !== 'boolean') throw new Error('ตัวตั้งค่าไม่ถูกต้อง');
+        await eng.setStrategyConfig({ [p.name]: p.on });
+        return;
       case 'SET_SL': {
         const auth = await getMt5Auth(profileIdForSession(id));
         const res = await bridge.setSl(Number(p.ticket), Number(p.price), auth);
