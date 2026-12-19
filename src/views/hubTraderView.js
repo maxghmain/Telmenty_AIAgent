@@ -188,6 +188,47 @@
     render();
   });
 
+  // Auto your trade: Server รัน EA ของ User อยู่หน้าเดียวกัน แต่เปิดปิดแยกจาก Hub (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-20]
+  if (api.eaTraderGetState) {
+    box.appendChild(make('div', 'hub-sub', '🧩 Auto your trade — รัน EA ของ User / Run users\' own EAs'));
+    const eaToggle = make('button', 'hub-toggle');
+    eaToggle.type = 'button';
+    const eaStatus = make('div', 'hub-status');
+    const eaList = make('div', 'hub-list');
+    box.append(eaToggle, eaStatus, eaList);
+    let ea = null;
+    const renderEa = () => {
+      if (!ea) return;
+      eaToggle.textContent = ea.enabled ? '⏹ ปิด Server EA / Turn off' : '▶ เปิด Server EA / Turn on';
+      eaToggle.classList.toggle('hub-toggle-on', ea.enabled);
+      if (!ea.enabled) eaStatus.textContent = '⚪ ปิดอยู่ / Off';
+      else if (!ea.lastSync.at) eaStatus.textContent = '🟡 กำลังเชื่อมต่อเว็บ... / Connecting...';
+      else if (!ea.lastSync.ok) eaStatus.textContent = `🔴 ติดต่อเว็บไม่ได้ / Web unreachable: ${ea.lastSync.error}`;
+      else eaStatus.textContent = ea.inspecting ? '🔎 กำลังอ่าน Input ของ EA / Reading EA inputs' : '🟢 เปิดรับอยู่ / Open';
+      eaList.replaceChildren();
+      if (!ea.sessions.length) eaList.appendChild(make('div', 'hub-empty', 'ยังไม่มี EA ที่รันอยู่ / No running EA'));
+      for (const s of ea.sessions) {
+        const row = make('div', 'hub-row');
+        row.appendChild(make('span', '', s.status === 'RUNNING' ? '🟢' : s.status === 'FAILED' ? '🔴' : '🟡'));
+        row.appendChild(make('span', 'hub-row-main', `${s.id.slice(0, 8)} • ${s.status}${s.error ? ` • ${s.error}` : ''}`));
+        eaList.appendChild(row);
+      }
+    };
+    const refreshEa = async () => { ea = await api.eaTraderGetState().catch(() => ea); renderEa(); };
+    eaToggle.addEventListener('click', async () => {
+      eaToggle.disabled = true;
+      say('');
+      const res = await api.eaTraderSetEnabled({ enabled: !ea?.enabled, serverName: nameInput.value }).catch((err) => ({ ok: false, error: err?.message }));
+      if (res?.state) ea = res.state;
+      say(res?.ok ? '' : (res?.error || 'ทำรายการไม่สำเร็จ'));
+      eaToggle.disabled = false;
+      renderEa();
+    });
+    btn.addEventListener('click', refreshEa);
+    api.onEaTraderChanged?.(refreshEa);
+    refreshEa();
+  }
+
   api.onHubTraderChanged?.(refresh);
   api.onHubTraderExitBlocked?.(() => {
     overlay.classList.remove('hidden');

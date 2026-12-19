@@ -23,6 +23,7 @@ const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktes
 const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, listAvailableMt5Brokers, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const mt5BridgeApi = require('./mt5Bridge.cjs');
 const { createHubTrader } = require('./hubTrader.cjs');
+const { createEaTrader } = require('./eaTrader.cjs');
 const { listTerminalPids } = require('./mt5BrandGuard.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
@@ -4039,9 +4040,57 @@ function ensureHubTrader() {
   return hubTraderService;
 }
 
+// Auto your trade: Server รัน EA ของ User แยกจาก Hub Trader (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-4, RULE-17]
+let eaTraderService = null;
+function ensureEaTrader() {
+  if (eaTraderService) return eaTraderService;
+  const installed = () => Object.values(BROKER_MT5_CATALOG).filter((b) => b.id !== 'global' && findBrokerMt5TerminalPath(b.id));
+  eaTraderService = createEaTrader({
+    home: os.homedir(),
+    os,
+    safeStorage,
+    appVersion: app.getVersion(),
+    fetchSync: (body) => cloudClient.syncEaTrader(body),
+    fetchFile: async (fileId) => cloudClient.syncEaTrader({ fileId, deviceId: (await cloudClient.getDeviceIdentity()).deviceId }),
+    isAdmin: () => {
+      const st = cloudClient.getPublicState();
+      return Boolean(st.loggedIn && st.isPrivileged);
+    },
+    getDeviceId: async () => (await cloudClient.getDeviceIdentity()).deviceId,
+    listBrokers: () => installed().map((b) => b.label),
+    sourceExeForBroker: (label) => {
+      const entry = installed().find((b) => b.label === label);
+      return entry ? findBrokerMt5TerminalPath(entry.id) : '';
+    },
+    // ตัวอ่าน Input ต้องใช้ MT5 ที่มีข้อมูลคู่เงินตั้งต้น (โฟลเดอร์ Bases)
+    anySourceExe: () => {
+      const all = mt5Profile.listInstalledTerminals();
+      return all.find((exe) => fsSync.existsSync(path.join(path.dirname(exe), 'Bases'))) || all[0] || '';
+    },
+    bridge: {
+      snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
+      close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),
+      cancel: (ticket, auth) => mt5BridgeApi.cancelMt5PendingOrder(ticket, auth),
+      candles: (symbol, tf, count, auth) => mt5BridgeApi.getMt5Candles(symbol, tf, count, auth)
+    },
+    stopDaemon: (pid) => stopMt5Daemon('PROFILE_DELETED', { profileId: pid }),
+    listPids: (exe) => listTerminalPids(exe),
+    logError: logAppError,
+    onChanged: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('eaTrader:changed');
+    }
+  });
+  return eaTraderService;
+}
+ipcMain.handle('eaTrader:getState', () => ensureEaTrader().getState());
+ipcMain.handle('eaTrader:setEnabled', async (_event, { enabled, serverName } = {}) => {
+  const res = await ensureEaTrader().setEnabled(enabled === true, { serverName: typeof serverName === 'string' ? serverName : undefined });
+  return { ...res, state: ensureEaTrader().getState() };
+});
+
 /** เปิดโหมด Hub อยู่ = ห้ามปิดโปรแกรม เพราะ User บนเว็บยังใช้เครื่องนี้เทรดอยู่ (17 ธ.ค. 2026 ผู้ใช้สั่ง) */
 function hubModeBlocksExit() {
-  if (!ensureHubTrader().isEnabled()) return false;
+  if (!ensureHubTrader().isEnabled() && !ensureEaTrader().isEnabled()) return false;
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.webContents.send('hubTrader:exitBlocked');
@@ -5042,6 +5091,7 @@ app.whenReady().then(async () => {
   scheduleOrderManagerSync(5000);
   // เปิดโหมด Hub ค้างไว้ก่อนปิดเครื่อง/รีสตาร์ท → กลับมาเป็น Server ต่อเอง
   ensureHubTrader().start();
+  ensureEaTrader().start();
   try {
     const raw = await fs.readFile(HUB_DYNAMIC_FILE, 'utf8');
     const saved = JSON.parse(raw);

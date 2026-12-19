@@ -666,6 +666,12 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     return apiFetch('/api/agent/hub/sync', { method: 'POST', body });
   }
 
+  /** Auto your trade: รายงานสถานะ Server EA และรับงาน (ส่ง fileId มา = ขอดาวน์โหลด EA) (19 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  async function syncEaTrader(body) {
+    if (!state.token) return { ok: false, error: 'ยังไม่ได้ Login' };
+    return apiFetch('/api/agent/ea/sync', { method: 'POST', body });
+  }
+
   async function checkLatestRelease(currentVersion = '0.0.0') {
     const res = await apiFetch('/api/agent/release/latest', { skipRevokeOn401: true }).catch((e) => ({
       ok: false,
@@ -756,6 +762,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     },
     syncOrderManager,
     syncHubTrader,
+    syncEaTrader,
     completeOrderManagerCommand,
     checkLatestRelease,
     downloadReleaseToFile,

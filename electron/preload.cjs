@@ -171,6 +171,14 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
     return () => ipcRenderer.removeListener('agent:turnStatus', handler);
   },
   // Hub Trader (v2.243.0): โหมด Server ให้ User เทรดผ่านเว็บ
+  eaTraderGetState: () => ipcRenderer.invoke('eaTrader:getState'),
+  eaTraderSetEnabled: (payload) => ipcRenderer.invoke('eaTrader:setEnabled', payload),
+  onEaTraderChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const handler = () => cb();
+    ipcRenderer.on('eaTrader:changed', handler);
+    return () => ipcRenderer.removeListener('eaTrader:changed', handler);
+  },
   hubTraderGetState: () => ipcRenderer.invoke('hubTrader:getState'),
   hubTraderSetEnabled: (payload) => ipcRenderer.invoke('hubTrader:setEnabled', payload),
   hubTraderSetMaxUsers: (maxUsers) => ipcRenderer.invoke('hubTrader:setMaxUsers', { maxUsers }),
