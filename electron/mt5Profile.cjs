@@ -127,11 +127,31 @@ async function copyDirWithoutAccounts(src, dst, overwrite) {
 }
 
 /**
+ * MT5 ที่ติดตั้งแบบปกติเก็บรายชื่อ Server โบรกที่ค้นเพิ่ม (servers.dat) ไว้ใน %APPDATA%\MetaQuotes\Terminal\<hash>\config
+ * โดย origin.txt บอกว่าเป็นของโฟลเดอร์ติดตั้งไหน ถ้าไม่ก๊อปไฟล์นี้ MT5 ของลูกค้าจะไม่รู้จัก Server ของโบรกที่ใช้ตัวติดตั้งกลาง
+ * (19 ธ.ค. 2026 ผู้ใช้แจ้ง: ลูกค้าเข้า Interstellar ไม่ได้) ไม่ก๊อปไฟล์บัญชี [RULE-17]
+ */
+async function findDataServersDat(srcDir, appData) {
+  const root = path.join(appData || '', 'MetaQuotes', 'Terminal');
+  if (!appData || !fs.existsSync(root)) return '';
+  for (const ent of await fsp.readdir(root, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    try {
+      const origin = (await fsp.readFile(path.join(root, ent.name, 'origin.txt'), 'utf16le')).replace(/^\uFEFF/, '').replace(/\0/g, '').trim();
+      if (!origin || !samePath(origin, srcDir)) continue;
+      const file = path.join(root, ent.name, 'config', 'servers.dat');
+      if (fs.existsSync(file)) return file;
+    } catch { /* โฟลเดอร์ Common/Community ไม่มี origin.txt */ }
+  }
+  return '';
+}
+
+/**
  * เตรียม MT5 ลงโฟลเดอร์ของหน้าเทรด
  * - replace=false: มีอยู่แล้วไม่แตะ / ยังไม่มีจึง copy จาก sourceExe
  * - replace=true : ผู้ใช้เลือก terminal64.exe ของโบรกเกอร์ใหม่เอง → เปลี่ยนไฟล์โปรแกรมในโฟลเดอร์ของหน้านี้
  */
-async function provisionProfileMt5({ home, profileId, sourceExe = '', replace = false }) {
+async function provisionProfileMt5({ home, profileId, sourceExe = '', replace = false, appData = process.env.APPDATA }) {
   const target = getOwnTerminalPath(home, profileId);
   if (fs.existsSync(target) && !replace) return { ok: true, path: target, copied: false };
   if (!sourceExe || !fs.existsSync(sourceExe)) {
@@ -152,6 +172,11 @@ async function provisionProfileMt5({ home, profileId, sourceExe = '', replace = 
     }
     const srcConfig = path.join(srcDir, 'Config');
     if (fs.existsSync(srcConfig)) await copyDirWithoutAccounts(srcConfig, path.join(dstDir, 'Config'), replace);
+    const serversDat = await findDataServersDat(srcDir, appData);
+    if (serversDat) {
+      await fsp.mkdir(path.join(dstDir, 'Config'), { recursive: true });
+      await fsp.copyFile(serversDat, path.join(dstDir, 'Config', 'servers.dat'));
+    }
     // copy ตัว .exe เป็นไฟล์สุดท้าย: ถ้าล้มกลางทาง รอบหน้าจะยังเห็นว่า "ยังไม่ได้ติดตั้ง" และทำใหม่
     await fsp.copyFile(sourceExe, target);
   } catch (err) {

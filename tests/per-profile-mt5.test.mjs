@@ -150,3 +150,29 @@ test('recovery ledger backup is written inside the page data folder', () => {
     assert.ok(fs.existsSync(path.join(dir, 'recovery-ledger.json')));
   } finally { s.cleanup(); }
 });
+
+// v2.273.0: รายชื่อ Server ที่ Admin ค้นเพิ่มใน MT5 ต้นฉบับต้องตามไปที่ MT5 ของลูกค้า (19 ธ.ค. 2026 ผู้ใช้แจ้ง)
+test('a new profile gets the server list the source terminal learned in AppData', async () => {
+  const fsx = await import('node:fs');
+  const osx = await import('node:os');
+  const px = await import('node:path');
+  const { createRequire } = await import('node:module');
+  const P = createRequire(import.meta.url)('../electron/mt5Profile.cjs');
+  const root = fsx.mkdtempSync(px.join(osx.tmpdir(), 'tm-srv-'));
+  const src = px.join(root, 'Interstellar MT5');
+  const appData = px.join(root, 'appdata');
+  const data = px.join(appData, 'MetaQuotes', 'Terminal', 'ABC');
+  fsx.mkdirSync(px.join(src, 'Config'), { recursive: true });
+  fsx.mkdirSync(px.join(data, 'config'), { recursive: true });
+  fsx.writeFileSync(px.join(src, 'terminal64.exe'), 'exe');
+  fsx.writeFileSync(px.join(src, 'Config', 'servers.dat'), 'generic');
+  fsx.writeFileSync(px.join(data, 'origin.txt'), '\ufeff' + src, 'utf16le');
+  fsx.writeFileSync(px.join(data, 'config', 'servers.dat'), 'with-interstellar');
+  fsx.writeFileSync(px.join(data, 'config', 'accounts.dat'), 'secret');
+  const res = await P.provisionProfileMt5({ home: px.join(root, 'home'), profileId: 'hub_test', sourceExe: px.join(src, 'terminal64.exe'), appData });
+  assert.equal(res.ok, true);
+  const config = px.join(px.dirname(res.path), 'Config');
+  assert.equal(fsx.readFileSync(px.join(config, 'servers.dat'), 'utf8'), 'with-interstellar');
+  assert.equal(fsx.existsSync(px.join(config, 'accounts.dat')), false);
+  fsx.rmSync(root, { recursive: true, force: true });
+});
