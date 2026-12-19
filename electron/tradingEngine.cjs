@@ -2061,6 +2061,12 @@ function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], conf
   return { blocked: true, top, bottom, reason: `ข้าม: ราคาอยู่ในเมฆ Ichimoku (${bottom.toFixed(2)}–${top.toFixed(2)}) รอให้หลุดเมฆก่อน` };
 }
 
+/**
+ * spread สำรองของ Backtest เมื่อไม่มีค่าสดจาก MT5 (หน่วยราคา) เฉลี่ยจากไม้จริงตั้งแต่ 15 ธ.ค. 2026 (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+ * ค่าเดิมคิดจาก pip ทำให้ BTC เหลือ 1.2 และทอง 0.12 ผลย้อนหลังจึงดีเกินจริง
+ */
+const BACKTEST_SPREAD = Object.freeze({ XAUUSD: 0.23, BTCUSD: 9.1, USDJPY: 0.0124, EURUSD: 0.00008, GBPUSD: 0.0001, AUDUSD: 0.00009 });
+
 /** ตรวจสี/ทิศทางแท่งเทียน: เขียว/ฟ้า (close > open) = BUY, แดง (close < open) = SELL */
 function getCandleDirection(candle) {
   if (!candle || typeof candle !== 'object') return 'HOLD';
@@ -9599,7 +9605,7 @@ class AutoTradingEngine {
       reportProgress({ phase: 'LOAD', marketId: mId });
       const spec = TRADING_MARKETS[mId];
       const slSettings = await this.loadOrderManagerSlSettings(mId);
-      const defaultSpread = Math.max(Math.pow(10, -spec.decimals) * 10, (slSettings.pipSize || 0.01) * 1.2);
+      const defaultSpread = BACKTEST_SPREAD[mId] || Math.max(Math.pow(10, -spec.decimals) * 10, (slSettings.pipSize || 0.01) * 1.2);
       let candles = Array.isArray(candlesByMarket?.[mId]) ? candlesByMarket[mId] : [];
       let tickSourceInfo = { source: 'DETAILED_SUBBAR_TICKS', broker: 'Historical Fallback', tickCount: 0 };
       let brokerCap = {
@@ -11343,6 +11349,7 @@ module.exports = {
   CHASE_GUARD_CONFIG,
   evaluateChaseGuard,
   CLOUD_GUARD_CONFIG,
+  BACKTEST_SPREAD,
   evaluateCloudGuard,
   evaluateSlZoneReverseSync,
   updateRecoveryLedgerOnClose,
