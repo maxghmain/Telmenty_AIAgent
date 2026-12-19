@@ -6055,8 +6055,22 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse } = {}) {
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
+    if (typeof slReverse === 'boolean') {
+      this.ledger.slReverseEnabled = slReverse;
+      // ปิดสวิตช์ = ยกเลิก Stop Order สวนที่ค้างบน MT5 ทันที แม้บอทหยุดอยู่
+      if (!slReverse) {
+        for (const pos of this.ledger.openPositions || []) pos.slReversePending = null;
+        if (this.ledger.executionMode === 'MT5_LOCAL') {
+          const auth = (await this.getMt5Auth().catch(() => ({}))) || {};
+          const snap = await getMt5Positions(auth).catch(() => null);
+          if (snap?.ok) {
+            for (const m of Object.keys(TRADING_MARKETS)) await this.cancelStaleStopOrdersForMarket(m, 0, auth, snap.pendingOrders || []);
+          }
+        }
+      }
+    }
     // บังคับใช้โหมดหลักเดียว M1_ENGULF_BOUNCE (14 ธ.ค. 2026 ผู้ใช้สั่งแทนที่ MTF_4H_1D_FOLLOW ทั้งหมด) [RULE-17]
     this.ledger.strategyMode = STRATEGY_MODE_M1_ENGULF_BOUNCE;
     const cleanMinLot = Math.max(0.01, Math.min(100, Number(minLot ?? this.ledger.minLot ?? 0.01)));
@@ -6141,6 +6155,11 @@ class AutoTradingEngine {
    * กวาดลบ Pending Stop Order (BUY_STOP / SELL_STOP) ของคู่เงินเดียวกันที่ค้างเก่าหรือซ้ำซ้อนบน MT5
    * เพื่อบังคับให้ 1 คู่เงินมี Stop Order ค้างอยู่ไม่เกิน 1 ไม้ (keepTicket) เสมอ (v2.201.0 — 15 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
+  /** ไม้สวนที่ SL เปิดใช้เมื่อผู้ใช้กดเปิดเท่านั้น ค่าเริ่มต้นปิด เพราะคำสั่งรอไม่ผ่านตัวกรองจึงเกิดไม้ Sell ก้น/Buy ยอด (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  isSlReverseOn() {
+    return SL_RECOVERY_CONFIG.enabled && this.ledger?.slReverseEnabled === true;
+  }
+
   async cancelStaleStopOrdersForMarket(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null) {
     if (!marketId || this.ledger?.executionMode !== 'MT5_LOCAL') return 0;
     let pendingList = Array.isArray(livePendingList) ? livePendingList : null;
@@ -6320,8 +6339,8 @@ class AutoTradingEngine {
       // - ใช้ modifyMt5PendingOrder (TRADE_ACTION_MODIFY) เลื่อนราคาแบบ In-Place ก่อนเสมอ ลดโอกาสลบแล้วสร้างใหม่ไม่ผ่าน
       // - หาก SL ล็อกกำไรสุทธิพ้นระยะ Slippage Buffer แล้ว → ยกเลิก Stop Order ทันที ไม่ให้เปิดไม้สวนเมื่อปิดกำไร
       if (!this.m1RevSyncErrAt) this.m1RevSyncErrAt = {};
-      if (!isMarketEnabled) pos.slReversePending = null;
-      if (isMt5 && mt5PositionsSynced && isMarketEnabled) {
+      if (!isMarketEnabled || !this.isSlReverseOn()) pos.slReversePending = null;
+      if (isMt5 && mt5PositionsSynced && isMarketEnabled && this.isSlReverseOn()) {
         const expectedType = pos.side === 'BUY' ? 'SELL_STOP' : 'BUY_STOP';
         const mappedBrokerSym = String(this.ledger.mt5Status?.symbols?.[marketId] || '').toUpperCase();
         const curTicket = Number(pos.slReversePending?.ticket || 0);
@@ -6368,7 +6387,7 @@ class AutoTradingEngine {
         );
       }
       const lastRevErr = Number(this.m1RevSyncErrAt[pos.id] || 0);
-      if (SL_RECOVERY_CONFIG.enabled && isMarketEnabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
+      if (this.isSlReverseOn() && isMarketEnabled && Number(pos.stopLoss) > 0 && !recStatusTrail?.capped && (nowMs - lastRevErr) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
         const revSync = evaluateSlZoneReverseSync({
           pos,
           newSl: pos.stopLoss,
@@ -6618,6 +6637,10 @@ class AutoTradingEngine {
       kept.push(pos);
     }
     this.ledger.openPositions = kept;
+
+    if (!this.isSlReverseOn() && mt5PositionsSynced && this.ledger.executionMode === 'MT5_LOCAL') {
+      await this.cancelStaleStopOrdersForMarket(marketId, 0, mt5Auth, liveMt5PendingOrders);
+    }
 
     // 2) ประเมินสัญญาณ M1 2-Candle Body Engulfing + รอเด้งทะลุ High/Low พร้อมคง State ลง ledger.json [RULE-19]
     const prevState = this.ledger.m1EngulfState[marketId] || {};
@@ -6877,7 +6900,7 @@ class AutoTradingEngine {
     // วาง Pending Order สวนทางตรงโซน SL (SELL_STOP สำหรับ BUY / BUY_STOP สำหรับ SELL) เพื่อเก็บยอดคืนทุนทันทีหากโดน SL (15 ธ.ค. 2026 ผู้ใช้สั่ง)
     let slReversePending = null;
     const recStatusNow = this.ledger.recoveryLedger?.[marketId];
-    if (SL_RECOVERY_CONFIG.enabled && sl > 0 && !recStatusNow?.capped) {
+    if (this.isSlReverseOn() && sl > 0 && !recStatusNow?.capped) {
       const revSetup = computeSlZoneReverseSetup({
         side,
         stopLoss: sl,
@@ -10154,7 +10177,7 @@ class AutoTradingEngine {
               };
               // เคลียร์ Stop Order เก่าก่อนสร้างใหม่ทุกครั้งที่เปิดออเดอร์ใหม่ใน Backtest เพื่อซิงค์กับ Live 100% (v2.201.0 [RULE-28])
               pendingReverseOrder = null;
-              pendingReverseOrder = computeSlZoneReverseSetup({
+              if (this.isSlReverseOn()) pendingReverseOrder = computeSlZoneReverseSetup({
                 side: openPos.side,
                 stopLoss: openPos.stopLoss,
                 lot: openPos.lot,
