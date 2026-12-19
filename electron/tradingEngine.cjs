@@ -2067,6 +2067,17 @@ function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], conf
  */
 const BACKTEST_SPREAD = Object.freeze({ XAUUSD: 0.23, BTCUSD: 9.1, USDJPY: 0.0124, EURUSD: 0.00008, GBPUSD: 0.0001, AUDUSD: 0.00009 });
 
+/**
+ * ราคาที่ไม้จะได้จริง: BUY ได้ Ask, SELL ได้ Bid ใช้คิด SL/TP ให้ตรงกับ Backtest (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+ * เดิม Live คิดจาก Bid ทั้งสองฝั่ง ไม้ Buy จึงได้ TP น้อยกว่าและเสีย SL มากกว่าที่ตั้งใจเท่ากับ spread
+ */
+function resolveEntryFillPrice(side, price, brokerCap = null) {
+  const bid = Number(price || 0);
+  if (side !== 'BUY' || !(bid > 0)) return bid;
+  const ask = Number(brokerCap?.ask || 0);
+  return ask >= bid ? ask : bid + Math.max(0, Number(brokerCap?.spread || 0));
+}
+
 /** ตรวจสี/ทิศทางแท่งเทียน: เขียว/ฟ้า (close > open) = BUY, แดง (close < open) = SELL */
 function getCandleDirection(candle) {
   if (!candle || typeof candle !== 'object') return 'HOLD';
@@ -6694,13 +6705,14 @@ class AutoTradingEngine {
     const trendGap = atr14 > 0 ? (ema20Now - ema50Now) / atr14 : 0;
     const htfTrendM5 = trendGap >= 0.45 ? 'UP' : (trendGap <= -0.45 ? 'DOWN' : 'SIDEWAY');
 
+    const fillPrice = resolveEntryFillPrice(m1Eval.signal, price, brokerCap);
     let previewSl = m1Eval.signal !== 'HOLD'
-      ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: price, brokerCap, slSettings, decimals: spec.decimals, atrM1: atr14 })
+      ? resolveM1InitialSl({ marketId, side: m1Eval.signal, entryPrice: fillPrice, brokerCap, slSettings, decimals: spec.decimals, atrM1: atr14 })
       : null;
     // SL/TP อิงแนวรับ-แนวต้านบนแท่ง M5 (18 ธ.ค. 2026 ผู้ใช้สั่ง): SL พ้นแนวจริง, TP 65% ของระยะไปแนวตรงข้าม
     let srPlan = null;
     if (previewSl && isSrStopMarket(marketId)) {
-      srPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: price, candles, brokerCap, decimals: spec.decimals });
+      srPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: fillPrice, candles, brokerCap, decimals: spec.decimals });
       if (srPlan.ok) previewSl = { ...previewSl, stopLoss: srPlan.stopLoss, stopDist: srPlan.stopDist };
     }
 
@@ -6895,7 +6907,7 @@ class AutoTradingEngine {
     const lot = budget.allowed ? budget.lot : minLot;
 
     const side = m1Eval.signal;
-    let entryPrice = Number(price.toFixed(spec.decimals));
+    let entryPrice = Number(fillPrice.toFixed(spec.decimals));
     let sl = previewSl.stopLoss;
     // คำนวณ Hard TP อัตโนมัติ (3x trailDistance) เพื่อให้ MT5 ปิดเก็บกำไรทันทีเมื่อราคาพุ่งชนเป้า (v2.199.0, 15 ธ.ค. 2026 ผู้ใช้สั่ง)
     // 2) คำนวณ Hard TP อัตโนมัติตามประเภทสินทรัพย์ (ทอง/BTC = 3.0x, คู่ Forex = 2.1x เพื่อให้เก็บกำไรได้จริงก่อนราคาย้อนกลับ) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
@@ -11349,6 +11361,7 @@ module.exports = {
   CHASE_GUARD_CONFIG,
   evaluateChaseGuard,
   CLOUD_GUARD_CONFIG,
+  resolveEntryFillPrice,
   BACKTEST_SPREAD,
   evaluateCloudGuard,
   evaluateSlZoneReverseSync,
