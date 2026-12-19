@@ -6094,7 +6094,8 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop } = {}) {
+    if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
     if (typeof slReverse === 'boolean') {
@@ -6198,6 +6199,11 @@ class AutoTradingEngine {
   /** ไม้สวนที่ SL เปิดใช้เมื่อผู้ใช้กดเปิดเท่านั้น ค่าเริ่มต้นปิด เพราะคำสั่งรอไม่ผ่านตัวกรองจึงเกิดไม้ Sell ก้น/Buy ยอด (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
   isSlReverseOn() {
     return SL_RECOVERY_CONFIG.enabled && this.ledger?.slReverseEnabled === true;
+  }
+
+  /** SL/TP ทองตามแนวรับต้านใช้เมื่อผู้ใช้กดเปิดเท่านั้น ค่าเริ่มต้นใช้ SL แบบเดิมเพราะพลาดแล้วเสียเบากว่า (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  isSrStopOn(marketId) {
+    return this.ledger?.srStopEnabled === true && isSrStopMarket(marketId);
   }
 
   async cancelStaleStopOrdersForMarket(marketId, keepTicket = 0, mt5Auth = null, livePendingList = null) {
@@ -6711,7 +6717,7 @@ class AutoTradingEngine {
       : null;
     // SL/TP อิงแนวรับ-แนวต้านบนแท่ง M5 (18 ธ.ค. 2026 ผู้ใช้สั่ง): SL พ้นแนวจริง, TP 65% ของระยะไปแนวตรงข้าม
     let srPlan = null;
-    if (previewSl && isSrStopMarket(marketId)) {
+    if (previewSl && this.isSrStopOn(marketId)) {
       srPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: fillPrice, candles, brokerCap, decimals: spec.decimals });
       if (srPlan.ok) previewSl = { ...previewSl, stopLoss: srPlan.stopLoss, stopDist: srPlan.stopDist };
     }
@@ -10183,7 +10189,7 @@ class AutoTradingEngine {
             });
             // SL/TP อิงแนวรับ-แนวต้านเหมือน Live [RULE-28] (18 ธ.ค. 2026 ผู้ใช้สั่ง)
             let btSrPlan = null;
-            if (initSl && isSrStopMarket(mId)) {
+            if (initSl && this.isSrStopOn(mId)) {
               btSrPlan = computeSrStopTargets({ side: m1Eval.signal, entryPrice: realEntryPx, candles: valid.slice(Math.max(0, idx - 400), idx + 1), brokerCap: curCap, decimals: spec.decimals });
               if (!btSrPlan.ok) {
                 gateCounts.srNoLevel = (gateCounts.srNoLevel || 0) + 1;

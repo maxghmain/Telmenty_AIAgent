@@ -2707,6 +2707,13 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ cloudGuard: latestTradingState?.cloudGuardEnabled === false });
       if (st) renderTradingMonitor(st);
     };
+    // SL/TP ทองตามแนวรับต้าน (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด = SL แบบเดิม
+    const srOn = state.srStopEnabled === true;
+    togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sr-stop-btn ${srOn ? 'active' : ''}" data-tip="ทอง: ตั้ง SL/TP ตามแนวรับต้าน (SL ไกลกว่าเดิม) • Gold: stops at support/resistance" style="opacity:${srOn ? '1' : '0.45'};">${srOn ? '✓' : '✕'} 📐 SL ทองตามแนว</button>`);
+    togglesEl.querySelector('.sr-stop-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ srStop: latestTradingState?.srStopEnabled !== true });
+      if (st) renderTradingMonitor(st);
+    };
     // สวิตช์ไม้สวนที่ SL (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
     const reverseOn = state.slReverseEnabled === true;
     togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sl-reverse-btn ${reverseOn ? 'active' : ''}" data-tip="วาง Stop Order ฝั่งตรงข้ามที่จุด SL (ไม่ผ่านตัวกรอง) • Reverse order at stop loss" style="opacity:${reverseOn ? '1' : '0.45'};">${reverseOn ? '✓' : '✕'} 🔁 ไม้สวนที่ SL</button>`);
