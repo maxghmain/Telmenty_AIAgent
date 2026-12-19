@@ -4018,11 +4018,16 @@ function ensureHubTrader() {
       logError: logAppError
     }),
     getMt5Auth: (pid) => getDecryptedMt5Auth(pid),
+    // สัญญาณกลาง: อ่านไม้ของบอทจากบัญชีที่โปรแกรมเครื่องนี้ (Admin) เทรดอยู่ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
+    readMaster: async () => mt5BridgeApi.getMt5OrderManagerSnapshot(await ensureTradingEngine().getMt5Auth()),
     bridge: {
       snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
       close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),
       cancel: (ticket, auth) => mt5BridgeApi.cancelMt5PendingOrder(ticket, auth),
-      setSl: (ticket, price, auth) => mt5BridgeApi.modifyMt5PositionStrict(ticket, price, auth)
+      setSl: (ticket, price, auth) => mt5BridgeApi.modifyMt5PositionStrict(ticket, price, auth),
+      open: (symbol, side, lot, sl, tp, auth) => mt5BridgeApi.sendMt5Order({ symbol, side, lot, sl, tp, ...auth }),
+      modify: (ticket, sl, tp, auth) => mt5BridgeApi.modifyMt5Position(ticket, sl, tp, auth),
+      closedInfo: (ticket, auth) => mt5BridgeApi.getMt5ClosedDealInfo(ticket, auth)
     },
     stopDaemon: (pid) => stopMt5Daemon('PROFILE_DELETED', { profileId: pid }),
     killProfileMt5: async (pid) => {

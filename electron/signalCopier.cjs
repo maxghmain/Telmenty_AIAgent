@@ -1,0 +1,156 @@
+/**
+ * สัญญาณกลางของโหมด Hub (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+ * บอทบนบัญชี Admin เป็นตัวตัดสิน บัญชีผู้ใช้เปิด/เลื่อน SL-TP/ปิดตามไม้ของบอท Admin ด้วย Lot ของตัวเอง
+ * อ่านไม้ต้นทางจาก MT5 ของ Admin เฉพาะไม้ของบอท (magic) ไม้ที่ Admin กดเองไม่ถูกคัดลอก
+ * กันพลาด: อ่านต้นทางไม่ได้ = ไม่ทำอะไร, คัดลอกเฉพาะไม้ที่เพิ่งเปิด, ไม้หนึ่งลองเปิดครั้งเดียว
+ */
+'use strict';
+
+const MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
+const BOT_MAGIC = 20261130;
+const FRESH_MS = 15_000;
+const CHECK_MS = 5_000;
+const RETRY_MS = 5_000;
+const SKIPPED_MAX = 200;
+
+function marketOf(symbol) {
+  const s = String(symbol || '').toUpperCase();
+  return MARKETS.find((m) => s.startsWith(m)) || (s.startsWith('GOLD') ? 'XAUUSD' : '');
+}
+
+function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () => {} }) {
+  /** ticket ต้นทาง -> เวลาที่เห็นครั้งแรก (0 = มีอยู่ก่อนเริ่มเฝ้า ไม่คัดลอก) */
+  let seen = new Map();
+  let login = '';
+  let master = { ok: false, login: '', positions: new Map() };
+
+  async function observe() {
+    const res = await readMaster().catch((err) => ({ ok: false, error: err?.message }));
+    if (!res?.ok || !res.login) {
+      master = { ok: false, login: '', positions: new Map() };
+      return master;
+    }
+    const first = String(res.login) !== login;
+    if (first) seen = new Map();
+    login = String(res.login);
+    const positions = new Map();
+    for (const p of res.positions || []) {
+      if (Number(p.magic) !== BOT_MAGIC || !marketOf(p.symbol)) continue;
+      const key = String(p.ticket);
+      positions.set(key, p);
+      if (!seen.has(key)) seen.set(key, first ? 0 : now());
+    }
+    for (const key of seen.keys()) if (!positions.has(key)) seen.delete(key);
+    master = { ok: true, login, positions };
+    return master;
+  }
+
+  /** SL/TP ของไม้คัดลอก = ราคาเข้าของเราบวกระยะเดียวกับต้นทาง */
+  const levels = (entry, src) => ({
+    sl: Number(src.sl) > 0 ? Number((entry + (src.sl - src.priceOpen)).toFixed(5)) : 0,
+    tp: Number(src.tp) > 0 ? Number((entry + (src.tp - src.priceOpen)).toFixed(5)) : 0
+  });
+  const offsets = (src) => `${Number(src.sl) > 0 ? (src.sl - src.priceOpen).toFixed(5) : 0}|${Number(src.tp) > 0 ? (src.tp - src.priceOpen).toFixed(5) : 0}`;
+
+  async function moveStops(copy, src, auth) {
+    const want = offsets(src);
+    if (copy.offsets === want || now() - (copy.triedAt || 0) < RETRY_MS) return false;
+    copy.triedAt = now();
+    const { sl, tp } = levels(copy.entry, src);
+    const res = await bridge.modify(copy.ticket, sl, tp, auth);
+    if (!res?.ok) return false;
+    Object.assign(copy, { offsets: want, sl, tp, triedAt: 0 });
+    return true;
+  }
+
+  async function finish(rec, key, auth, record) {
+    const copy = rec.copies[key];
+    const info = await bridge.closedInfo(copy.ticket, auth).catch(() => null);
+    record({
+      id: `copy_${copy.ticket}`,
+      marketId: copy.market,
+      side: copy.side,
+      executionMode: 'MT5_LOCAL',
+      planUsed: 'CENTRAL_SIGNAL',
+      strategyPrinciple: 'คัดลอกจากสัญญาณกลางของ Admin',
+      entryPrice: copy.entry,
+      exitPrice: Number(info?.closePrice || copy.lastPrice || 0),
+      stopLoss: copy.sl,
+      takeProfit: copy.tp,
+      lot: copy.lot,
+      pnlUsd: Number(info?.netProfit ?? copy.lastProfit ?? 0),
+      closeReason: info?.dealReason ? `COPY_${info.dealReason}` : 'COPY_CLOSED',
+      openedAt: new Date(copy.openedAt).toISOString(),
+      closedAt: new Date(now()).toISOString(),
+      durationSec: Math.round((now() - copy.openedAt) / 1000)
+    });
+    delete rec.copies[key];
+  }
+
+  async function open(rec, key, src, { auth, lot, accountLogin }) {
+    if (String(accountLogin) === master.login) return; // บัญชีเดียวกับ Admin จะกลายเป็นไม้ซ้อน
+    const market = marketOf(src.symbol);
+    const side = String(src.side).toUpperCase();
+    const res = await bridge.open(market, side, lot, Number(src.sl) || 0, Number(src.tp) || 0, auth);
+    if (!res?.ok) throw new Error(`คัดลอก ${market} ${side} ไม่สำเร็จ: ${res?.error || 'ไม่ทราบสาเหตุ'}`);
+    const snap = await bridge.snapshot(auth).catch(() => null);
+    const mine = (snap?.positions || []).find((p) => Number(p.ticket) === Number(res.ticket));
+    const copy = {
+      ticket: Number(res.ticket), market, side, lot, entry: Number(mine?.priceOpen || res.price), sl: Number(res.sl) || 0, tp: Number(res.tp) || 0,
+      offsets: '', openedAt: now(), masterLogin: master.login
+    };
+    rec.copies[key] = copy;
+    await moveStops(copy, src, auth);
+  }
+
+  /**
+   * ปรับบัญชีผู้ใช้หนึ่งคนให้ตรงกับต้นทาง rec = { copies, skipped, since } (ผู้เรียกเก็บลงดิสก์)
+   * following = false หยุดเปิดไม้ใหม่ แต่ยังปิดและเลื่อน SL ตามไม้ที่คัดลอกไว้แล้ว
+   */
+  async function sync(rec, { auth, accountLogin, following, lot, markets, record }) {
+    rec.copies = rec.copies || {};
+    rec.skipped = rec.skipped || [];
+    if (!master.ok) return false;
+    let changed = false;
+    const keys = Object.keys(rec.copies);
+    if (keys.length) {
+      const moved = keys.some((k) => !master.positions.has(k) || rec.copies[k].offsets !== offsets(master.positions.get(k)));
+      if (moved || now() - (rec.checkedAt || 0) >= CHECK_MS) {
+        const snap = await bridge.snapshot(auth).catch(() => null);
+        if (snap?.ok) {
+          rec.checkedAt = now();
+          const mine = new Map((snap.positions || []).map((p) => [Number(p.ticket), p]));
+          for (const key of keys) {
+            const copy = rec.copies[key];
+            const live = mine.get(copy.ticket);
+            if (!live) { await finish(rec, key, auth, record); changed = true; continue; }
+            Object.assign(copy, { lastProfit: live.profit, lastPrice: live.priceCurrent });
+            if (copy.masterLogin !== master.login) continue; // Admin สลับบัญชี: ห้ามเดาว่าไม้ต้นทางปิดแล้ว
+            const src = master.positions.get(key);
+            if (src) {
+              changed = (await moveStops(copy, src, auth)) || changed;
+            } else {
+              const res = await bridge.close(copy.ticket, auth);
+              if (res?.ok) { await finish(rec, key, auth, record); changed = true; }
+              else logError('signalCopier:close', new Error(res?.error || 'ปิดไม้ตามไม่สำเร็จ'));
+            }
+          }
+        }
+      }
+    }
+    if (!following) return changed;
+    for (const [key, src] of master.positions) {
+      const at = seen.get(key);
+      if (!at || at < (rec.since || 0) || now() - at > FRESH_MS || rec.copies[key] || rec.skipped.includes(key)) continue;
+      if (!markets.includes(marketOf(src.symbol))) continue;
+      rec.skipped = [...rec.skipped, key].slice(-SKIPPED_MAX);
+      changed = true;
+      await open(rec, key, src, { auth, lot, accountLogin }).catch((err) => logError('signalCopier:open', err));
+    }
+    return changed;
+  }
+
+  return { observe, sync, status: () => ({ ok: master.ok, login: master.login, open: master.positions.size }) };
+}
+
+module.exports = { createSignalCopier, marketOf, BOT_MAGIC };

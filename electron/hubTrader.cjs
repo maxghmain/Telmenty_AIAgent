@@ -19,6 +19,7 @@ const nodeFs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const nodeCrypto = require('node:crypto');
+const { createSignalCopier } = require('./signalCopier.cjs');
 
 const SYNC_MS = 3000;
 const SNAPSHOT_MS = 5000;
@@ -31,6 +32,7 @@ const CPU_FULL_PCT = 85;
 const CPU_FULL_MANUAL_PCT = 95;
 /** magic ของ Order ที่บอทส่ง (ตรงกับ mt5Bridge.py) ใช้แยกไม้ที่วางรอของบอทออกจากของที่ User ตั้งเอง */
 const BOT_MAGIC = 20261130;
+const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
 const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse'];
@@ -153,7 +155,7 @@ function createCpuSampler(os) {
   };
 }
 
-function createHubTrader({
+function createHubTrader({ readMaster = async () => ({ ok: false }),
   home,
   os,
   safeStorage,
@@ -326,6 +328,83 @@ function createHubTrader({
   let hubOptions = null;
   let hubBlocked = null;
 
+  // ---- สัญญาณกลาง: บัญชีผู้ใช้ทำตามบอทของ Admin (20 ธ.ค. 2026 ผู้ใช้สั่ง) ----
+  const copier = createSignalCopier({
+    readMaster,
+    now,
+    logError,
+    bridge: {
+      snapshot: (auth) => bridge.snapshot(auth),
+      open: (market, side, lot, sl, tp, auth) => bridge.open(market, side, lot, sl, tp, auth),
+      modify: (ticket, sl, tp, auth) => bridge.modify(ticket, sl, tp, auth),
+      close: (ticket, auth) => bridge.close(ticket, auth),
+      closedInfo: (ticket, auth) => bridge.closedInfo(ticket, auth)
+    }
+  });
+  const copyOn = () => hubOptions?.copySignals === true;
+
+  async function copyStep(id) {
+    const rec = cfg.sessions[id];
+    // ยังไม่เคยได้ค่าจากเว็บ (เพิ่งเปิดโปรแกรม) ห้ามเดาว่าโหมดถูกปิด
+    if (!rec?.ready || !hubOptions) return;
+    const eng = engineFor(id);
+    await eng.ensureInitialized();
+    const auth = await getMt5Auth(profileIdForSession(id));
+    if (!copyOn()) {
+      if (rec.draining) { rec.draining = false; await eng.setBlockedMarkets(hubBlocked || []); save(); }
+      if (!rec.copyMode) return;
+      // กลับไปให้บอทของแต่ละบัญชีคิดเอง Engine จะรับไม้ที่คัดลอกไว้ไปดูแลต่อ
+      if (rec.following && !isExpired(rec)) eng.startLoop();
+      Object.assign(rec, { copyMode: false, following: false, copies: {} });
+      await save();
+      return;
+    }
+    if (!rec.copyMode) {
+      const running = Boolean(eng.getState().isRunning);
+      const snap = running ? await bridge.snapshot(auth) : null;
+      if (running && !snap?.ok) return;
+      if (running && (snap.positions || []).some((p) => p.magic === BOT_MAGIC)) {
+        if (!rec.draining) { rec.draining = true; await eng.setBlockedMarkets(ALL_MARKETS); await save(); }
+        return;
+      }
+      await stopEngine(id);
+      await cancelBotPending(id);
+      Object.assign(rec, { copyMode: true, following: running, draining: false, since: now(), copies: {} });
+      await eng.setBlockedMarkets(hubBlocked || []);
+      await save();
+    }
+    const st = eng.getState();
+    const changed = await copier.sync(rec, {
+      auth,
+      accountLogin: rec.login,
+      following: rec.following === true && !isExpired(rec),
+      lot: Math.min(normalizeMaxLot(rec.maxLot), Number(st.minLot) || 0.01),
+      markets: (st.enabledMarkets || []).filter((m) => !(hubBlocked || []).includes(m)),
+      record: (order) => queueTrade(id, order)
+    });
+    if (changed) await save();
+  }
+
+  let observing = false;
+  async function copyTick() {
+    if (!isEnabled()) return;
+    const ids = Object.keys(cfg.sessions).filter((id) => cfg.sessions[id].ready && (copyOn() || cfg.sessions[id].copyMode || cfg.sessions[id].draining));
+    if (!ids.length) return;
+    if (copyOn()) {
+      if (observing) return;
+      observing = true;
+      try { await copier.observe(); } finally { observing = false; }
+    }
+    const jobs = [];
+    for (const id of ids) {
+      const s = slot(id);
+      if (s.busy || s.copying) continue;
+      s.copying = true;
+      jobs.push(enqueue(id, () => copyStep(id)).finally(() => { s.copying = false; }));
+    }
+    await Promise.all(jobs);
+  }
+
   function engineFor(id) {
     const s = slot(id);
     if (!s.engine) {
@@ -358,12 +437,13 @@ function createHubTrader({
       ...(res?.ok ? {} : s.snapshot),
       login: rec?.login || '',
       connected: Boolean(res?.ok),
-      botRunning: Boolean(st.isRunning),
+      botRunning: rec?.copyMode ? rec.following === true : Boolean(st.isRunning),
       markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
       lotCap: normalizeMaxLot(rec?.maxLot),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
-      note: res?.ok ? '' : String(res?.error || 'ติดต่อ MT5 ไม่ได้'),
+      note: !res?.ok ? String(res?.error || 'ติดต่อ MT5 ไม่ได้')
+        : rec?.copyMode && !copier.status().ok ? 'รอสัญญาณกลาง: เครื่อง Server ยังอ่านบัญชี Admin ไม่ได้' : '',
       ...buildDashboard(st),
       ...(res?.ok ? {
         balance: res.balance,
@@ -501,7 +581,7 @@ function createHubTrader({
         await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot });
         if (Array.isArray(prefs.markets) && prefs.markets.length) await eng.setEnabledMarkets(prefs.markets.map(String));
       }
-      await applyOptions(eng);
+      await applyOptions(eng, id);
       await eng.setExecutionMode('MT5_LOCAL');
       let health = eng.getState().mt5Status;
       // เปิดครั้งแรกบนเครื่อง Server อาจใช้หลายนาที (MT5 compile ไฟล์ตัวเอง) รอได้ถึง 6 นาที ส่วนรหัสผิดซ้ำ 3 ครั้งให้จบเลย
@@ -520,7 +600,8 @@ function createHubTrader({
       cfg.sessions[id].ready = true;
       await save();
       // User กดปุ่ม "เชื่อมต่อและเริ่มเทรด" บนเว็บ: เชื่อมได้แล้วเริ่มบอทต่อให้เลย (17 ธ.ค. 2026 ผู้ใช้สั่ง)
-      if (remote.autoStart === true && !isExpired(cfg.sessions[id])) eng.startLoop();
+      if (copyOn()) Object.assign(cfg.sessions[id], { copyMode: true, following: remote.autoStart === true, since: now(), copies: {} });
+      else if (remote.autoStart === true && !isExpired(cfg.sessions[id])) eng.startLoop();
       await refreshSnapshot(id);
       report(id, 'READY');
     } catch (err) {
@@ -605,10 +686,14 @@ function createHubTrader({
       case 'START_BOT': {
         const health = await eng.refreshMt5Health();
         if (!health?.ok) throw new Error(health?.error || 'ติดต่อ MT5 ไม่ได้');
-        eng.startLoop();
+        const rec = cfg.sessions[id];
+        if (rec.copyMode) Object.assign(rec, { following: true, since: now() });
+        else eng.startLoop();
+        await save();
         return;
       }
       case 'STOP_BOT':
+        cfg.sessions[id].following = false;
         await stopEngine(id);
         try {
           await cancelBotPending(id);
@@ -633,6 +718,7 @@ function createHubTrader({
         await closeOne(id, Number(p.ticket));
         return;
       case 'CLOSE_ALL':
+        cfg.sessions[id].following = false;
         await closeEverything(id);
         return;
       default:
@@ -660,10 +746,12 @@ function createHubTrader({
   }
 
   /** ปรับ Engine ของ User ให้ตรงกับค่ากลางของ Admin เฉพาะตัวที่ต่าง (19 ธ.ค. 2026 ผู้ใช้สั่ง) */
-  async function applyOptions(eng) {
+  async function applyOptions(eng, id) {
     if (!eng.initialized) return;
     const st = eng.getState();
-    if (hubBlocked && [...hubBlocked].sort().join() !== [...(st.blockedMarkets || [])].sort().join()) await eng.setBlockedMarkets(hubBlocked);
+    // ระหว่างรอไม้ของบอทเดิมปิดให้หมดก่อนเข้าโหมดสัญญาณกลาง: ห้ามเปิดไม้ใหม่ทุกคู่
+    const blocked = cfg.sessions[id]?.draining ? ALL_MARKETS : hubBlocked;
+    if (blocked && [...blocked].sort().join() !== [...(st.blockedMarkets || [])].sort().join()) await eng.setBlockedMarkets(blocked);
     if (!hubOptions) return;
     const changed = HUB_OPTIONS.filter((key) => typeof hubOptions[key] === 'boolean' && (st[`${key}Enabled`] === true) !== hubOptions[key]);
     if (changed.length) await eng.setStrategyConfig(Object.fromEntries(changed.map((key) => [key, hubOptions[key]])));
@@ -704,7 +792,7 @@ function createHubTrader({
         // โปรแกรมเพิ่งเปิดใหม่: สร้าง Engine กลับมา บอทจะทำต่อเองถ้า User เปิดค้างไว้
         const eng = engineFor(id);
         if (!eng.initialized) eng.ensureInitialized().catch((err) => logError('hubTrader:resume', err, { sessionId: id }));
-        applyOptions(eng).catch((err) => logError('hubTrader:options', err, { sessionId: id }));
+        applyOptions(eng, id).catch((err) => logError('hubTrader:options', err, { sessionId: id }));
         if (now() - s.snapshotAt >= SNAPSHOT_MS) {
           s.busy = true;
           enqueue(id, async () => {
@@ -824,9 +912,15 @@ function createHubTrader({
     if (timer) schedule(300);
   }
 
+  let copyTimer = null;
   function start() {
     load();
     schedule();
+    // สัญญาณกลางต้องเร็วกว่ารอบ Sync: ตรวจทุก 1 วินาที
+    if (!copyTimer) {
+      copyTimer = setInterval(() => { copyTick().catch((err) => logError('hubTrader:copy', err)); }, 1000);
+      copyTimer.unref?.();
+    }
   }
 
   async function setMaxUsers(value) {
@@ -913,7 +1007,7 @@ function createHubTrader({
     };
   }
 
-  return { start, tick, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  return { start, tick, copyTick, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
 module.exports = { createHubTrader, buildDashboard, computeCapacity, decryptCredential, profileIdForSession };

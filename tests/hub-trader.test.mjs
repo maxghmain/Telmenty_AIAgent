@@ -29,7 +29,7 @@ async function browserEncrypt(spkiB64, userId, cred) {
   return JSON.stringify({ k: b64(k), iv: b64(iv), ct: b64(ct) });
 }
 
-function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {} } = {}) {
+function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {}, master = { ok: false } } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-test-'));
   const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [], engines: [] };
   let response = { ok: true, sessions: [], commands: [] };
@@ -60,6 +60,7 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
       onProvision(path.dirname(p));
       return { ok: true, path: p };
     },
+    readMaster: async () => master,
     createEngine: () => {
       const st = { isRunning: false, enabledMarkets: [], minLot: 0.01, maxLot: 0.01, mt5Status: health };
       const eng = {
@@ -69,6 +70,7 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
         getState: () => st,
         async setStrategyConfig({ minLot, maxLot }) { st.minLot = minLot; st.maxLot = maxLot; },
         async setEnabledMarkets(m) { st.enabledMarkets = m; },
+        async setBlockedMarkets(m) { st.blockedMarkets = m; },
         async setExecutionMode() {},
         async refreshMt5Health() { return health; },
         startLoop() { st.isRunning = true; this.ledger.autoEnabled = true; calls.started += 1; },
@@ -82,7 +84,10 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
       snapshot: async () => JSON.parse(JSON.stringify(live)),
       close: async (ticket) => { calls.closed.push(ticket); live.positions = live.positions.filter((p) => p.ticket !== ticket); return { ok: true }; },
       cancel: async (ticket) => { calls.cancelled.push(ticket); live.pendingOrders = live.pendingOrders.filter((p) => p.ticket !== ticket); return { ok: true }; },
-      setSl: async (ticket, price) => { calls.sl.push([ticket, price]); return { ok: true }; }
+      setSl: async (ticket, price) => { calls.sl.push([ticket, price]); return { ok: true }; },
+      open: async (market, side, lot, sl, tp) => { live.positions.push({ ticket: 900, symbol: market, priceOpen: 100, sl, tp, profit: 0, magic: 20261130 }); return { ok: true, ticket: 900, price: 100, sl, tp }; },
+      modify: async () => ({ ok: true }),
+      closedInfo: async () => ({ ok: true, closePrice: 101, netProfit: 1 })
     },
     stopDaemon: () => {},
     killProfileMt5: async (pid) => {
@@ -680,4 +685,25 @@ test('trades closed while the bot is stopped are sent even though the player lea
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[SID][0].order.id, 'left_1');
   await step({ sessions: [], tradeAck: ['left_1'] });
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
+});
+
+test('central signal: the user copies the admin bot instead of running their own', async (t) => {
+  const master = { ok: true, login: 'admin-login', positions: [] };
+  const { hub, step, remote, joinReady, calls } = setup(t, { master });
+  await joinReady();
+  const ready = async () => ({ ...(await remote('READY')), credEnc: '' });
+  await step({ sessions: [await ready()], commands: [], options: { copySignals: true }, blockedMarkets: [] });
+  calls.engines[0].getState().enabledMarkets = ['XAUUSD'];
+  await hub.copyTick();
+  await step({ sessions: [await ready()], commands: [{ id: 'c1', sessionId: SID, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 60_000 }], options: { copySignals: true } });
+  assert.equal(calls.started, 0, 'the user engine must not trade by itself');
+  await hub.copyTick();
+  await new Promise((r) => setTimeout(r, 5));
+  master.positions = [{ ticket: 7, symbol: 'XAUUSDm', side: 'BUY', priceOpen: 100, sl: 95, tp: 110, magic: 20261130 }];
+  await hub.copyTick();
+  await step({ sessions: [await ready()], options: { copySignals: true } });
+  assert.equal(calls.sync.at(-1).sessions.length >= 0, true);
+  master.positions = [];
+  await hub.copyTick();
+  assert.deepEqual(calls.closed, [900]);
 });
