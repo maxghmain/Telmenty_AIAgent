@@ -31,8 +31,10 @@ test('the cloud is built from bars 26 back, not from the newest ones', () => {
   assert.equal(evaluateCloudGuard({ marketId: 'XAUUSD', price: 4000, closedCandles: bars }).blocked, true);
 });
 
-test('other pairs and short history are never blocked', () => {
-  assert.equal(evaluateCloudGuard({ marketId: 'BTCUSD', price: 4000, closedCandles: flat(100) }).blocked, false);
+test('every traded pair is guarded, short history is never blocked', () => {
+  for (const marketId of ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD']) {
+    assert.equal(evaluateCloudGuard({ marketId, price: 4000, closedCandles: flat(100) }).blocked, true, marketId);
+  }
   assert.equal(evaluateCloudGuard({ marketId: 'XAUUSD', price: 4000, closedCandles: flat(77) }).blocked, false);
 });
 

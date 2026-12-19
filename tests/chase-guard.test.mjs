@@ -22,7 +22,7 @@ test('buying low and selling high stay allowed, including gold', () => {
   assert.equal(at('BUY', 185, 'XAUUSD'), true);
 });
 
-test('forex pairs and short history are never blocked', () => {
-  assert.equal(at('BUY', 199, 'EURUSD'), false);
+test('every traded pair is guarded, short history is never blocked', () => {
+  for (const m of ['USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD']) assert.equal(at('BUY', 199, m), true, m);
   assert.equal(evaluateChaseGuard({ marketId: 'BTCUSD', side: 'BUY', price: 199, closedCandles: closedCandles.slice(0, 10) }).blocked, false);
 });

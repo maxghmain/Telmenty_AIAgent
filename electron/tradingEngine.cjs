@@ -2023,7 +2023,8 @@ const MTF_AVG_STATS_TPSL = {
  * ตัวกันไล่ราคา (18 ธ.ค. 2026 ผู้ใช้สั่ง: บอทชอบ Buy บนยอดตอนกราฟกำลังลง) [RULE-17]
  * ดูกรอบ High-Low ของแท่ง M1 ที่ปิดแล้ว 30 แท่งล่าสุด: ห้าม Buy ใน 30% บนสุด และห้าม Sell ใน 30% ล่างสุด
  */
-const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['BTCUSD', 'XAUUSD'], lookbackBars: 30, edge: 0.7 });
+// ใช้กันยอดก้นและกันเมฆกับทุกคู่ (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+const CHASE_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD'], lookbackBars: 30, edge: 0.7 });
 
 function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles = [], config = CHASE_GUARD_CONFIG } = {}) {
   if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
@@ -2040,10 +2041,10 @@ function evaluateChaseGuard({ marketId = '', side = '', price = 0, closedCandles
 }
 
 /**
- * กันเมฆ Ichimoku เฉพาะทอง (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+ * กันเมฆ Ichimoku ทุกคู่ (เริ่มจากทอง) (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
  * ราคาอยู่ในเมฆ (Kumo) = ตลาดยังไม่เลือกข้าง จึงไม่เปิดไม้ใหม่ เมฆของแท่งปัจจุบันคำนวณจากข้อมูลเมื่อ 26 แท่งก่อน
  */
-const CLOUD_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD'], tenkan: 9, kijun: 26, senkouB: 52 });
+const CLOUD_GUARD_CONFIG = Object.freeze({ markets: ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD'], tenkan: 9, kijun: 26, senkouB: 52 });
 
 function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], config = CLOUD_GUARD_CONFIG } = {}) {
   if (!config.markets.includes(String(marketId || '').toUpperCase())) return { blocked: false };
@@ -2058,7 +2059,7 @@ function evaluateCloudGuard({ marketId = '', price = 0, closedCandles = [], conf
   const top = Math.max(spanA, spanB);
   const bottom = Math.min(spanA, spanB);
   if (price < bottom || price > top) return { blocked: false, top, bottom };
-  return { blocked: true, top, bottom, reason: `ข้าม: ราคาอยู่ในเมฆ Ichimoku (${bottom.toFixed(2)}–${top.toFixed(2)}) รอให้หลุดเมฆก่อน` };
+  return { blocked: true, top, bottom, reason: `ข้าม: ราคาอยู่ในเมฆ Ichimoku (${bottom.toFixed(top < 10 ? 5 : 3)}–${top.toFixed(top < 10 ? 5 : 3)}) รอให้หลุดเมฆก่อน` };
 }
 
 /**

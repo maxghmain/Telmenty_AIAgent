@@ -2693,16 +2693,16 @@ function renderTradingMonitor(state) {
       const on = enabledSet.has(sym);
       return `<button type="button" class="icon-btn btn-xs market-toggle-btn ${on ? 'active' : ''}" data-sym="${sym}" data-tip="${on ? 'คลิกเพื่อปิดการเทรด' : 'คลิกเพื่อเปิดการเทรด'} ${sym}" style="opacity:${on ? '1' : '0.45'};">${on ? '✓' : '✕'} ${sym}</button>`;
     }).join('');
-    // สวิตช์กันไล่ราคา BTC/ทอง (18 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นเปิด
+    // สวิตช์กันไล่ราคาทุกคู่ (18 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นเปิด
     const guardOn = state.chaseGuardEnabled !== false;
-    togglesEl.innerHTML += `<button type="button" class="icon-btn btn-xs chase-guard-btn ${guardOn ? 'active' : ''}" data-tip="ไม่ Buy ใกล้ยอด / ไม่ Sell ใกล้ก้นของ 30 นาทีล่าสุด (BTC, ทอง) • Don't buy tops or sell bottoms" style="margin-left:8px; opacity:${guardOn ? '1' : '0.45'};">${guardOn ? '✓' : '✕'} 🛡 กันไล่ราคา</button>`;
+    togglesEl.innerHTML += `<button type="button" class="icon-btn btn-xs chase-guard-btn ${guardOn ? 'active' : ''}" data-tip="ไม่ Buy ใกล้ยอด / ไม่ Sell ใกล้ก้นของ 30 นาทีล่าสุด (ทุกคู่) • Don't buy tops or sell bottoms" style="margin-left:8px; opacity:${guardOn ? '1' : '0.45'};">${guardOn ? '✓' : '✕'} 🛡 กันไล่ราคา</button>`;
     togglesEl.querySelector('.chase-guard-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ chaseGuard: latestTradingState?.chaseGuardEnabled === false });
       if (st) renderTradingMonitor(st);
     };
-    // กันเมฆ Ichimoku เฉพาะทอง (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นเปิด
+    // กันเมฆ Ichimoku ทุกคู่ (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นเปิด
     const cloudOn = state.cloudGuardEnabled !== false;
-    togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs cloud-guard-btn ${cloudOn ? 'active' : ''}" data-tip="ทอง: ไม่เปิดไม้ตอนราคาอยู่ในเมฆ Ichimoku • Gold: no entry inside the cloud" style="opacity:${cloudOn ? '1' : '0.45'};">${cloudOn ? '✓' : '✕'} ☁ กันเมฆทอง</button>`);
+    togglesEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs cloud-guard-btn ${cloudOn ? 'active' : ''}" data-tip="ทุกคู่: ไม่เปิดไม้ตอนราคาอยู่ในเมฆ Ichimoku • All pairs: no entry inside the cloud" style="opacity:${cloudOn ? '1' : '0.45'};">${cloudOn ? '✓' : '✕'} ☁ กันเมฆ</button>`);
     togglesEl.querySelector('.cloud-guard-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ cloudGuard: latestTradingState?.cloudGuardEnabled === false });
       if (st) renderTradingMonitor(st);
