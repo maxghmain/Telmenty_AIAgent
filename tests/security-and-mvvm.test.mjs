@@ -2589,7 +2589,7 @@ test('M5-Only Fractals (Up=SELL, Down=BUY), Auto Break-Even Trailing Stop & Min-
   const htmlSrc = fs.readFileSync(path.join(ROOT, 'src/index.html'), 'utf8');
   assert.match(htmlSrc, /trading-fractal-period/);
   assert.match(htmlSrc, /trading-min-lot/);
-  assert.match(htmlSrc, /trading-max-lot/);
+  assert.doesNotMatch(htmlSrc, /trading-max-lot/); // ช่อง Lot เหลือช่องเดียว (20 ธ.ค. 2026 ผู้ใช้สั่ง)
   assert.match(htmlSrc, /M1 \(1-MIN\)/);
 });
 

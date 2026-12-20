@@ -7053,7 +7053,8 @@ class AutoTradingEngine {
 
     const minLot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
     const maxLot = Math.max(minLot, Number(this.ledger.maxLot || minLot));
-    let reqLot = Math.max(minLot, Math.min(maxLot, Number(this.ledger.lotSize || minLot)));
+    // Lot ตามช่องตั้งค่าช่องเดียว (20 ธ.ค. 2026 ผู้ใช้สั่ง) ค่า lotSize เดิมที่ไม่มีช่องกรอกไม่ถูกใช้แล้ว [RULE-17]
+    let reqLot = minLot;
     const balance = (isMt5 && Number(this.ledger.mt5Status?.balance) > 0) ? Number(this.ledger.mt5Status.balance) : Number(this.ledger.balanceUsd || 500);
     // 3.6) ไม่มีการพักเทรดตามกำไรรายวัน: ให้บอทเทรดได้ตลอด 24 ชม. (ถอด Daily Profit Lock ออก 17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-28]
     // 3.7) สำหรับ 5 คู่ที่ไม่ใช่ BTCUSD: ลด Lot ช่วงค่ำ NY (19:00-01:59 ICT) 50% และคุม Risk-Cap 1.5% (17 ธ.ค. 2026 ผู้ใช้สั่ง)

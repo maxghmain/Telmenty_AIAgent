@@ -2593,10 +2593,6 @@ function renderTradingMonitor(state) {
   if (minLotInput && document.activeElement !== minLotInput && state.minLot != null) {
     minLotInput.value = Number(state.minLot).toFixed(2);
   }
-  const maxLotInput = $('trading-max-lot');
-  if (maxLotInput && document.activeElement !== maxLotInput && state.maxLot != null) {
-    maxLotInput.value = Number(state.maxLot).toFixed(2);
-  }
   const scanSel = $('trading-scan-interval');
   if (scanSel && document.activeElement !== scanSel && state.scanIntervalMs != null) {
     scanSel.value = String(state.scanIntervalMs);
@@ -3439,11 +3435,12 @@ async function init() {
     $('btn-trading-save-strategy').onclick = async () => {
       const fractalPeriod = Math.max(1, Math.min(5, Math.round(Number($('trading-fractal-period')?.value || 2))));
       const minLot = Math.max(0.01, Math.min(100, Number($('trading-min-lot')?.value || 0.01)));
-      const maxLot = Math.max(minLot, Math.min(100, Number($('trading-max-lot')?.value || 1.0)));
+      // ช่อง Lot ช่องเดียว: ส่ง min = max ให้บอทออกตามที่ตั้ง (20 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const maxLot = minLot;
       const scanIntervalMs = Math.max(1000, Math.min(60000, Math.round(Number($('trading-scan-interval')?.value || 1000))));
       const st = await api.setTradingStrategyConfig?.({ fractalPeriod, minLot, maxLot, scanIntervalMs });
       if (st) renderTradingMonitor(st);
-      showToast(`บันทึก M5 Fractals (P${fractalPeriod}) • Scan ${(st?.scanIntervalMs || scanIntervalMs) / 1000}s • Lot ${minLot.toFixed(2)}–${maxLot.toFixed(2)} เรียบร้อย`);
+      showToast(`บันทึก M5 Fractals (P${fractalPeriod}) • Scan ${(st?.scanIntervalMs || scanIntervalMs) / 1000}s • Lot ${minLot.toFixed(2)} เรียบร้อย`);
     };
   }
   if ($('btn-trading-strategy-mode')) {
