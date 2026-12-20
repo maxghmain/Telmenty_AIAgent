@@ -6515,9 +6515,8 @@ class AutoTradingEngine {
       pos.peakMove = Math.max(Number(pos.peakMove || 0), move);
       pos.reverseLevel = followReverseLevel(pos, price, levels);
 
-      // ปิดเก็บกำไรได้ต่อเมื่อกำไรไม้นี้พ้นขาดทุนสะสมของรอบ
-      const openPnl = Number.isFinite(Number(pos.mt5Profit)) && live ? Number(pos.mt5Profit) : move * pos.units;
-      const peakExit = isPeakExit(pos.peakMove, move) && Number(state.net || 0) + openPnl > 0;
+      // ขาดทุนสะสมทยอยคืนทีละไม้ ไม่ต้องรอไม้เดียวคืนครบ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const peakExit = isPeakExit(pos.peakMove, move);
       const reverse = !peakExit && isReverseHit(pos.side, price, pos.reverseLevel);
       if (peakExit || reverse) {
         let ok = true;
@@ -10212,9 +10211,8 @@ class AutoTradingEngine {
               pos.reverseLevel = followReverseLevel(pos, to, levels);
               const move = profitAt(to) / units;
               pos.peakMove = Math.max(pos.peakMove, move);
-              const keepMove = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace);
-              if (isPeakExit(pos.peakMove, move) && cycle.net + keepMove * units > 0) {
-                const keep = keepMove + spread;
+              if (isPeakExit(pos.peakMove, move)) {
+                const keep = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace) + spread;
                 close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, 'BREAKOUT_PEAK_RETRACE', idx, at);
                 closedByPeak = true;
               } else if (isReverseHit(pos.side, to, pos.reverseLevel)) {

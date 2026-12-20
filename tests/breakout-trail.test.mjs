@@ -86,7 +86,7 @@ test('wait levels are the nearest pivot below and above the last close', () => {
   assert.equal(waitLevels(bars.slice(0, 30)), null);
 });
 
-test('live cycle: holds a winner until it covers the loss, then waits for support', async (t) => {
+test('live cycle: recovers the loss step by step, then waits for support', async (t) => {
   const engine = await makeEngine(t);
   engine.loadBreakoutM15 = async () => Array.from({ length: 60 }, (_, i) => ({
     openTime: i * 900_000, high: i === 30 ? 103000 : 100100 + i / 1000, low: i === 20 ? 97000 : 100000 + i / 1000, close: 100050
@@ -98,9 +98,15 @@ test('live cycle: holds a winner until it covers the loss, then waits for suppor
   state().net = -100000;
   await run(101200);
   await run(100800);
-  assert.equal(mine().length, 1, 'profit does not cover the loss yet');
-  state().net = -0.01;
+  assert.equal(mine().length, 0, 'a winner closes even while the loss is larger');
+  const won = engine.ledger.closedTrades[0].pnlUsd;
+  assert.ok(won > 0);
+  assert.deepEqual([state().net, state().wait], [Number((won - 100000).toFixed(2)), false]);
+  delete state().BUY;
   await run(100800);
+  state().net = -0.01;
+  await run(102000);
+  await run(101500);
   assert.equal(mine().length, 0);
   assert.deepEqual([state().net, state().wait], [0, true]);
   await run(100800);
