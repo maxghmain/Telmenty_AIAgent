@@ -155,7 +155,7 @@ function createCpuSampler(os) {
   };
 }
 
-function createHubTrader({ readMaster = async () => ({ ok: false }),
+function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins = async () => [],
   home,
   os,
   safeStorage,
@@ -236,7 +236,30 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
    * ไม้ที่ปิดไปแล้วบน MT5 ขณะที่บอทไม่ได้วนรอบ (User กดปิด / ชน SL-TP ตอนบอทหยุด) ให้ engine บันทึกเข้าประวัติ
    * ก่อนโปรไฟล์ถูกลบ ไม่ทำตอนบอทยังวิ่งอยู่ เพราะรอบสแกนบันทึกเองแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง)
    */
+  // ---- บัญชี MT5 เดียวกับ Admin: บอท Hub ห้ามแตะ ไม่เช่นนั้นคำสั่งซ้อนกัน (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] ----
+  const SHARED_NOTE = 'บัญชี MT5 นี้โปรแกรมฝั่ง Admin ใช้เทรดอยู่ บอทบนเว็บหยุดเพื่อไม่ให้คำสั่งซ้อนกัน กรุณาใช้บัญชีอื่น';
+
+  async function isAdminAccount(login) {
+    const list = await adminLogins().catch((err) => { logError('hubTrader:adminLogins', err); return []; });
+    return list.map(String).includes(String(login));
+  }
+
+  async function markSharedAccounts() {
+    for (const [id, rec] of Object.entries(cfg.sessions)) {
+      const shared = await isAdminAccount(rec.login);
+      if (shared === (rec.sharedAccount === true)) continue;
+      rec.sharedAccount = shared;
+      if (shared) {
+        // หยุดเฉยๆ ไม่ยกเลิกหรือปิดอะไร เพราะคำสั่งในบัญชีเป็นของบอท Admin
+        Object.assign(rec, { following: false, draining: false, copyMode: false, copies: {} });
+        runtime.get(id)?.engine?.stopLoop();
+      }
+      await save();
+    }
+  }
+
   async function recordClosedTrades(id) {
+    if (cfg.sessions[id]?.sharedAccount) return;
     try {
       if (!cfg.sessions[id]?.ready) return;
       const eng = engineFor(id);
@@ -374,7 +397,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
   async function copyStep(id) {
     const rec = cfg.sessions[id];
     // ยังไม่เคยได้ค่าจากเว็บ (เพิ่งเปิดโปรแกรม) ห้ามเดาว่าโหมดถูกปิด
-    if (!rec?.ready || !hubOptions) return;
+    if (!rec?.ready || !hubOptions || rec.sharedAccount) return;
     const eng = engineFor(id);
     await eng.ensureInitialized();
     const auth = await getMt5Auth(profileIdForSession(id));
@@ -462,7 +485,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
       lotCap: normalizeMaxLot(rec?.maxLot),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
-      note: !res?.ok ? String(res?.error || 'ติดต่อ MT5 ไม่ได้')
+      note: rec?.sharedAccount ? SHARED_NOTE : !res?.ok ? String(res?.error || 'ติดต่อ MT5 ไม่ได้')
         : rec?.copyMode && !copier.status().ok ? 'รอสัญญาณกลาง: เครื่อง Server ยังอ่านบัญชี Admin ไม่ได้' : '',
       ...buildDashboard(st),
       ...(res?.ok ? {
@@ -481,6 +504,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
    * ไม่แตะไม้ที่เปิดอยู่ และไม่แตะคำสั่งที่ User ตั้งเอง (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
    */
   async function cancelBotPending(id, snap = null) {
+    if (cfg.sessions[id]?.sharedAccount) return;
     const auth = await getMt5Auth(profileIdForSession(id));
     const res = snap || await bridge.snapshot(auth);
     if (!res?.ok) throw new Error(res?.error || 'ติดต่อ MT5 ไม่ได้');
@@ -568,6 +592,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
     try {
       const cred = decryptCredential(ensureKeys().privateKey, remote.credEnc, remote.userId);
       const pid = profileIdForSession(id);
+      if (await isAdminAccount(cred.login)) throw new Error(SHARED_NOTE);
       cfg.sessions[id] = {
         userId: remote.userId, username: remote.username, broker: remote.broker, login: cred.login, ready: false, createdAt: now(),
         allowReal: remote.allowReal === true, maxLot: normalizeMaxLot(remote.maxLot), expiresAt: Math.max(0, Number(remote.expiresAt) || 0)
@@ -670,6 +695,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
   }
 
   async function closeEverything(id) {
+    if (cfg.sessions[id]?.sharedAccount) throw new Error(SHARED_NOTE);
     // รอรอบสแกนที่ค้างจบก่อน ไม่เช่นนั้นบอทอาจเปิดไม้ใหม่ตามหลังการปิดทุกไม้ (17 ธ.ค. 2026 แก้จากรีวิว)
     await stopEngine(id);
     const auth = await getMt5Auth(profileIdForSession(id));
@@ -685,6 +711,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
 
   /** ปิดไม้เดียวตาม ticket ที่ User กดบนเว็บ ไม้ที่ปิดไปแล้ว (เช่น ชน SL ก่อน) ถือว่าสำเร็จ */
   async function closeOne(id, ticket) {
+    if (cfg.sessions[id]?.sharedAccount) throw new Error(SHARED_NOTE);
     const auth = await getMt5Auth(profileIdForSession(id));
     const has = (snap) => (snap.positions || []).some((p) => Number(p.ticket) === ticket);
     const before = await bridge.snapshot(auth);
@@ -699,6 +726,10 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
     if (!isEnabled() || !cfg.sessions[id]?.ready) throw new Error('Session ยังไม่พร้อมบน Server นี้');
     if (Number(cmd.expiresAt) <= now()) throw new Error('คำสั่งหมดอายุก่อนถึงคิว');
     if (cmd.type === 'START_BOT' && isExpired(cfg.sessions[id])) throw new Error('หมดอายุการใช้งาน กรุณาติดต่อแอดมิน');
+    if (await isAdminAccount(cfg.sessions[id].login)) {
+      await markSharedAccounts();
+      throw new Error(SHARED_NOTE);
+    }
     const eng = engineFor(id);
     await eng.ensureInitialized();
     const p = cmd.payload || {};
@@ -851,6 +882,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
     if (ticking) return ticking;
     ticking = (async () => {
       load();
+      await markSharedAccounts();
       const accepting = cfg.enabled && isAdmin();
       const startingCount = Object.values(cfg.sessions).filter((r) => !r.ready).length;
       const capacity = accepting

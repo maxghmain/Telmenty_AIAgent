@@ -29,7 +29,7 @@ async function browserEncrypt(spkiB64, userId, cred) {
   return JSON.stringify({ k: b64(k), iv: b64(iv), ct: b64(ct) });
 }
 
-function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {}, master = { ok: false } } = {}) {
+function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {}, master = { ok: false }, adminLogins = [] } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-test-'));
   const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [], engines: [] };
   let response = { ok: true, sessions: [], commands: [] };
@@ -61,6 +61,7 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
       return { ok: true, path: p };
     },
     readMaster: async () => master,
+    adminLogins: async () => adminLogins,
     createEngine: () => {
       const st = { isRunning: false, enabledMarkets: [], minLot: 0.01, maxLot: 0.01, mt5Status: health };
       const eng = {
@@ -706,4 +707,19 @@ test('central signal: the user copies the admin bot instead of running their own
   master.positions = [];
   await hub.copyTick();
   assert.deepEqual(calls.closed, [900]);
+});
+
+test('the hub never touches an MT5 account the admin program is using', async (t) => {
+  const adminLogins = [];
+  const { step, remote, joinReady, calls } = setup(t, { adminLogins, snapshot: { pendingOrders: [{ ticket: 5, magic: 20261130 }] } });
+  await joinReady();
+  const ready = async () => ({ ...(await remote('READY')), credEnc: '' });
+  calls.engines[0].startLoop();
+  adminLogins.push(CRED.login);
+  await step({ sessions: [await ready()], commands: [{ id: 'c1', sessionId: SID, type: 'CLOSE_ALL', payload: {}, expiresAt: Date.now() + 60_000 }] });
+  assert.equal(calls.engines[0].getState().isRunning, false);
+  assert.deepEqual([calls.closed, calls.cancelled], [[], []]);
+  await step({ sessions: [await ready()] });
+  const report = calls.sync.at(-1).sessions[0];
+  assert.match(JSON.stringify(report), /คำสั่งซ้อนกัน/);
 });

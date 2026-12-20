@@ -4019,6 +4019,18 @@ function ensureHubTrader() {
       logError: logAppError
     }),
     getMt5Auth: (pid) => getDecryptedMt5Auth(pid),
+    // เลขบัญชี MT5 ที่โปรแกรมฝั่ง Admin ใช้อยู่ บอท Hub ต้องไม่แตะ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
+    adminLogins: async () => {
+      const logins = [];
+      for (const [pid, eng] of tradingEngines) {
+        const auth = await getDecryptedMt5Auth(pid);
+        let login = auth.login;
+        // ไม่ได้บันทึกเลขบัญชีไว้ (ใช้ MT5 ที่ล็อกอินค้าง): อ่านจาก MT5 เฉพาะตอนบอททำงาน
+        if (!login && eng.getState().isRunning) login = (await mt5BridgeApi.getMt5OrderManagerSnapshot(auth))?.login;
+        if (login) logins.push(String(login));
+      }
+      return logins;
+    },
     // สัญญาณกลาง: อ่านไม้ของบอทจากบัญชีที่โปรแกรมเครื่องนี้ (Admin) เทรดอยู่ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
     readMaster: async () => mt5BridgeApi.getMt5OrderManagerSnapshot(await ensureTradingEngine().getMt5Auth()),
     bridge: {
