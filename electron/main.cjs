@@ -3942,6 +3942,7 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
     eng = new AutoTradingEngine({
       dataDir: getProfileDataDir(pid),
       getMt5Auth: () => getDecryptedMt5Auth(pid),
+      onOrderIntent: (order) => (pid === activeTradingProfileId ? hubTraderService?.masterIntent(order) : null),
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,

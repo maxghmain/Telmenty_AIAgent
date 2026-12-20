@@ -75,3 +75,31 @@ test('a failed read of the admin account never closes copies', async () => {
   await w.step();
   assert.equal(w.mine.length, 1);
 });
+
+test('an order sent together with the admin is linked to the admin ticket and followed', async () => {
+  const w = world();
+  await w.step();
+  const key = w.copier.begin({ symbol: 'XAUUSD', side: 'BUY', sl: 95, tp: 110 });
+  await w.copier.openIntent(w.rec, key, { auth: {}, accountLogin: '2', following: true, lot: 0.02, markets: ['XAUUSD'] });
+  assert.equal(w.orders.length, 1);
+  w.master.positions = [pos(7)];
+  await w.step(); // admin result not back yet: no second order
+  w.copier.settle(key, { ok: true, ticket: 7 });
+  await w.step();
+  assert.equal(w.orders.length, 1);
+  assert.deepEqual([w.mine[0].sl, w.mine[0].tp], [96, 111]);
+  w.master.positions = [];
+  await w.step();
+  assert.equal(w.mine.length, 0);
+});
+
+test('when the admin order fails the orders sent with it are closed', async () => {
+  const w = world();
+  await w.step();
+  const key = w.copier.begin({ symbol: 'XAUUSD', side: 'BUY', sl: 95, tp: 110 });
+  await w.copier.openIntent(w.rec, key, { auth: {}, accountLogin: '2', following: true, lot: 0.02, markets: ['XAUUSD'] });
+  w.copier.settle(key, { ok: false });
+  await w.step();
+  assert.equal(w.mine.length, 0);
+  assert.equal(w.records.length, 1);
+});

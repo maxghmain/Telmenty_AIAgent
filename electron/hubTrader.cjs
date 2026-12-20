@@ -343,6 +343,34 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
   });
   const copyOn = () => hubOptions?.copySignals === true;
 
+  /** Admin กำลังเปิดไม้: ส่งของผู้ใช้ทุกคนในจังหวะเดียวกัน คืนฟังก์ชันรับผลคำสั่งของ Admin */
+  function masterIntent(order) {
+    if (!isEnabled() || !copyOn()) return null;
+    const key = copier.begin(order);
+    if (!key) return null;
+    for (const id of Object.keys(cfg.sessions)) {
+      const rec = cfg.sessions[id];
+      if (!rec.ready || !rec.copyMode || rec.following !== true || isExpired(rec)) continue;
+      enqueue(id, async () => {
+        if (await copier.openIntent(rec, key, await copyContext(id))) await save();
+      });
+    }
+    return (res) => copier.settle(key, res);
+  }
+
+  async function copyContext(id) {
+    const rec = cfg.sessions[id];
+    const st = engineFor(id).getState();
+    return {
+      auth: await getMt5Auth(profileIdForSession(id)),
+      accountLogin: rec.login,
+      following: rec.following === true && !isExpired(rec),
+      lot: Math.min(normalizeMaxLot(rec.maxLot), Number(st.minLot) || 0.01),
+      markets: (st.enabledMarkets || []).filter((m) => !(hubBlocked || []).includes(m)),
+      record: (order) => queueTrade(id, order)
+    };
+  }
+
   async function copyStep(id) {
     const rec = cfg.sessions[id];
     // ยังไม่เคยได้ค่าจากเว็บ (เพิ่งเปิดโปรแกรม) ห้ามเดาว่าโหมดถูกปิด
@@ -373,15 +401,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
       await eng.setBlockedMarkets(hubBlocked || []);
       await save();
     }
-    const st = eng.getState();
-    const changed = await copier.sync(rec, {
-      auth,
-      accountLogin: rec.login,
-      following: rec.following === true && !isExpired(rec),
-      lot: Math.min(normalizeMaxLot(rec.maxLot), Number(st.minLot) || 0.01),
-      markets: (st.enabledMarkets || []).filter((m) => !(hubBlocked || []).includes(m)),
-      record: (order) => queueTrade(id, order)
-    });
+    const changed = await copier.sync(rec, await copyContext(id));
     if (changed) await save();
   }
 
@@ -1007,7 +1027,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }),
     };
   }
 
-  return { start, tick, copyTick, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  return { start, tick, copyTick, masterIntent, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
 module.exports = { createHubTrader, buildDashboard, computeCapacity, decryptCredential, profileIdForSession };

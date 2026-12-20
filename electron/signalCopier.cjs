@@ -22,12 +22,33 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
   /** ticket ต้นทาง -> เวลาที่เห็นครั้งแรก (0 = มีอยู่ก่อนเริ่มเฝ้า ไม่คัดลอก) */
   let seen = new Map();
   let login = '';
-  let master = { ok: false, login: '', positions: new Map() };
+  let master = { ok: false, login: '', positions: new Map(), at: 0 };
+  /** คำสั่งที่ Admin กำลังส่ง (ส่งให้ผู้ใช้พร้อมกัน) และ ticket ต้นทางที่ส่งไปแล้ว */
+  const intents = new Map();
+  const handled = new Set();
+  let seq = 0;
+
+  function begin({ symbol, side, sl, tp }) {
+    const market = marketOf(symbol);
+    if (!master.ok || !market) return null;
+    const key = `intent:${now()}:${++seq}`;
+    intents.set(key, { market, side: String(side).toUpperCase(), sl: Number(sl) || 0, tp: Number(tp) || 0, login: master.login, done: false, ticket: '', doneAt: 0 });
+    return key;
+  }
+
+  function settle(key, res) {
+    const intent = intents.get(key);
+    if (!intent) return;
+    Object.assign(intent, { done: true, doneAt: now(), ticket: res?.ok && res.ticket ? String(res.ticket) : '' });
+    if (intent.ticket) handled.add(intent.ticket);
+  }
 
   async function observe() {
+    const at = now();
+    for (const [k, i] of intents) if (i.done && at - i.doneAt > 60_000) intents.delete(k);
     const res = await readMaster().catch((err) => ({ ok: false, error: err?.message }));
     if (!res?.ok || !res.login) {
-      master = { ok: false, login: '', positions: new Map() };
+      master = { ok: false, login: '', positions: new Map(), at };
       return master;
     }
     const first = String(res.login) !== login;
@@ -41,7 +62,7 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
       if (!seen.has(key)) seen.set(key, first ? 0 : now());
     }
     for (const key of seen.keys()) if (!positions.has(key)) seen.delete(key);
-    master = { ok: true, login, positions };
+    master = { ok: true, login, positions, at };
     return master;
   }
 
@@ -87,8 +108,8 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
     delete rec.copies[key];
   }
 
-  async function open(rec, key, src, { auth, lot, accountLogin }) {
-    if (String(accountLogin) === master.login) return; // บัญชีเดียวกับ Admin จะกลายเป็นไม้ซ้อน
+  async function open(rec, key, src, { auth, lot, accountLogin }, masterLogin = master.login) {
+    if (String(accountLogin) === masterLogin) return; // บัญชีเดียวกับ Admin จะกลายเป็นไม้ซ้อน
     const market = marketOf(src.symbol);
     const side = String(src.side).toUpperCase();
     const res = await bridge.open(market, side, lot, Number(src.sl) || 0, Number(src.tp) || 0, auth);
@@ -97,10 +118,46 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
     const mine = (snap?.positions || []).find((p) => Number(p.ticket) === Number(res.ticket));
     const copy = {
       ticket: Number(res.ticket), market, side, lot, entry: Number(mine?.priceOpen || res.price), sl: Number(res.sl) || 0, tp: Number(res.tp) || 0,
-      offsets: '', openedAt: now(), masterLogin: master.login
+      offsets: '', openedAt: now(), masterLogin
     };
     rec.copies[key] = copy;
-    await moveStops(copy, src, auth);
+    if (src.priceOpen) await moveStops(copy, src, auth);
+  }
+
+  /** เปิดไม้ของผู้ใช้ทันทีที่ Admin เริ่มส่งคำสั่ง ยังไม่รู้ ticket ต้นทาง */
+  async function openIntent(rec, key, { auth, accountLogin, following, lot, markets }) {
+    const intent = intents.get(key);
+    rec.copies = rec.copies || {};
+    if (!intent || !following || !markets.includes(intent.market)) return false;
+    await open(rec, key, { symbol: intent.market, side: intent.side, sl: intent.sl, tp: intent.tp }, { auth, lot, accountLogin }, intent.login)
+      .catch((err) => logError('signalCopier:open', err));
+    return Boolean(rec.copies[key]);
+  }
+
+  /** ผูกไม้ที่ส่งพร้อมกันเข้ากับ ticket ของ Admin ถ้าคำสั่ง Admin ไม่ผ่านให้ปิดไม้ผู้ใช้ทันที */
+  async function link(rec, auth, record) {
+    let changed = false;
+    for (const key of Object.keys(rec.copies).filter((k) => k.startsWith('intent:'))) {
+      const copy = rec.copies[key];
+      const intent = intents.get(key);
+      if (!intent) {
+        // โปรแกรมปิดระหว่างรอผล: ปล่อยให้ SL/TP ที่โบรกเกอร์ดูแล
+        delete rec.copies[key];
+        logError('signalCopier:link', new Error(`ไม้ ${copy.ticket} ไม่ทราบไม้ต้นทาง`));
+      } else if (!intent.done) {
+        continue;
+      } else if (intent.ticket) {
+        rec.copies[intent.ticket] = Object.assign(copy, { after: intent.doneAt });
+        delete rec.copies[key];
+        rec.skipped = [...rec.skipped, intent.ticket].slice(-SKIPPED_MAX);
+      } else {
+        const res = await bridge.close(copy.ticket, auth);
+        if (!res?.ok) { logError('signalCopier:close', new Error(res?.error || 'ปิดไม้ที่ต้นทางไม่ผ่านไม่สำเร็จ')); continue; }
+        await finish(rec, key, auth, record);
+      }
+      changed = true;
+    }
+    return changed;
   }
 
   /**
@@ -111,8 +168,8 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
     rec.copies = rec.copies || {};
     rec.skipped = rec.skipped || [];
     if (!master.ok) return false;
-    let changed = false;
-    const keys = Object.keys(rec.copies);
+    let changed = await link(rec, auth, record);
+    const keys = Object.keys(rec.copies).filter((k) => !k.startsWith('intent:'));
     if (keys.length) {
       const moved = keys.some((k) => !master.positions.has(k) || rec.copies[k].offsets !== offsets(master.positions.get(k)));
       if (moved || now() - (rec.checkedAt || 0) >= CHECK_MS) {
@@ -127,6 +184,7 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
             Object.assign(copy, { lastProfit: live.profit, lastPrice: live.priceCurrent });
             if (copy.masterLogin !== master.login) continue; // Admin สลับบัญชี: ห้ามเดาว่าไม้ต้นทางปิดแล้ว
             const src = master.positions.get(key);
+            if (!src && master.at <= (copy.after || 0)) continue; // ภาพบัญชี Admin ยังเก่ากว่าคำสั่ง
             if (src) {
               changed = (await moveStops(copy, src, auth)) || changed;
             } else {
@@ -143,6 +201,8 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
       const at = seen.get(key);
       if (!at || at < (rec.since || 0) || now() - at > FRESH_MS || rec.copies[key] || rec.skipped.includes(key)) continue;
       if (!markets.includes(marketOf(src.symbol))) continue;
+      const side = String(src.side).toUpperCase();
+      if (handled.has(key) || [...intents.values()].some((i) => !i.done && i.market === marketOf(src.symbol) && i.side === side)) continue;
       rec.skipped = [...rec.skipped, key].slice(-SKIPPED_MAX);
       changed = true;
       await open(rec, key, src, { auth, lot, accountLogin }).catch((err) => logError('signalCopier:open', err));
@@ -150,7 +210,7 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
     return changed;
   }
 
-  return { observe, sync, status: () => ({ ok: master.ok, login: master.login, open: master.positions.size }) };
+  return { observe, sync, begin, settle, openIntent, status: () => ({ ok: master.ok, login: master.login, open: master.positions.size }) };
 }
 
 module.exports = { createSignalCopier, marketOf, BOT_MAGIC };

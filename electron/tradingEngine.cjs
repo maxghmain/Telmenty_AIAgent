@@ -4948,7 +4948,24 @@ function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
 }
 
 class AutoTradingEngine {
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
+  /** ส่งคำสั่งเปิดไม้ของบอท พร้อมแจ้งโหมดสัญญาณกลางให้บัญชีผู้ใช้ส่งในจังหวะเดียวกัน (20 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  async sendBotOrder(params) {
+    let settle = null;
+    try {
+      settle = this.onOrderIntent?.({ symbol: params.symbol, side: params.side, sl: params.sl, tp: params.tp }) || null;
+    } catch (err) {
+      this.logError?.('tradingEngine:orderIntent', err);
+    }
+    let res = null;
+    try {
+      res = await sendMt5Order(params);
+      return res;
+    } finally {
+      settle?.(res);
+    }
+  }
+
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
     this.dataDir = dataDir;
     this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
@@ -4956,6 +4973,7 @@ class AutoTradingEngine {
     this.aiMemory = { version: '2.70.0', updatedAt: null, buckets: {} };
     this.onStateUpdate = typeof onStateUpdate === 'function' ? onStateUpdate : () => {};
     this.logError = typeof logError === 'function' ? logError : () => {};
+    this.onOrderIntent = typeof onOrderIntent === 'function' ? onOrderIntent : null;
     this.getMt5Auth = typeof getMt5Auth === 'function' ? getMt5Auth : async () => ({});
     this.askAiAnalyst = typeof askAiAnalyst === 'function' ? askAiAnalyst : null;
     this.askAiTrailingSl = typeof askAiTrailingSl === 'function' ? askAiTrailingSl : null;
@@ -5947,7 +5965,7 @@ class AutoTradingEngine {
       let canRecord = true;
 
       if (this.ledger.executionMode === 'MT5_LOCAL') {
-        const mt5Res = await sendMt5Order({
+        const mt5Res = await this.sendBotOrder({
           symbol: marketId,
           side: reverseSide,
           lot,
@@ -6055,7 +6073,7 @@ class AutoTradingEngine {
       let canRecord = true;
 
       if (this.ledger.executionMode === 'MT5_LOCAL') {
-        const mt5Res = await sendMt5Order({
+        const mt5Res = await this.sendBotOrder({
           symbol: marketId,
           side: reverseSide,
           lot,
@@ -7069,7 +7087,7 @@ class AutoTradingEngine {
     // ผู้ใช้อาจเพิ่งกดปิดคู่นี้ระหว่างรอบสแกน: เช็คค่าล่าสุดอีกครั้งก่อนส่ง Order
     if (!this.tradableMarkets().includes(marketId)) return;
     if (isMt5) {
-      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         const errMsg = String(res?.error || res?.code || 'MT5 error');
@@ -7359,7 +7377,7 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         this.mtfErrAt[marketId] = nowMs;
@@ -7565,7 +7583,7 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         this.aiVisionErrAt[marketId] = nowMs;
@@ -7770,7 +7788,7 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await sendMt5Order({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         st.lastErrorAt = nowMs;
@@ -8681,7 +8699,7 @@ class AutoTradingEngine {
               let revBrokerSym = pos.brokerSymbol || marketId;
               let revOpened = true;
               if (this.ledger.executionMode === 'MT5_LOCAL') {
-                const mt5Rev = await sendMt5Order({
+                const mt5Rev = await this.sendBotOrder({
                   symbol: marketId,
                   side: revSide,
                   lot: Number(pos.lot || 0.01),
@@ -9240,7 +9258,7 @@ class AutoTradingEngine {
             if (pendSetup.executionType === 'MARKET') {
               if (this.ledger.executionMode === 'MT5_LOCAL') {
                 const auth = await this.getMt5Auth().catch(() => ({}));
-                const mt5Res = await sendMt5Order({
+                const mt5Res = await this.sendBotOrder({
                   symbol: marketId,
                   side: effectiveSignal,
                   lot: orderLot,
