@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { breakoutLevels, nextReverseLevel, isPeakExit, backstopStops } = require('../electron/breakoutTrail.cjs');
+const { breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
 const { AutoTradingEngine, TRADING_MARKETS } = require('../electron/tradingEngine.cjs');
 
 /** แท่ง M1 นิ่งๆ กรอบ 100000-100100 จบที่เวลาปัจจุบัน */
@@ -38,9 +38,8 @@ test('levels sit just outside the previous closed bar, and the reverse level onl
   assert.equal(nextReverseLevel('SELL', 120, levels), 111);
 });
 
-test('peak exit needs only a profit peak and a 30% give-back', () => {
-  assert.equal(isPeakExit(0, -50), false);
-  assert.equal(isPeakExit(10, 7), true);
+test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
+  assert.equal(isPeakExit(499, 0), false);
   assert.equal(isPeakExit(1000, 701), false);
   assert.equal(isPeakExit(1000, 700), true);
 });
@@ -69,6 +68,46 @@ test('live cycle: opens on a break, reverses on the other side, closes on the pu
   await run(99400);
   assert.equal(mine().length, 0);
   assert.equal(engine.ledger.closedTrades[0].closeReason, 'BREAKOUT_PEAK_RETRACE');
+});
+
+test('losses carry over until a cycle ends in profit', () => {
+  const state = settleCycle(settleCycle({}, -3), 2);
+  assert.deepEqual(state, { net: -1, wait: false });
+  assert.deepEqual(settleCycle(state, 1), { net: 0, wait: false });
+  assert.deepEqual(settleCycle(state, 0.5), { net: 0, wait: true });
+});
+
+test('wait levels are the nearest pivot below and above the last close', () => {
+  const bars = Array.from({ length: 60 }, (_, i) => ({ openTime: i * 900_000, high: 1010 + i / 1000, low: 990 + i / 1000, close: 1000 }));
+  bars[20].low = 900;
+  bars[30].high = 1100;
+  const sr = waitLevels(bars);
+  assert.ok(sr.support <= 990 && sr.resistance >= 1010);
+  assert.equal(waitLevels(bars.slice(0, 30)), null);
+});
+
+test('live cycle: holds a winner until it covers the loss, then waits for support', async (t) => {
+  const engine = await makeEngine(t);
+  engine.loadBreakoutM15 = async () => Array.from({ length: 60 }, (_, i) => ({
+    openTime: i * 900_000, high: i === 30 ? 103000 : 100100 + i / 1000, low: i === 20 ? 97000 : 100000 + i / 1000, close: 100050
+  }));
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  const state = () => engine.ledger.breakoutState.BTCUSD;
+  await run(100120);
+  state().net = -100000;
+  await run(101200);
+  await run(100800);
+  assert.equal(mine().length, 1, 'profit does not cover the loss yet');
+  state().net = -0.01;
+  await run(100800);
+  assert.equal(mine().length, 0);
+  assert.deepEqual([state().net, state().wait], [0, true]);
+  await run(100800);
+  assert.equal(mine().length, 0, 'a break alone no longer opens');
+  await run(engine.ledger.latestAnalyses.BTCUSD.chartLines.supports[0]);
+  assert.equal(mine()[0].side, 'BUY');
+  assert.equal(state().wait, false);
 });
 
 test('the switch only covers BTC and is off by default', async (t) => {
