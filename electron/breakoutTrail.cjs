@@ -11,7 +11,6 @@ const BREAKOUT_CONFIG = {
   barMs: 300_000,
   atrBars: 14,
   bufferAtr: 0.1, // ต้องพ้นไส้แท่งก่อนหน้าเท่านี้
-  startMove: 500, // ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (BTC 0.01 lot = กำไร 5 USD) ไม่ขึ้นกับ Lot หรือสกุลเงินบัญชี
   retrace: 0.3,
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
@@ -43,9 +42,9 @@ function nextReverseLevel(side, current, levels) {
 
 const isReverseHit = (side, price, level) => (side === 'BUY' ? price <= level : price >= level);
 
-/** ระยะกำไร (ราคา) เคยถึงเกณฑ์แล้วย่อลง 30% จากยอด */
+/** เคยมีกำไรแล้วย่อลง 30% จากยอด ไม่มีเกณฑ์ขั้นต่ำ (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) */
 function isPeakExit(peakMove, move, config = BREAKOUT_CONFIG) {
-  return peakMove >= config.startMove && move <= (1 - config.retrace) * peakMove;
+  return peakMove > 0 && move <= (1 - config.retrace) * peakMove;
 }
 
 /** SL/TP กันเหนียว: SL เลื่อนเข้าหากำไรเท่านั้น TP เลื่อนหนีราคาเท่านั้น */

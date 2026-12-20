@@ -38,8 +38,9 @@ test('levels sit just outside the previous closed bar, and the reverse level onl
   assert.equal(nextReverseLevel('SELL', 120, levels), 111);
 });
 
-test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
-  assert.equal(isPeakExit(499, 0), false);
+test('peak exit needs only a profit peak and a 30% give-back', () => {
+  assert.equal(isPeakExit(0, -50), false);
+  assert.equal(isPeakExit(10, 7), true);
   assert.equal(isPeakExit(1000, 701), false);
   assert.equal(isPeakExit(1000, 700), true);
 });
