@@ -2719,6 +2719,13 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ peakRetrace: latestTradingState?.peakRetraceEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
+    // กฎ BTC แท่ง 5 นาที (20 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
+    const breakoutOn = state.breakoutEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs breakout-btn ${breakoutOn ? 'active' : ''}" data-tip="BTC: ทะลุไส้แท่ง 5 นาที กลับฝั่ง ปิดเมื่อกำไรย่อ 30% • BTC 5-minute breakout with 30% pullback exit" style="opacity:${breakoutOn ? '1' : '0.45'};">${breakoutOn ? '✓' : '✕'} ⚡ BTC 5 นาที</button>`);
+    guardsEl.querySelector('.breakout-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ breakout: latestTradingState?.breakoutEnabled !== true });
+      if (st) renderTradingMonitor(st);
+    };
     // สวิตช์ไม้สวนที่ SL (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
     const reverseOn = state.slReverseEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sl-reverse-btn ${reverseOn ? 'active' : ''}" data-tip="วาง Stop Order ฝั่งตรงข้ามที่จุด SL (ไม่ผ่านตัวกรอง) • Reverse order at stop loss" style="opacity:${reverseOn ? '1' : '0.45'};">${reverseOn ? '✓' : '✕'} 🔁 ไม้สวนที่ SL</button>`);

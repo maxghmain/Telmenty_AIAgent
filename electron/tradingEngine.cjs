@@ -467,6 +467,10 @@ const M1_TIMEFRAME = 'M1';
 // คริปโท: 1 lot = 1 เหรียญ เทรดได้เสาร์อาทิตย์
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
+const {
+  BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops
+} = require('./breakoutTrail.cjs');
+const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
 
 /**
  * ชุดกลยุทธ์ Scalping และกลยุทธ์หลัก M5 Pullback Candle (3 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -4965,7 +4969,7 @@ class AutoTradingEngine {
     }
   }
 
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
     this.dataDir = dataDir;
     this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
@@ -4974,6 +4978,7 @@ class AutoTradingEngine {
     this.onStateUpdate = typeof onStateUpdate === 'function' ? onStateUpdate : () => {};
     this.logError = typeof logError === 'function' ? logError : () => {};
     this.onOrderIntent = typeof onOrderIntent === 'function' ? onOrderIntent : null;
+    this.isTradingPausedFn = typeof isTradingPausedFn === 'function' ? isTradingPausedFn : null;
     this.getMt5Auth = typeof getMt5Auth === 'function' ? getMt5Auth : async () => ({});
     this.askAiAnalyst = typeof askAiAnalyst === 'function' ? askAiAnalyst : null;
     this.askAiTrailingSl = typeof askAiTrailingSl === 'function' ? askAiTrailingSl : null;
@@ -6241,8 +6246,9 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
+    if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
@@ -6355,6 +6361,10 @@ class AutoTradingEngine {
   }
 
   /** ปิดเมื่อย่อจากยอด: ทองกับ BTC ปิดเป็นค่าเริ่มต้นเพราะตัดไม้ชนะเร็วเกินไป คู่อื่นใช้ตามเดิม (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  isBreakoutOn(marketId) {
+    return this.ledger?.breakoutEnabled === true && BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
+  }
+
   isPeakRetraceOn(marketId) {
     return !['XAUUSD', ...CRYPTO_MARKETS].includes(String(marketId || '').toUpperCase()) || this.ledger?.peakRetraceEnabled === true;
   }
@@ -6421,6 +6431,177 @@ class AutoTradingEngine {
    * - ปิด Order ด้วยการเลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
    *   (ทอง: Trail $2 / ล็อก ≥ $1 / กันทุน +10 pip และสัดส่วนคู่อื่น, keepBetterSl = true)
    */
+  /**
+   * รอบเทรดของกฎ BTC แท่ง 5 นาที (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
+   * ไม้เดียวต่อคู่ ไม่มี Pending บนโบรกเกอร์ โปรแกรมเฝ้าราคาแล้วส่ง Market Order เอง ผู้ใช้ที่ตามสัญญาณจึงได้พร้อมกัน
+   */
+  async runBreakoutCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
+    const nowMs = Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+    // ราคาจากแหล่งสำรองไม่ตรงกับโบรกเกอร์ ห้ามใช้ตัดสินใจส่งคำสั่งจริง
+    if (isMt5 && feedSource !== 'MT5_REALTIME') return;
+    const levels = breakoutLevels(aggregateM1ToM5Candles(candles));
+    if (!levels || nowMs - levels.barTime > 3 * BREAKOUT_CONFIG.barMs) return;
+    if (!this.ledger.breakoutState || typeof this.ledger.breakoutState !== 'object') this.ledger.breakoutState = {};
+    const state = this.ledger.breakoutState[marketId] || (this.ledger.breakoutState[marketId] = {});
+    if (!this.breakoutErrAt) this.breakoutErrAt = {};
+    this.runtimeCandles[marketId] = candles.slice(-120);
+
+    // ล้าง Pending ของกลยุทธ์เดิมที่ค้างอยู่ ไม่ให้เปิดไม้ซ้อน
+    const stale = (this.ledger.pendingOrders || []).filter((p) => p.marketId === marketId);
+    if (stale.length > 0) {
+      for (const p of stale) {
+        if (p.executionMode === 'MT5_LOCAL' && p.mt5Ticket) await cancelMt5PendingOrder(p.mt5Ticket, mt5Auth || {}).catch(() => {});
+      }
+      this.ledger.pendingOrders = this.ledger.pendingOrders.filter((p) => p.marketId !== marketId);
+    }
+
+    let reverseTo = null;
+    let closedNow = false;
+    const kept = [];
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId || this.scanAbortRequested) { kept.push(pos); continue; }
+      const live = pos.mt5Ticket ? liveMt5Positions.find((p) => Number(p.ticket) === Number(pos.mt5Ticket)) : null;
+      // ไม้ที่ผู้ใช้เปิดเองบน MT5: ไม่แตะ
+      if (live && live.magic !== undefined && Number(live.magic) !== 20261130) { kept.push(pos); continue; }
+      if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !live) {
+        const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const confirmed = Boolean(deal?.ok) && deal.closed !== false && Number(deal.closePrice) > 0;
+        if (!confirmed) {
+          if (!pos.mt5MissingSince) pos.mt5MissingSince = nowMs;
+          if (nowMs - Number(pos.mt5MissingSince) < 120_000) { kept.push(pos); continue; }
+        }
+        const reason = confirmed && deal.dealReason ? `MT5_${deal.dealReason}_HIT` : 'MT5_CLOSED_SYNC';
+        const exact = confirmed && Number.isFinite(Number(deal.netProfit)) ? Number(deal.netProfit) : null;
+        this.closePositionRecord(pos, confirmed ? Number(deal.closePrice) : price, reason, { exactPnlUsd: exact });
+        continue;
+      }
+      if (isMt5 && !live) { kept.push(pos); continue; }
+      if (live) {
+        if (Number.isFinite(Number(live.profit))) pos.mt5Profit = Number(live.profit);
+        if (Number(live.sl) > 0) pos.stopLoss = Number(live.sl);
+        if (Number(live.tp) > 0) pos.takeProfit = Number(live.tp);
+      }
+      // ระยะกำไรเป็นราคา วัดจากราคาที่จะปิดได้จริง (priceCurrent ของ MT5 รวม spread แล้ว)
+      const closePrice = Number(live?.priceCurrent) > 0 ? Number(live.priceCurrent) : price;
+      const move = pos.side === 'BUY' ? closePrice - Number(pos.entryPrice) : Number(pos.entryPrice) - closePrice;
+      pos.peakMove = Math.max(Number(pos.peakMove || 0), move);
+      pos.reverseLevel = nextReverseLevel(pos.side, pos.reverseLevel, levels);
+
+      const peakExit = isPeakExit(pos.peakMove, move);
+      const reverse = !peakExit && isReverseHit(pos.side, price, pos.reverseLevel);
+      if (peakExit || reverse) {
+        let ok = true;
+        if (isMt5 && pos.mt5Ticket) {
+          const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
+          ok = Boolean(res?.ok);
+        }
+        if (!ok) { kept.push(pos); continue; }
+        const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
+        this.closePositionRecord(pos, fill.exitPx, peakExit ? 'BREAKOUT_PEAK_RETRACE' : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
+        this.pushActivity('BREAKOUT_CLOSE', marketId, peakExit
+          ? `ปิดเก็บกำไร ${pos.side}: ราคาวิ่งเข้าทางสุด ${pos.peakMove.toFixed(spec.decimals)} ย่อเหลือ ${move.toFixed(spec.decimals)}`
+          : `ปิด ${pos.side} กลับฝั่ง: ราคา ${price} ทะลุ ${pos.reverseLevel.toFixed(spec.decimals)}`);
+        if (reverse) reverseTo = pos.side === 'BUY' ? 'SELL' : 'BUY';
+        else closedNow = true;
+        continue;
+      }
+
+      const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals });
+      if (stops.changed && nowMs - Number(pos.stopsTriedAt || 0) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
+        pos.stopsTriedAt = nowMs;
+        let ok = true;
+        if (isMt5 && pos.mt5Ticket) {
+          const res = await modifyMt5Position(pos.mt5Ticket, { sl: stops.sl, tp: stops.tp }, mt5Auth || {}).catch(() => ({ ok: false }));
+          ok = Boolean(res?.ok);
+        }
+        if (ok) {
+          pos.stopLoss = stops.sl;
+          pos.takeProfit = stops.tp;
+          pos.slTrailCount = Number(pos.slTrailCount || 0) + 1;
+        }
+      }
+      kept.push(pos);
+    }
+    this.ledger.openPositions = kept;
+
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      signal: 'HOLD',
+      confirmedSignal: 'HOLD',
+      zoneStatus: 'M5_BREAKOUT',
+      reasons: [`กฎ BTC แท่ง 5 นาที: Buy เหนือ ${levels.buyAbove.toFixed(spec.decimals)} / Sell ใต้ ${levels.sellBelow.toFixed(spec.decimals)}`],
+      chartLines: { supports: [Number(levels.sellBelow.toFixed(spec.decimals))], resistances: [Number(levels.buyAbove.toFixed(spec.decimals))] },
+      recentCandles: this.runtimeCandles[marketId],
+      paused: false,
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+
+    // เข้าไม้: ไม้เดียวต่อคู่ และฝั่งเดิมไม่เข้าซ้ำในแท่งเดิม
+    if (this.scanAbortRequested || !isMarketEnabled || closedNow || kept.some((p) => p.marketId === marketId)) return;
+    const side = reverseTo || (price >= levels.buyAbove ? 'BUY' : (price <= levels.sellBelow ? 'SELL' : null));
+    if (!side || (!reverseTo && state[side] === levels.barTime)) return;
+    if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+    if (!this.tradableMarkets().includes(marketId)) return;
+
+    const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const reverseLevel = nextReverseLevel(side, 0, levels);
+    let entryPrice = Number(price.toFixed(spec.decimals));
+    let { sl, tp } = backstopStops({ side, price, reverseLevel, atr: levels.atr, digits: spec.decimals });
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        this.breakoutErrAt[marketId] = nowMs;
+        const msg = String(res?.error || res?.code || 'MT5 error');
+        this.pushActivity('MT5_ERROR', marketId, `เปิด ${side} (M5 Breakout) ไม่สำเร็จ: ${msg}`);
+        this.logError('trading:breakoutOrder', new Error(msg), { marketId, side, lot });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || tp);
+      brokerSymbol = res.symbol || marketId;
+    }
+    state[side] = levels.barTime;
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_m5bo_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: M5_ONLY_TIMEFRAME,
+      planUsed: BREAKOUT_PLAN_ID,
+      side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      reverseLevel,
+      peakMove: 0,
+      units: computePositionUnits(marketId, lot, isCent),
+      srManaged: true, // SL/TP ดูแลโดยกฎนี้เอง สูตรเลื่อน SL เดิมไม่ยุ่ง
+      spreadAtEntry: Number(brokerCap?.spread || 0),
+      mfePoints: 0,
+      maePoints: 0,
+      slTrailCount: 0,
+      strategyPrinciple: `${BREAKOUT_PLAN_ID} • ${side} ทะลุไส้แท่ง 5 นาทีก่อนหน้า`,
+      reasons: this.ledger.latestAnalyses[marketId].reasons,
+      openedAt: new Date(nowMs).toISOString()
+    });
+    this.pushActivity('BREAKOUT_OPEN', marketId, `เปิด ${side} ${lot} lot @ ${entryPrice} (SL กันเหนียว ${sl})`);
+  }
+
   async runM1EngulfBounceCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], liveMt5PendingOrders = [], mt5PositionsSynced = false, isMarketEnabled = true } = {}) {
     const nowMs = Date.now();
     const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
@@ -8036,6 +8217,14 @@ class AutoTradingEngine {
     }
     // บอท PAUSED = อ่านอย่างเดียว: ปุ่ม Scan / เปิดหน้าเทรด ได้กราฟ ยอดเงิน และไม้สด แต่ห้ามส่ง แก้ หรือปิดออเดอร์ (16 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (!this.loopActive || !this.ledger.autoEnabled) return this.refreshLiveViewReadOnly();
+    // บอทในโปรแกรมพักชั่วคราว (ใช้สัญญาณจาก Admin บนเว็บแทน): ดูกราฟได้ แต่ห้ามส่ง แก้ หรือปิดออเดอร์ (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    if (this.isTradingPausedFn?.()) {
+      if ((Date.now() - Number(this.lastPauseNoticeAt || 0)) >= 60_000) {
+        this.lastPauseNoticeAt = Date.now();
+        this.pushActivity('DESKTOP_TRADING_PAUSED', 'SYSTEM', 'พักการเทรดบนโปรแกรมชั่วคราว: ใช้สัญญาณจากบัญชี Admin บนเว็บ');
+      }
+      return this.refreshLiveViewReadOnly();
+    }
     // ผู้ใช้กำลังกดปิดไม้อยู่: รอให้ปิดเสร็จก่อนค่อยสแกนรอบใหม่
     if (this.manualCloseBusy > 0) return this.getState();
     // ห้าม Scan ซ้อนกัน: คำสั่ง MT5 หนึ่งคำสั่งรอได้ถึง 45 วิ จึงปลดล็อกเองเฉพาะเมื่อค้างเกิน 10 นาที (กันออเดอร์ซ้ำ) (16 ธ.ค. 2026 ผู้ใช้สั่ง)
@@ -8245,6 +8434,12 @@ class AutoTradingEngine {
           this.historyCandles[marketId] = candles.slice(-1800);
         }
         // รันเฉพาะกลยุทธ์ M1_ENGULF_BOUNCE (2 แท่งก่อนหน้า Body Engulfing + รอเด้งทะลุ High/Low + เลื่อน SL สูตร Order Manager) (14 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+        if (this.isBreakoutOn(marketId)) {
+          await this.runBreakoutCycle({
+            marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
+          });
+          continue;
+        }
         if (m1EngulfOnly) {
           await this.runM1EngulfBounceCycle({
             marketId,
@@ -9899,6 +10094,97 @@ class AutoTradingEngine {
       const lastT = String(valid[valid.length - 1]?.openTime || '');
       if (firstT && (!earliestBarTime || firstT < earliestBarTime)) earliestBarTime = firstT;
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
+
+      // กฎ BTC แท่ง 5 นาที ใช้ฟังก์ชันเดียวกับตอนเทรดจริง (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+      if (this.isBreakoutOn(mId)) {
+        const lot = Math.max(0.01, Number(backtestLot || this.ledger.minLot || 0.01));
+        const units = computePositionUnits(mId, lot, false);
+        const spread = Number(brokerCap.spread || 0);
+        const bars = [];
+        const entered = {};
+        let pos = null;
+        let wins = 0;
+        let losses = 0;
+        let pnl = 0;
+        const profitAt = (p) => (pos.side === 'BUY' ? p - pos.entryPrice - spread : pos.entryPrice - p - spread) * units;
+        const close = (exitPrice, closeReason, idx, at) => {
+          const pnlUsd = Number(profitAt(exitPrice).toFixed(2));
+          simBalance = Number((simBalance + pnlUsd).toFixed(2));
+          if (simBalance > peakBalance) peakBalance = simBalance;
+          const dd = peakBalance > 0 ? ((peakBalance - simBalance) / peakBalance) * 100 : 0;
+          if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+          pnl = Number((pnl + pnlUsd).toFixed(2));
+          if (pnlUsd >= 0) wins += 1; else losses += 1;
+          closedTrades.push({
+            marketId: mId, side: pos.side, planUsed: BREAKOUT_PLAN_ID, lot, entryPrice: pos.entryPrice,
+            initialStopLoss: pos.initialStopLoss, stopLoss: pos.reverseLevel, exitPrice: Number(exitPrice.toFixed(spec.decimals)), pnlUsd,
+            closeReason, slTrailCount: 0,
+            openBarIdx: pos.openBarIdx >= replayOffset ? pos.openBarIdx - replayOffset : -1,
+            closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
+            openedAt: pos.openedAt, closedAt: at
+          });
+          equityCurve.push({ idx: closedTrades.length, balance: simBalance, at });
+          pos = null;
+        };
+        openBook.set(mId, () => ({ margin: 0, floating: 0 }));
+        for (let idx = 0; idx < valid.length; idx += 1) {
+          const bar = valid[idx];
+          const at = String(bar.openTime || bar.time || idx);
+          const ms = parseCandleTimeMs(at);
+          if (!Number.isFinite(ms)) continue;
+          const [o, h, l, c] = [bar.open, bar.high, bar.low, bar.close].map(Number);
+          const key = Math.floor(ms / BREAKOUT_CONFIG.barMs) * BREAKOUT_CONFIG.barMs;
+          let cur = bars[bars.length - 1];
+          if (!cur || cur.openTime !== key) {
+            cur = { openTime: key, high: o, low: o };
+            bars.push(cur);
+            if (bars.length > BREAKOUT_CONFIG.atrBars + 2) bars.shift();
+          }
+          const levels = breakoutLevels(bars);
+          cur.high = Math.max(cur.high, h);
+          cur.low = Math.min(cur.low, l);
+          if (!levels) continue;
+          // ลำดับราคาในแท่ง: แท่งเขียวลงก่อนขึ้น แท่งแดงขึ้นก่อนลง
+          let from = o;
+          for (const to of (c >= o ? [o, l, h, c] : [o, h, l, c])) {
+            let closedByPeak = false;
+            if (pos) {
+              pos.reverseLevel = nextReverseLevel(pos.side, pos.reverseLevel, levels);
+              const move = profitAt(to) / units;
+              pos.peakMove = Math.max(pos.peakMove, move);
+              if (isPeakExit(pos.peakMove, move)) {
+                const keep = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace) + spread;
+                close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, 'BREAKOUT_PEAK_RETRACE', idx, at);
+                closedByPeak = true;
+              } else if (isReverseHit(pos.side, to, pos.reverseLevel)) {
+                const exit = pos.side === 'BUY' ? Math.min(from, pos.reverseLevel) : Math.max(from, pos.reverseLevel);
+                const side = pos.side === 'BUY' ? 'SELL' : 'BUY';
+                close(exit, 'BREAKOUT_REVERSE', idx, at);
+                pos = { side, entryPrice: exit, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
+                pos.initialStopLoss = pos.reverseLevel;
+              }
+            }
+            if (!pos && !closedByPeak) {
+              const side = Math.max(from, to) >= levels.buyAbove && entered.BUY !== key ? 'BUY'
+                : (Math.min(from, to) <= levels.sellBelow && entered.SELL !== key ? 'SELL' : null);
+              if (side) {
+                const entryPrice = side === 'BUY' ? Math.max(from, levels.buyAbove) : Math.min(from, levels.sellBelow);
+                entered[side] = key;
+                pos = { side, entryPrice, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
+                pos.initialStopLoss = pos.reverseLevel;
+              }
+            }
+            from = to;
+          }
+          yield ms;
+          doneBars += 1;
+          if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
+        }
+        tickSourceInfo.tickCount = tickSourceInfo.tickCount || valid.length * 4;
+        tickSourceByMarket[mId] = tickSourceInfo;
+        perMarketStats[mId] = { bars: valid.length, trades: wins + losses, wins, losses, pnlUsd: pnl, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+        return;
+      }
 
       // จำลองกลยุทธ์หลักจริง M1_ENGULF_BOUNCE + HTF Trend Filter (H4/H1/D1) + SL-Zone Stop-Reverse Recovery (15 ธ.ค. 2026 ผู้ใช้สั่ง)
       let openPos = null;

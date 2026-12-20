@@ -3942,7 +3942,8 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
     eng = new AutoTradingEngine({
       dataDir: getProfileDataDir(pid),
       getMt5Auth: () => getDecryptedMt5Auth(pid),
-      onOrderIntent: (order) => (pid === activeTradingProfileId ? hubTraderService?.masterIntent(order) : null),
+      // ใช้สัญญาณจาก Admin บนเว็บอยู่: บอทในโปรแกรมพักชั่วคราว (20 ธ.ค. 2026 ผู้ใช้สั่ง)
+      isTradingPausedFn: () => ensureHubTrader().desktopPaused(),
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,
@@ -4008,6 +4009,7 @@ function ensureHubTrader() {
     },
     createEngine: (pid) => new AutoTradingEngine({
       dataDir: getProfileDataDir(pid),
+      onOrderIntent: (order) => hubTraderService.masterIntent(order, pid),
       minScanIntervalMs: 3000,
       getMt5Auth: () => getDecryptedMt5Auth(pid),
       askAiAnalyst: askTradingAiAnalyst,
@@ -4021,6 +4023,8 @@ function ensureHubTrader() {
     getMt5Auth: (pid) => getDecryptedMt5Auth(pid),
     // เลขบัญชี MT5 ที่โปรแกรมฝั่ง Admin ใช้อยู่ บอท Hub ต้องไม่แตะ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
     adminLogins: async () => {
+      // บอทในโปรแกรมพักอยู่ บัญชี Admin บนเว็บใช้ MT5 เลขเดียวกันได้
+      if (hubTraderService?.desktopPaused()) return [];
       const logins = [];
       for (const [pid, eng] of tradingEngines) {
         const auth = await getDecryptedMt5Auth(pid);
@@ -4031,8 +4035,6 @@ function ensureHubTrader() {
       }
       return logins;
     },
-    // สัญญาณกลาง: อ่านไม้ของบอทจากบัญชีที่โปรแกรมเครื่องนี้ (Admin) เทรดอยู่ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
-    readMaster: async () => mt5BridgeApi.getMt5OrderManagerSnapshot(await ensureTradingEngine().getMt5Auth()),
     bridge: {
       snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
       close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),

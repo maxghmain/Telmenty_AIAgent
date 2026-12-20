@@ -35,7 +35,7 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout'];
 
 function normalizeMaxLot(value) {
   const n = Number(value);
@@ -155,7 +155,7 @@ function createCpuSampler(os) {
   };
 }
 
-function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins = async () => [],
+function createHubTrader({ adminLogins = async () => [],
   home,
   os,
   safeStorage,
@@ -366,9 +366,30 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
   });
   const copyOn = () => hubOptions?.copySignals === true;
 
+  /** ต้นทางสัญญาณ = Session ของ User Admin บนเว็บ (ชื่อ admin ก่อน ไม่มีก็คนที่เข้ามาก่อน) (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  function masterId() {
+    const admins = Object.entries(cfg.sessions).filter(([, r]) => r.isAdmin === true && r.ready);
+    admins.sort(([, a], [, b]) => (b.username === 'admin') - (a.username === 'admin') || (a.createdAt || 0) - (b.createdAt || 0));
+    return admins[0]?.[0] || '';
+  }
+
+  async function readMaster() {
+    const id = masterId();
+    if (!id) return { ok: false, error: 'ยังไม่มีบัญชี Admin บน Server นี้' };
+    return bridge.snapshot(await getMt5Auth(profileIdForSession(id)));
+  }
+
+  /** บอทบนโปรแกรมพักชั่วคราวขณะใช้สัญญาณจาก Admin บนเว็บ ก่อนได้ค่าจากเว็บใช้ค่าที่จำไว้ */
+  function desktopPaused() {
+    load();
+    return Boolean(cfg.enabled) && (hubOptions ? copyOn() : cfg.webSignal === true);
+  }
+
   /** Admin กำลังเปิดไม้: ส่งของผู้ใช้ทุกคนในจังหวะเดียวกัน คืนฟังก์ชันรับผลคำสั่งของ Admin */
-  function masterIntent(order) {
+  function masterIntent(order, profileId) {
     if (!isEnabled() || !copyOn()) return null;
+    const source = masterId();
+    if (!source || profileIdForSession(source) !== profileId) return null;
     const key = copier.begin(order);
     if (!key) return null;
     for (const id of Object.keys(cfg.sessions)) {
@@ -401,7 +422,8 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
     const eng = engineFor(id);
     await eng.ensureInitialized();
     const auth = await getMt5Auth(profileIdForSession(id));
-    if (!copyOn()) {
+    // บัญชี Admin เป็นต้นทาง ให้บอทของตัวเองเทรดตามปกติ ไม่คัดลอกใคร
+    if (!copyOn() || id === masterId()) {
       if (rec.draining) { rec.draining = false; await eng.setBlockedMarkets(hubBlocked || []); save(); }
       if (!rec.copyMode) return;
       // กลับไปให้บอทของแต่ละบัญชีคิดเอง Engine จะรับไม้ที่คัดลอกไว้ไปดูแลต่อ
@@ -595,6 +617,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
       if (await isAdminAccount(cred.login)) throw new Error(SHARED_NOTE);
       cfg.sessions[id] = {
         userId: remote.userId, username: remote.username, broker: remote.broker, login: cred.login, ready: false, createdAt: now(),
+        isAdmin: remote.isAdmin === true,
         allowReal: remote.allowReal === true, maxLot: normalizeMaxLot(remote.maxLot), expiresAt: Math.max(0, Number(remote.expiresAt) || 0)
       };
       created = true;
@@ -645,7 +668,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
       cfg.sessions[id].ready = true;
       await save();
       // User กดปุ่ม "เชื่อมต่อและเริ่มเทรด" บนเว็บ: เชื่อมได้แล้วเริ่มบอทต่อให้เลย (17 ธ.ค. 2026 ผู้ใช้สั่ง)
-      if (copyOn()) Object.assign(cfg.sessions[id], { copyMode: true, following: remote.autoStart === true, since: now(), copies: {} });
+      if (copyOn() && id !== masterId()) Object.assign(cfg.sessions[id], { copyMode: true, following: remote.autoStart === true, since: now(), copies: {} });
       else if (remote.autoStart === true && !isExpired(cfg.sessions[id])) eng.startLoop();
       await refreshSnapshot(id);
       report(id, 'READY');
@@ -809,7 +832,14 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
   }
 
   function applyRemote(data) {
-    if (data.options && typeof data.options === 'object') hubOptions = data.options;
+    if (data.options && typeof data.options === 'object') {
+      hubOptions = data.options;
+      if (cfg.webSignal !== copyOn()) { cfg.webSignal = copyOn(); save(); }
+    }
+    for (const remote of data.sessions || []) {
+      const rec = cfg.sessions[remote.id];
+      if (rec && typeof remote.isAdmin === 'boolean' && rec.isAdmin !== remote.isAdmin) { rec.isAdmin = remote.isAdmin; save(); }
+    }
     if (Array.isArray(data.blockedMarkets)) hubBlocked = data.blockedMarkets.map(String);
     for (const remote of data.sessions || []) {
       let id;
@@ -1059,7 +1089,7 @@ function createHubTrader({ readMaster = async () => ({ ok: false }), adminLogins
     };
   }
 
-  return { start, tick, copyTick, masterIntent, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  return { start, tick, copyTick, masterIntent, desktopPaused, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
 module.exports = { createHubTrader, buildDashboard, computeCapacity, decryptCredential, profileIdForSession };

@@ -29,6 +29,8 @@ async function browserEncrypt(spkiB64, userId, cred) {
   return JSON.stringify({ k: b64(k), iv: b64(iv), ct: b64(ct) });
 }
 
+const ADMIN_SID = 'b'.repeat(32);
+
 function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFails = false, freeBytes = 8 * GB, onProvision = () => {}, master = { ok: false }, adminLogins = [] } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-test-'));
   const calls = { sync: [], closed: [], cancelled: [], sl: [], started: 0, stopped: 0, killed: [], engines: [] };
@@ -60,7 +62,6 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
       onProvision(path.dirname(p));
       return { ok: true, path: p };
     },
-    readMaster: async () => master,
     adminLogins: async () => adminLogins,
     createEngine: () => {
       const st = { isRunning: false, enabledMarkets: [], minLot: 0.01, maxLot: 0.01, mt5Status: health };
@@ -82,7 +83,7 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
     },
     getMt5Auth: async (pid) => ({ profileId: pid }),
     bridge: {
-      snapshot: async () => JSON.parse(JSON.stringify(live)),
+      snapshot: async (auth) => JSON.parse(JSON.stringify(auth?.profileId === profileIdForSession(ADMIN_SID) ? master : live)),
       close: async (ticket) => { calls.closed.push(ticket); live.positions = live.positions.filter((p) => p.ticket !== ticket); return { ok: true }; },
       cancel: async (ticket) => { calls.cancelled.push(ticket); live.pendingOrders = live.pendingOrders.filter((p) => p.ticket !== ticket); return { ok: true }; },
       setSl: async (ticket, price) => { calls.sl.push([ticket, price]); return { ok: true }; },
@@ -688,25 +689,34 @@ test('trades closed while the bot is stopped are sent even though the player lea
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {});
 });
 
-test('central signal: the user copies the admin bot instead of running their own', async (t) => {
+test('central signal: users copy the admin web account, which keeps running its own bot', async (t) => {
   const master = { ok: true, login: 'admin-login', positions: [] };
   const { hub, step, remote, joinReady, calls } = setup(t, { master });
   await joinReady();
-  const ready = async () => ({ ...(await remote('READY')), credEnc: '' });
-  await step({ sessions: [await ready()], commands: [], options: { copySignals: true }, blockedMarkets: [] });
+  const alice = async () => ({ ...(await remote('READY')), credEnc: '' });
+  const adminRemote = async (status) => ({
+    id: ADMIN_SID, userId: 'admin', username: 'admin', broker: 'XM', status, isAdmin: true,
+    credEnc: status === 'PENDING' ? await browserEncrypt(calls.sync[0].publicKey, 'admin', { ...CRED, login: '999999' }) : ''
+  });
+  const options = { copySignals: true };
+  await step({ sessions: [await alice(), await adminRemote('PENDING')], options, blockedMarkets: [] });
+  const both = async () => [await alice(), await adminRemote('READY')];
+  await step({ sessions: await both(), options });
   calls.engines[0].getState().enabledMarkets = ['XAUUSD'];
   await hub.copyTick();
-  await step({ sessions: [await ready()], commands: [{ id: 'c1', sessionId: SID, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 60_000 }], options: { copySignals: true } });
-  assert.equal(calls.started, 0, 'the user engine must not trade by itself');
+  const start = (id, sessionId) => ({ id, sessionId, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 60_000 });
+  await step({ sessions: await both(), commands: [start('c1', SID), start('c2', ADMIN_SID)], options });
+  assert.equal(calls.started, 1, 'only the admin engine trades by itself');
+  assert.equal(hub.desktopPaused(), true);
   await hub.copyTick();
   await new Promise((r) => setTimeout(r, 5));
   master.positions = [{ ticket: 7, symbol: 'XAUUSDm', side: 'BUY', priceOpen: 100, sl: 95, tp: 110, magic: 20261130 }];
   await hub.copyTick();
-  await step({ sessions: [await ready()], options: { copySignals: true } });
-  assert.equal(calls.sync.at(-1).sessions.length >= 0, true);
   master.positions = [];
   await hub.copyTick();
   assert.deepEqual(calls.closed, [900]);
+  await step({ sessions: await both(), options: { copySignals: false } });
+  assert.equal(hub.desktopPaused(), false);
 });
 
 test('the hub never touches an MT5 account the admin program is using', async (t) => {
