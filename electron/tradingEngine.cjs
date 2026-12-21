@@ -468,7 +468,7 @@ const M1_TIMEFRAME = 'M1';
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 const {
-  BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse
+  BREAKOUT_CONFIG, startMoveFor, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse
 } = require('./breakoutTrail.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
 
@@ -6362,7 +6362,7 @@ class AutoTradingEngine {
     return this.ledger?.srStopEnabled === true && isSrStopMarket(marketId);
   }
 
-  /** ปิดเมื่อย่อจากยอด: ทองกับ BTC ปิดเป็นค่าเริ่มต้นเพราะตัดไม้ชนะเร็วเกินไป คู่อื่นใช้ตามเดิม (19 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  /** กฎแท่ง 5 นาทีเปิดทุกคู่เมื่อเปิดสวิตช์ breakout (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
   isBreakoutOn(marketId) {
     return this.ledger?.breakoutEnabled === true && BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
   }
@@ -6483,6 +6483,8 @@ class AutoTradingEngine {
       this.ledger.pendingOrders = this.ledger.pendingOrders.filter((p) => p.marketId !== marketId);
     }
 
+    // ระยะ SL/TP ขั้นต่ำของโบรกเกอร์ (stops level + spread) กันคำสั่งถูกปฏิเสธ
+    const minDist = Math.max(0, Number(brokerCap?.minStopDist || 0)) + Math.max(0, Number(brokerCap?.spread || 0));
     let reverseTo = null;
     let closedNow = false;
     const kept = [];
@@ -6516,7 +6518,7 @@ class AutoTradingEngine {
       pos.reverseLevel = followReverseLevel(pos, price, levels);
 
       // ขาดทุนสะสมทยอยคืนทีละไม้ ไม่ต้องรอไม้เดียวคืนครบ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
-      const peakExit = isPeakExit(pos.peakMove, move);
+      const peakExit = isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
       const reverse = !peakExit && isReverseHit(pos.side, price, pos.reverseLevel);
       if (peakExit || reverse) {
         let ok = true;
@@ -6536,7 +6538,7 @@ class AutoTradingEngine {
         continue;
       }
 
-      const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals });
+      const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals, minDist });
       if (stops.changed && nowMs - Number(pos.stopsTriedAt || 0) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
         pos.stopsTriedAt = nowMs;
         let ok = true;
@@ -6570,8 +6572,8 @@ class AutoTradingEngine {
       confirmedSignal: 'HOLD',
       zoneStatus: waiting ? 'M5_BREAKOUT_WAIT_SR' : 'M5_BREAKOUT',
       reasons: [waiting
-        ? `กฎ BTC: มีกำไรครบรอบแล้ว รอ Buy ที่แนวรับ ${show(sr?.buyAt)} หรือ Sell ที่แนวต้าน ${show(sr?.sellAt)}`
-        : `กฎ BTC แท่ง 5 นาที: Buy เหนือ ${show(levels.buyAbove)} / Sell ใต้ ${show(levels.sellBelow)}${debt > 0 ? ` • ต้องกู้ขาดทุน ${debt.toFixed(2)}` : ''}`],
+        ? `กฎ 5 นาที: มีกำไรครบรอบแล้ว รอ Buy ที่แนวรับ ${show(sr?.buyAt)} หรือ Sell ที่แนวต้าน ${show(sr?.sellAt)}`
+        : `กฎแท่ง 5 นาที: Buy เหนือ ${show(levels.buyAbove)} / Sell ใต้ ${show(levels.sellBelow)}${debt > 0 ? ` • ต้องกู้ขาดทุน ${debt.toFixed(2)}` : ''}`],
       chartLines: { supports: lines.supports.map((v) => Number(v.toFixed(spec.decimals))), resistances: lines.resistances.map((v) => Number(v.toFixed(spec.decimals))) },
       recentCandles: this.runtimeCandles[marketId],
       paused: false,
@@ -6595,7 +6597,7 @@ class AutoTradingEngine {
     const fromLevel = Boolean(state.wait);
     const reverseLevel = fromLevel ? levelEntryReverse(side, price, levels) : nextReverseLevel(side, 0, levels);
     let entryPrice = Number(price.toFixed(spec.decimals));
-    let { sl, tp } = backstopStops({ side, price, reverseLevel, atr: levels.atr, digits: spec.decimals });
+    let { sl, tp } = backstopStops({ side, price, reverseLevel, atr: levels.atr, digits: spec.decimals, minDist });
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
@@ -10211,7 +10213,7 @@ class AutoTradingEngine {
               pos.reverseLevel = followReverseLevel(pos, to, levels);
               const move = profitAt(to) / units;
               pos.peakMove = Math.max(pos.peakMove, move);
-              if (isPeakExit(pos.peakMove, move)) {
+              if (isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) {
                 const keep = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace) + spread;
                 close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, 'BREAKOUT_PEAK_RETRACE', idx, at);
                 closedByPeak = true;

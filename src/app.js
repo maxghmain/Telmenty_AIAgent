@@ -2719,9 +2719,9 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ peakRetrace: latestTradingState?.peakRetraceEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
-    // กฎ BTC แท่ง 5 นาที (20 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
+    // กฎแท่ง 5 นาที ใช้ทุกคู่เงิน (20-21 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
     const breakoutOn = state.breakoutEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs breakout-btn ${breakoutOn ? 'active' : ''}" data-tip="BTC: ทะลุไส้แท่ง 5 นาที ทยอยกู้ขาดทุนจนมีกำไร แล้วรอแนวรับแนวต้าน • BTC 5-minute breakout, recover losses step by step, then wait for S/R" style="opacity:${breakoutOn ? '1' : '0.45'};">${breakoutOn ? '✓' : '✕'} ⚡ BTC 5 นาที</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs breakout-btn ${breakoutOn ? 'active' : ''}" data-tip="ทุกคู่: ทะลุไส้แท่ง 5 นาที ทยอยกู้ขาดทุนจนมีกำไร แล้วรอแนวรับแนวต้าน • All pairs: 5-minute breakout, recover losses step by step, then wait for S/R" style="opacity:${breakoutOn ? '1' : '0.45'};">${breakoutOn ? '✓' : '✕'} ⚡ 5 นาที</button>`);
     guardsEl.querySelector('.breakout-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ breakout: latestTradingState?.breakoutEnabled !== true });
       if (st) renderTradingMonitor(st);

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+const { startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
 const { AutoTradingEngine, TRADING_MARKETS } = require('../electron/tradingEngine.cjs');
 
 /** แท่ง M1 นิ่งๆ กรอบ 100000-100100 จบที่เวลาปัจจุบัน */
@@ -42,6 +42,18 @@ test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
   assert.equal(isPeakExit(499, 0), false);
   assert.equal(isPeakExit(1000, 701), false);
   assert.equal(isPeakExit(1000, 700), true);
+});
+
+test('start move is 500 for BTC and 3.4 times the 5-minute range for the others', () => {
+  assert.equal(startMoveFor('BTCUSD', 147), 500);
+  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.00068);
+  assert.equal(isPeakExit(0.0007, 0.0004, startMoveFor('EURUSD', 0.0002)), true);
+  assert.equal(isPeakExit(0.0006, 0, startMoveFor('EURUSD', 0.0002)), false);
+});
+
+test('broker minimum distance keeps stops away from price', () => {
+  const s = backstopStops({ side: 'BUY', price: 1.1, reverseLevel: 1.0999, atr: 0.0001, digits: 5, minDist: 0.0005 });
+  assert.ok(1.1 - s.sl >= 0.0005 - 1e-9 && s.tp - 1.1 >= 0.0005 - 1e-9);
 });
 
 test('backstop stops sit beyond the reverse level and never loosen', () => {
@@ -116,10 +128,12 @@ test('live cycle: recovers the loss step by step, then waits for support', async
   assert.equal(state().wait, false);
 });
 
-test('the switch only covers BTC and is off by default', async (t) => {
+test('the switch covers every pair and is off by default', async (t) => {
   const engine = await makeEngine(t);
   assert.equal(engine.isBreakoutOn('BTCUSD'), true);
-  assert.equal(engine.isBreakoutOn('XAUUSD'), false);
+  assert.equal(engine.isBreakoutOn('XAUUSD'), true);
+  assert.equal(engine.isBreakoutOn('EURUSD'), true);
+  assert.equal(engine.isBreakoutOn('ABCUSD'), false);
   await engine.setStrategyConfig({ breakout: false });
   assert.equal(engine.isBreakoutOn('BTCUSD'), false);
 });

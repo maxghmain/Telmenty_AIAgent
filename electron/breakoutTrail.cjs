@@ -1,5 +1,5 @@
 /**
- * กฎ BTC แท่ง 5 นาที: ทะลุไส้แท่งก่อนหน้า กลับฝั่งเมื่อทะลุอีกด้าน ปิดเมื่อกำไรย่อจากยอด 30%
+ * กฎแท่ง 5 นาที (ใช้กับทุกคู่เงิน 21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง): ทะลุไส้แท่งก่อนหน้า กลับฝั่งเมื่อทะลุอีกด้าน ปิดเมื่อกำไรย่อจากยอด 30%
  * (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
  * ขาดทุนสะสมไว้ ทยอยกู้คืนด้วยกำไรทีละไม้ เมื่อคืนครบและมีกำไรจึงพักรอราคาถึงแนวรับ (Buy) หรือแนวต้าน (Sell) ก่อนใช้กฎ 5 นาทีต่อ
  * เทรดจริงและ Backtest ใช้ฟังก์ชันชุดนี้ร่วมกัน
@@ -8,11 +8,12 @@
 'use strict';
 
 const BREAKOUT_CONFIG = {
-  markets: ['BTCUSD'],
+  markets: ['BTCUSD', 'XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD'],
   barMs: 300_000,
   atrBars: 14,
   bufferAtr: 0.1, // ต้องพ้นไส้แท่งก่อนหน้าเท่านี้
-  startMove: 500, // ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (BTC 0.01 lot = 5 USD) (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  startMove: 500, // BTC: ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (0.01 lot = 5 USD) (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  startAtr: 3.4, // คู่อื่น: เท่ากับสัดส่วนของ BTC (500 ต่อแท่ง 5 นาทีเฉลี่ย 147) คือ 3.4 เท่าของแท่ง 5 นาที (21 ธ.ค. 2026 ผู้ใช้เลือก)
   retrace: 0.3,
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
@@ -44,9 +45,14 @@ function nextReverseLevel(side, current, levels) {
 
 const isReverseHit = (side, price, level) => (side === 'BUY' ? price <= level : price >= level);
 
+/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC คงที่ คู่อื่นตามความผันผวนของแท่ง 5 นาที */
+function startMoveFor(marketId, atr, config = BREAKOUT_CONFIG) {
+  return String(marketId).toUpperCase() === 'BTCUSD' ? config.startMove : config.startAtr * atr;
+}
+
 /** ระยะกำไร (ราคา) เคยถึงเกณฑ์แล้วย่อลง 30% จากยอด */
-function isPeakExit(peakMove, move, config = BREAKOUT_CONFIG) {
-  return peakMove >= config.startMove && move <= (1 - config.retrace) * peakMove;
+function isPeakExit(peakMove, move, startMove = BREAKOUT_CONFIG.startMove, config = BREAKOUT_CONFIG) {
+  return peakMove >= startMove && move <= (1 - config.retrace) * peakMove;
 }
 
 /** รวมผลไม้ที่ปิดเข้ารอบ: net <= 0 คือขาดทุนที่ยังต้องกู้ เมื่อรอบเป็นบวกให้ล้างยอดและพักรอแนว */
@@ -120,13 +126,15 @@ function levelEntryReverse(side, price, levels) {
 }
 
 /** SL/TP กันเหนียว: SL เลื่อนเข้าหากำไรเท่านั้น TP เลื่อนหนีราคาเท่านั้น */
-function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2 }, config = BREAKOUT_CONFIG) {
+function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2, minDist = 0 }, config = BREAKOUT_CONFIG) {
   const dir = side === 'BUY' ? 1 : -1;
   const round = (v) => Number(v.toFixed(digits));
-  const wantSl = round(reverseLevel - dir * config.stopAtr * atr);
+  // โบรกเกอร์ไม่รับ SL/TP ที่ใกล้ราคากว่าระยะขั้นต่ำ (คู่ Forex แท่ง 5 นาทีแคบ)
+  const farSl = (price - reverseLevel) * dir + config.stopAtr * atr;
+  const wantSl = round(price - dir * Math.max(farSl, minDist));
   const nextSl = !(sl > 0) || (wantSl - sl) * dir > config.moveAtr * atr ? wantSl : sl;
-  const nextTp = !(tp > 0) || (tp - price) * dir < config.pushAtr * atr ? round(price + dir * config.targetAtr * atr) : tp;
+  const nextTp = !(tp > 0) || (tp - price) * dir < config.pushAtr * atr ? round(price + dir * Math.max(config.targetAtr * atr, minDist)) : tp;
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
 }
 
-module.exports = { BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
