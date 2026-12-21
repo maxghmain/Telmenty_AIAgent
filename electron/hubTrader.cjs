@@ -27,6 +27,9 @@ const MB = 1024 * 1024;
 /** RAM ที่กันไว้ให้ Windows และ RAM ที่คิดต่อ User 1 คน — วัดบนเครื่อง Server จริง: MT5 ~51 MB + Python ~21 MB แล้วเผื่อกราฟ/ประวัติราคา (17 ธ.ค. 2026 ลดจาก 1536/350) */
 const RESERVE_MB = 768;
 const PER_SESSION_MB = 200;
+/** พื้นที่ดิสก์ที่กันไว้ให้ Windows (2 GB) และพื้นที่ต่อ 1 MT5 Profile (~400 MB) คิดรวมกันทั้ง EA Telmenty และ Auto your trade (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17] */
+const RESERVE_DISK_MB = 2048;
+const PER_SESSION_DISK_MB = 400;
 const CPU_FULL_PCT = 85;
 /** Admin กำหนดจำนวนคนเองแล้ว ยอมให้ CPU สูงกว่าโหมดอัตโนมัติ แต่ยังไม่รับตอนเครื่องจะค้าง */
 const CPU_FULL_MANUAL_PCT = 95;
@@ -43,17 +46,48 @@ function normalizeMaxLot(value) {
 }
 
 /**
- * จำนวนคนที่ยังรับเพิ่มได้ และเหตุผลเมื่อรับไม่ได้ (RAM / CPU / LIMIT)
- * maxUsers = 0 คิดจากทรัพยากรของเครื่อง, > 0 ใช้จำนวนที่ Admin ตั้ง (17 ธ.ค. 2026 ผู้ใช้สั่ง)
+ * อ่านพื้นที่ดิสก์ว่าง (bytes) ของไดรฟ์ที่เก็บโฟลเดอร์ .telmenty
+ * คืนค่า null หาก OS/Node ไม่รองรับ statfsSync เพื่อให้ fallback ไปใช้ RAM ได้ไม่พัง (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
  */
-function computeCapacity({ freeBytes, cpuPct, startingCount, maxUsers = 0, userCount = 0 }) {
+function getDiskFreeBytes(targetPath) {
+  if (typeof nodeFs.statfsSync !== 'function') return null;
+  let cur = targetPath;
+  for (let i = 0; i < 6 && cur; i += 1) {
+    try {
+      const st = nodeFs.statfsSync(cur);
+      if (st && Number.isFinite(st.bavail) && Number.isFinite(st.bsize)) return st.bavail * st.bsize;
+      return null;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+/**
+ * จำนวนคนที่ยังรับเพิ่มได้ และเหตุผลเมื่อรับไม่ได้ (RAM / DISK / CPU / LIMIT)
+ * คำนวณจากทรัพยากรเครื่องจริง (RAM + Disk Space + CPU) รวมกันทั้ง EA Telmenty (Hub) และ Auto your trade (EA Server)
+ * maxUsers = 0 คิดจากทรัพยากรของเครื่อง, > 0 ใช้จำนวนที่ Admin ตั้ง (อัปเดต 21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+ */
+function computeCapacity({ freeBytes, diskFreeBytes = null, cpuPct, startingCount, maxUsers = 0, userCount = 0 }) {
   if (maxUsers > 0 && userCount >= maxUsers) return { left: 0, reason: 'LIMIT' };
   if (cpuPct >= (maxUsers > 0 ? CPU_FULL_MANUAL_PCT : CPU_FULL_PCT)) return { left: 0, reason: 'CPU' };
   const freeMb = freeBytes / MB - RESERVE_MB;
-  if (maxUsers > 0) return freeMb < PER_SESSION_MB ? { left: 0, reason: 'RAM' } : { left: maxUsers - userCount, reason: '' };
-  // คนที่กำลังเปิด MT5 อยู่ยังกิน RAM ไม่เต็ม จึงหักที่ไว้ให้ก่อน
-  const left = Math.max(0, Math.floor(freeMb / PER_SESSION_MB) - startingCount);
-  return { left, reason: left > 0 ? '' : 'RAM' };
+  const hasDisk = diskFreeBytes != null && Number.isFinite(diskFreeBytes);
+  const diskFreeMb = hasDisk ? diskFreeBytes / MB - RESERVE_DISK_MB : Infinity;
+  // คนที่กำลังเปิด MT5 อยู่ยังกิน RAM/Disk ไม่เต็ม จึงหักที่ไว้ให้ก่อน
+  const ramLeft = Math.max(0, Math.floor(freeMb / PER_SESSION_MB) - startingCount);
+  const diskLeft = hasDisk ? Math.max(0, Math.floor(diskFreeMb / PER_SESSION_DISK_MB) - startingCount) : Infinity;
+  if (maxUsers > 0) {
+    if (freeMb < PER_SESSION_MB) return { left: 0, reason: 'RAM' };
+    if (hasDisk && diskFreeMb < PER_SESSION_DISK_MB) return { left: 0, reason: 'DISK' };
+    return { left: Math.max(0, maxUsers - userCount), reason: '' };
+  }
+  const left = Math.min(ramLeft, diskLeft);
+  if (left > 0) return { left, reason: '' };
+  return { left: 0, reason: hasDisk && diskLeft <= ramLeft ? 'DISK' : 'RAM' };
 }
 
 /**
@@ -172,6 +206,7 @@ function createHubTrader({ adminLogins = async () => [],
   killProfileMt5,
   logError = () => {},
   onChanged = () => {},
+  getPeerLoad = () => ({ userCount: 0, startingCount: 0 }),
   now = Date.now,
   retryDelayMs = 3000
 }) {
@@ -541,8 +576,45 @@ function createHubTrader({ adminLogins = async () => [],
   /** หยุดบอทและรอให้รอบสแกนที่ค้างอยู่จบก่อน ไม่ให้มันวางไม้ใหม่ตามหลังการยกเลิก */
   async function stopEngine(id) {
     const eng = engineFor(id);
+    eng.pushActivity?.('HUB_BOT_STOP', 'SYSTEM', 'หยุดบอทตามคำสั่ง/เงื่อนไขของ Hub (ปิดทั้งหมด, ออกจาก Server, หมดอายุ หรือสั่งหยุด)');
     eng.stopLoop();
     for (let i = 0; eng.scanning && i < 50; i += 1) await new Promise((r) => setTimeout(r, 200));
+  }
+
+  /**
+   * บอทของบัญชี Admin (ต้นทางสัญญาณ) ต้องรันตลอด ห้ามหยุดเด็ดขาด (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+   * เหตุการณ์จริง: 21 ธ.ค. 14:19 บอท Admin หยุดเงียบๆ หลังอัปเดตโปรแกรม ไม้ค้างกำไรลอย ~335 USD ไม่มีใครเลื่อน SL/ปิด และผู้ใช้ที่คัดลอกไม่ได้สัญญาณ
+   * เกี่ยวข้องกับตาราง agent_hub_sessions (status, snapshot_json) และ agent_trade_orders (ไม้ที่บอทเปิด/ปิด)
+   * Watchdog: บอทไม่วิ่ง หรือ Loop ตาย (ไม่มีรอบสแกนถัดไปค้างเกิน 90 วิ) ให้เริ่มใหม่เองและจดเหตุผลลงกิจกรรม
+   */
+  const WATCHDOG_DEAD_MS = 90_000;
+  function guardMasterBot(id) {
+    const s = slot(id);
+    const rec = cfg.sessions[id];
+    if (!rec?.ready || rec.sharedAccount || id !== masterId() || s.watchdogBusy) return;
+    const eng = s.engine;
+    if (!eng?.initialized) return;
+    const dead = Boolean(eng.loopActive) && !eng.timer && !eng.scanning;
+    s.deadSince = dead ? (s.deadSince || now()) : 0;
+    const stopped = !eng.loopActive;
+    if (!stopped && !(dead && now() - s.deadSince >= WATCHDOG_DEAD_MS)) return;
+    s.watchdogBusy = true;
+    enqueue(id, async () => {
+      try {
+        if (id !== masterId() || !cfg.sessions[id]?.ready) return;
+        if (eng.isOrderManagerCategory?.()) await eng.setTradingCategory('AUTO');
+        const reason = stopped ? 'บอท Admin หยุดวิ่ง' : 'Loop ของบอท Admin ค้างไม่มีรอบสแกนถัดไป';
+        if (!stopped) eng.stopLoop({ preserveAutoEnabled: true });
+        eng.startLoop();
+        s.deadSince = 0;
+        eng.pushActivity('HUB_MASTER_WATCHDOG', 'SYSTEM', `${reason}: Watchdog เริ่มบอท Admin ใหม่อัตโนมัติ`);
+        logError('hubTrader:masterWatchdog', new Error(reason), { sessionId: id });
+      } catch (err) {
+        logError('hubTrader:masterWatchdog', err, { sessionId: id });
+      } finally {
+        s.watchdogBusy = false;
+      }
+    });
   }
 
   function report(id, status, error = '') {
@@ -767,6 +839,8 @@ function createHubTrader({ adminLogins = async () => [],
         return;
       }
       case 'STOP_BOT':
+        // บอท Admin เป็นต้นทางสัญญาณของทุกคน ห้ามหยุด (21 ธ.ค. 2026 ผู้ใช้สั่ง)
+        if (id === masterId()) throw new Error('บอท Admin เป็นต้นทางสัญญาณ ต้องรันตลอด ไม่สามารถหยุดได้');
         cfg.sessions[id].following = false;
         await stopEngine(id);
         try {
@@ -873,6 +947,7 @@ function createHubTrader({ adminLogins = async () => [],
         // โปรแกรมเพิ่งเปิดใหม่: สร้าง Engine กลับมา บอทจะทำต่อเองถ้า User เปิดค้างไว้
         const eng = engineFor(id);
         if (!eng.initialized) eng.ensureInitialized().catch((err) => logError('hubTrader:resume', err, { sessionId: id }));
+        guardMasterBot(id);
         applyOptions(eng, id).catch((err) => logError('hubTrader:options', err, { sessionId: id }));
         if (now() - s.snapshotAt >= SNAPSHOT_MS) {
           s.busy = true;
@@ -914,9 +989,11 @@ function createHubTrader({ adminLogins = async () => [],
       load();
       await markSharedAccounts();
       const accepting = cfg.enabled && isAdmin();
-      const startingCount = Object.values(cfg.sessions).filter((r) => !r.ready).length;
+      const peer = getPeerLoad() || { userCount: 0, startingCount: 0 };
+      const startingCount = Object.values(cfg.sessions).filter((r) => !r.ready).length + Number(peer.startingCount || 0);
+      const userCount = Object.keys(cfg.sessions).length + Number(peer.userCount || 0);
       const capacity = accepting
-        ? computeCapacity({ freeBytes: os.freemem(), cpuPct: sampleCpu(), startingCount, maxUsers: cfg.maxUsers, userCount: Object.keys(cfg.sessions).length })
+        ? computeCapacity({ freeBytes: os.freemem(), diskFreeBytes: getDiskFreeBytes(profilesRoot), cpuPct: sampleCpu(), startingCount, maxUsers: cfg.maxUsers, userCount })
         : { left: 0, reason: '' };
       const capacityLeft = capacity.left;
       if (cfg.cleanup.length && now() - cleanupAt >= 30_000) {
@@ -1089,7 +1166,15 @@ function createHubTrader({ adminLogins = async () => [],
     };
   }
 
-  return { start, tick, copyTick, masterIntent, desktopPaused, isEnabled, setEnabled, setMaxUsers, removeSession, getState, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  function getLoad() {
+    load();
+    return {
+      userCount: Object.keys(cfg.sessions).length,
+      startingCount: Object.values(cfg.sessions).filter((r) => !r.ready).length
+    };
+  }
+
+  return { start, tick, copyTick, masterIntent, desktopPaused, isEnabled, setEnabled, setMaxUsers, removeSession, getState, getLoad, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
-module.exports = { createHubTrader, buildDashboard, computeCapacity, decryptCredential, profileIdForSession };
+module.exports = { createHubTrader, buildDashboard, computeCapacity, createCpuSampler, getDiskFreeBytes, decryptCredential, profileIdForSession };

@@ -8,12 +8,21 @@
 'use strict';
 
 const BREAKOUT_CONFIG = {
-  markets: ['BTCUSD', 'XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD'],
+  // ครอบคลุมครบทุกคู่เงินหลัก 8 คู่ เพื่อให้ Live และ Backtest ตรงกันทุกคู่ (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+  markets: ['BTCUSD', 'XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'ETHUSD', 'SOLUSD'],
   barMs: 300_000,
   atrBars: 14,
   bufferAtr: 0.1, // ต้องพ้นไส้แท่งก่อนหน้าเท่านี้
-  startMove: 500, // BTC: ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (0.01 lot = 5 USD) (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-  startAtr: 3.4, // คู่อื่น: เท่ากับสัดส่วนของ BTC (500 ต่อแท่ง 5 นาทีเฉลี่ย 147) คือ 3.4 เท่าของแท่ง 5 นาที (21 ธ.ค. 2026 ผู้ใช้เลือก)
+  startMove: 500, // BTC: เพดานระยะวิ่งเข้าทางสูงสุด (0.01 lot = 5 USD) ใช้คู่กับ btcStartAtr (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  btcStartAtr: 2.5, // BTC: ช่วงตลาดเงียบลดลงตาม ATR(M5) เป็น Math.min(500, 2.5 * atr) ไม่ให้ไหลโดน BREAKOUT_REVERSE (21 ธ.ค. 2026)
+  btcLockTriggerAtr: 1.8, // BTC: เมื่อกำไรแตะ 1.8 ATR(M5) ให้เปิดระบบล็อกกำไร
+  btcLockFloorAtr: 0.3, // BTC: พื้นล็อกกำไรขั้นต่ำ (+0.3 ATR เหนือทุน)
+  startAtr: 2.5, // XAUUSD: ลดจาก 3.4 -> 2.5 เท่าของแท่ง 5 นาที เพื่อให้เก็บยอดได้บ่อยขึ้นโดยไม่ใส่ Profit-Lock แคบ (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  // คู่เงิน Forex อื่น (ยกเว้น XAUUSD/BTCUSD) วิ่งเป็นคลื่นสั้นกว่า จึงลดเกณฑ์เริ่มจับยอดและเพิ่ม Profit-Lock
+  // เพื่อตัดกำไรให้ได้จริงก่อนกราฟย่อกลับไปขาดทุน (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — อ้างอิงสถิติ agent_trade_orders)
+  forexStartAtr: 1.5, // Forex: เริ่มจับยอดเมื่อวิ่งเข้าทาง 1.5 เท่าของ ATR(M5)
+  forexLockTriggerAtr: 1.0, // Forex: เมื่อกำไรแตะ 1.0 ATR(M5) ให้เปิดระบบล็อกกำไรกันไหลกลับขาดทุน
+  forexLockFloorAtr: 0.25, // Forex: พื้นล็อกกำไรขั้นต่ำ (+0.25 ATR เหนือทุน) ถ้าย่อมาแตะให้ปิดเก็บกำไรทันที
   retrace: 0.3,
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
@@ -45,14 +54,70 @@ function nextReverseLevel(side, current, levels) {
 
 const isReverseHit = (side, price, level) => (side === 'BUY' ? price <= level : price >= level);
 
-/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC คงที่ คู่อื่นตามความผันผวนของแท่ง 5 นาที */
+/** คู่เงิน Forex ที่ไม่ใช่ BTCUSD และ XAUUSD (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) */
+function isForexMarket(marketId) {
+  const m = String(marketId || '').toUpperCase();
+  return m !== 'BTCUSD' && m !== 'XAUUSD';
+}
+
+/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC = min(500, 2.5 ATR), XAUUSD = 2.5 ATR, คู่ Forex อื่น = 1.5 ATR (21 ธ.ค. 2026) */
 function startMoveFor(marketId, atr, config = BREAKOUT_CONFIG) {
-  return String(marketId).toUpperCase() === 'BTCUSD' ? config.startMove : config.startAtr * atr;
+  const m = String(marketId || '').toUpperCase();
+  if (m === 'BTCUSD') return atr > 0 ? Math.min(config.startMove, config.btcStartAtr * atr) : config.startMove;
+  if (m === 'XAUUSD') return config.startAtr * atr;
+  return config.forexStartAtr * atr;
+}
+
+/** เกณฑ์ Profit-Lock แยกตามประเภทตลาด: Forex (1.0/0.25 ATR), BTCUSD (1.8/0.3 ATR), XAUUSD ไม่ล็อกแคบ (21 ธ.ค. 2026) */
+function profitLockRule(marketId, config = BREAKOUT_CONFIG) {
+  const m = String(marketId || '').toUpperCase();
+  if (m === 'XAUUSD') return null;
+  if (m === 'BTCUSD') return { triggerAtr: config.btcLockTriggerAtr, floorAtr: config.btcLockFloorAtr };
+  return { triggerAtr: config.forexLockTriggerAtr, floorAtr: config.forexLockFloorAtr };
 }
 
 /** ระยะกำไร (ราคา) เคยถึงเกณฑ์แล้วย่อลง 30% จากยอด */
 function isPeakExit(peakMove, move, startMove = BREAKOUT_CONFIG.startMove, config = BREAKOUT_CONFIG) {
   return peakMove >= startMove && move <= (1 - config.retrace) * peakMove;
+}
+
+/**
+ * ล็อกกำไรเมื่อเคยบวกถึง triggerAtr แล้วราคาย่อกลับมาแตะ floorAtr (Forex และ BTCUSD; ไม่ล็อกแคบใน XAUUSD)
+ * (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — อ้างอิงสถิติ agent_trade_orders)
+ */
+function isProfitLockExit(marketId, peakMove, move, atr, config = BREAKOUT_CONFIG) {
+  const rule = profitLockRule(marketId, config);
+  if (!rule || !(atr > 0)) return false;
+  return peakMove >= rule.triggerAtr * atr && move <= rule.floorAtr * atr;
+}
+
+/**
+ * ตัดกำไรเมื่อแท่ง M5 ที่ปิดแล้ว 2 แท่งล่าสุดเกิด Engulfing สวนทางไม้ที่ถืออยู่ (และไม้กำลังมีกำไร move > 0)
+ * - ถือ SELL + เกิดแท่งเขียวกินแดง (Bullish Engulfing) → ปิดเก็บกำไรทันที
+ * - ถือ BUY  + เกิดแท่งแดงกินเขียว (Bearish Engulfing) → ปิดเก็บกำไรทันที
+ * (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — ใช้ร่วมกันทั้ง Live และ Backtest) [RULE-4, RULE-17, RULE-28]
+ */
+function isEngulfProfitExit(side, move, m5Bars) {
+  if (!(Number(move) > 0) || !Array.isArray(m5Bars) || m5Bars.length < 3) return false;
+  const prev = m5Bars[m5Bars.length - 3];
+  const last = m5Bars[m5Bars.length - 2];
+  const pOpen = Number(prev?.open);
+  const pClose = Number(prev?.close);
+  const lOpen = Number(last?.open);
+  const lClose = Number(last?.close);
+  if (![pOpen, pClose, lOpen, lClose].every(Number.isFinite)) return false;
+  const pBody = Math.abs(pClose - pOpen);
+  const lBody = Math.abs(lClose - lOpen);
+  if (!(pBody > 0 && lBody >= pBody)) return false;
+  if (side === 'SELL') {
+    // แท่งก่อนหน้าแดง + แท่งล่าสุดเขียวกินเนื้อเทียนแท่งแดง (Bullish Engulfing)
+    return pClose < pOpen && lClose > lOpen && lOpen <= pClose && lClose >= pOpen;
+  }
+  if (side === 'BUY') {
+    // แท่งก่อนหน้าเขียว + แท่งล่าสุดแดงกินเนื้อเทียนแท่งเขียว (Bearish Engulfing)
+    return pClose > pOpen && lClose < lOpen && lOpen >= pClose && lClose <= pOpen;
+  }
+  return false;
 }
 
 /** รวมผลไม้ที่ปิดเข้ารอบ: net <= 0 คือขาดทุนที่ยังต้องกู้ เมื่อรอบเป็นบวกให้ล้างยอดและพักรอแนว */
@@ -137,4 +202,4 @@ function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits 
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
 }
 
-module.exports = { startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { isForexMarket, profitLockRule, startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, isProfitLockExit, isEngulfProfitExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+const { isForexMarket, startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, isProfitLockExit, isEngulfProfitExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
 const { AutoTradingEngine, TRADING_MARKETS } = require('../electron/tradingEngine.cjs');
 
 /** แท่ง M1 นิ่งๆ กรอบ 100000-100100 จบที่เวลาปัจจุบัน */
@@ -44,11 +44,50 @@ test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
   assert.equal(isPeakExit(1000, 700), true);
 });
 
-test('start move is 500 for BTC and 3.4 times the 5-minute range for the others', () => {
-  assert.equal(startMoveFor('BTCUSD', 147), 500);
-  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.00068);
-  assert.equal(isPeakExit(0.0007, 0.0004, startMoveFor('EURUSD', 0.0002)), true);
-  assert.equal(isPeakExit(0.0006, 0, startMoveFor('EURUSD', 0.0002)), false);
+test('start move is min(500, 2.5 ATR) for BTC, 2.5 ATR for XAUUSD, and 1.5 ATR for Forex pairs', () => {
+  assert.equal(startMoveFor('BTCUSD', 300), 500);
+  assert.equal(startMoveFor('BTCUSD', 100), 250);
+  assert.equal(Number(startMoveFor('XAUUSD', 1.0).toFixed(2)), 2.5);
+  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.0003);
+  assert.equal(isPeakExit(0.00032, 0.0002, startMoveFor('EURUSD', 0.0002)), true);
+  assert.equal(isPeakExit(0.00025, 0, startMoveFor('EURUSD', 0.0002)), false);
+});
+
+test('profit lock protects Forex (1.0/0.25 ATR) and BTCUSD (1.8/0.3 ATR) without tight-locking XAUUSD', () => {
+  assert.equal(isForexMarket('EURUSD'), true);
+  assert.equal(isForexMarket('BTCUSD'), false);
+  assert.equal(isForexMarket('XAUUSD'), false);
+  // EURUSD: ATR = 0.0010, peak = 0.0011 (>= 1.0 ATR), move retraced to 0.00025 (<= 0.25 ATR) -> lock exit
+  assert.equal(isProfitLockExit('EURUSD', 0.0011, 0.00025, 0.0010), true);
+  assert.equal(isProfitLockExit('EURUSD', 0.0011, 0.0005, 0.0010), false);
+  assert.equal(isProfitLockExit('EURUSD', 0.0009, 0.0001, 0.0010), false);
+  // BTCUSD: ATR = 100, peak = 190 (>= 1.8 ATR), move retraced to 30 (<= 0.3 ATR) -> lock exit
+  assert.equal(isProfitLockExit('BTCUSD', 190, 30, 100), true);
+  assert.equal(isProfitLockExit('BTCUSD', 190, 60, 100), false);
+  assert.equal(isProfitLockExit('BTCUSD', 150, 10, 100), false);
+  // XAUUSD remains without tight profit-lock
+  assert.equal(isProfitLockExit('XAUUSD', 3.0, 0.1, 1.5), false);
+});
+
+test('M5 engulfing profit exit closes SELL on bullish engulfing and BUY on bearish engulfing only when in profit', () => {
+  const bullEngulfBars = [
+    { openTime: 0, open: 105, high: 106, low: 99, close: 100 }, // red
+    { openTime: 300_000, open: 99, high: 108, low: 98, close: 107 }, // green engulfs red
+    { openTime: 600_000, open: 107, high: 108, low: 106, close: 107 } // forming
+  ];
+  assert.equal(isEngulfProfitExit('SELL', 5, bullEngulfBars), true);
+  assert.equal(isEngulfProfitExit('SELL', 0, bullEngulfBars), false);
+  assert.equal(isEngulfProfitExit('SELL', -2, bullEngulfBars), false);
+  assert.equal(isEngulfProfitExit('BUY', 5, bullEngulfBars), false);
+
+  const bearEngulfBars = [
+    { openTime: 0, open: 100, high: 106, low: 99, close: 105 }, // green
+    { openTime: 300_000, open: 106, high: 107, low: 98, close: 99 }, // red engulfs green
+    { openTime: 600_000, open: 99, high: 100, low: 98, close: 99 } // forming
+  ];
+  assert.equal(isEngulfProfitExit('BUY', 5, bearEngulfBars), true);
+  assert.equal(isEngulfProfitExit('BUY', -1, bearEngulfBars), false);
+  assert.equal(isEngulfProfitExit('SELL', 5, bearEngulfBars), false);
 });
 
 test('broker minimum distance keeps stops away from price', () => {
@@ -161,4 +200,23 @@ test('backtest replays the same rule', async (t) => {
   assert.equal(report.ok, true);
   const trades = report.exportTrades.filter((x) => x.planUsed === 'M5_BREAKOUT_TRAIL');
   assert.ok(trades.length > 0, 'expected breakout trades');
+});
+
+test('pendingReverse persists after a loss if order retry is blocked by cooldown', async (t) => {
+  const engine = await makeEngine(t);
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  await run(100120);
+  assert.equal(mine()[0].side, 'BUY');
+  // จำลองว่าติด error cooldown ตอนปิด BREAKOUT_REVERSE
+  engine.breakoutErrAt = { BTCUSD: Date.now() };
+  await run(99980);
+  assert.equal(mine().length, 0);
+  assert.equal(engine.breakoutStateOf('BTCUSD').pendingReverse, 'SELL');
+  // เมื่อพ้น cooldown แม้ว่าราคาจะกลับมากลางกรอบ (100050) ระบบต้องเปิด SELL ต่อให้ทันทีไม่เงียบ
+  engine.breakoutErrAt = { BTCUSD: 0 };
+  await run(100050);
+  assert.equal(mine().length, 1);
+  assert.equal(mine()[0].side, 'SELL');
+  assert.equal(engine.breakoutStateOf('BTCUSD').pendingReverse, null);
 });

@@ -3989,6 +3989,7 @@ function ensureHubTrader() {
     os,
     safeStorage,
     appVersion: app.getVersion(),
+    getPeerLoad: () => (eaTraderService ? eaTraderService.getLoad() : { userCount: 0, startingCount: 0 }),
     fetchSync: (body) => cloudClient.syncHubTrader(body),
     isAdmin: () => {
       const st = cloudClient.getPublicState();
@@ -4070,6 +4071,7 @@ function ensureEaTrader() {
     os,
     safeStorage,
     appVersion: app.getVersion(),
+    getPeerLoad: () => (hubTraderService ? hubTraderService.getLoad() : { userCount: 0, startingCount: 0 }),
     fetchSync: (body) => cloudClient.syncEaTrader(body),
     fetchFile: async (fileId) => cloudClient.syncEaTrader({ fileId, deviceId: (await cloudClient.getDeviceIdentity()).deviceId }),
     isAdmin: () => {
@@ -4988,8 +4990,69 @@ ipcMain.handle('app:prepareForUpdate', async () => {
   }
   return lastRes;
 });
+// ไฟล์จำสถานะ Server (EA Telment / EA For You) ที่เปิดอยู่ก่อนกดอัปเดต เพื่อปิดชั่วคราวแล้วเปิดกลับอัตโนมัติหลังอัปเดต (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+const UPDATE_SERVER_RESUME_FILE = path.join(os.homedir(), '.telmenty', 'update-server-resume.json');
+
+/** ปิด Server ที่เปิดอยู่ (Hub Trader / EA For You) ชั่วคราวก่อนติดตั้งอัปเดต พร้อมบันทึกสถานะลง ~/.telmenty (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19] */
+async function suspendServersForUpdate() {
+  const hub = ensureHubTrader();
+  const ea = ensureEaTrader();
+  const hubState = hub.getState();
+  const eaState = ea.getState();
+  const hubWasOn = Boolean(hub.isEnabled());
+  const eaWasOn = Boolean(ea.isEnabled());
+  if (!hubWasOn && !eaWasOn) return { hubWasOn: false, eaWasOn: false };
+
+  const payload = {
+    hubTrader: hubWasOn,
+    hubServerName: hubState?.serverName || '',
+    eaTrader: eaWasOn,
+    eaServerName: eaState?.serverName || '',
+    savedAt: Date.now()
+  };
+  await fs.mkdir(path.dirname(UPDATE_SERVER_RESUME_FILE), { recursive: true });
+  await fs.writeFile(UPDATE_SERVER_RESUME_FILE, JSON.stringify(payload, null, 2), 'utf8');
+
+  if (hubWasOn) {
+    await hub.setEnabled(false).catch((err) => logAppError('update:suspendHubTrader', err));
+  }
+  if (eaWasOn) {
+    await ea.setEnabled(false).catch((err) => logAppError('update:suspendEaTrader', err));
+  }
+  return payload;
+}
+
+/** เปิด Server (Hub Trader / EA For You) กลับขึ้นมาอัตโนมัติหลังโปรแกรมอัปเดตและเปิดใหม่ (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19] */
+async function resumeServersAfterUpdate() {
+  let raw = '';
+  try {
+    raw = await fs.readFile(UPDATE_SERVER_RESUME_FILE, 'utf8');
+  } catch {
+    return;
+  }
+  // ลบไฟล์ทันทีเพื่อไม่ให้สั่งเปิดซ้ำในการเปิดโปรแกรมรอบถัดไป
+  await fs.unlink(UPDATE_SERVER_RESUME_FILE).catch(() => {});
+  let saved = null;
+  try {
+    saved = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!saved || typeof saved !== 'object') return;
+
+  if (saved.hubTrader) {
+    await ensureHubTrader()
+      .setEnabled(true, { serverName: saved.hubServerName || undefined })
+      .catch((err) => logAppError('update:resumeHubTrader', err));
+  }
+  if (saved.eaTrader) {
+    await ensureEaTrader()
+      .setEnabled(true, { serverName: saved.eaServerName || undefined })
+      .catch((err) => logAppError('update:resumeEaTrader', err));
+  }
+}
+
 ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName = '' } = {}) => {
-  if (hubModeBlocksExit()) return { ok: false, error: 'กำลังเปิดโหมด Hub Trader อยู่ กรุณาปิดโหมดก่อนอัปเดตโปรแกรม' };
   // ป้องกัน Order ค้างหลุดการควบคุม: บันทึกสถานะการเทรดและตั้งค่า Auto-Resume ทุกโปรไฟล์ลง ~/.telmenty ก่อนเริ่มติดตั้ง (16 ธ.ค. 2026 ผู้ใช้สั่ง)
   try {
     ensureTradingEngine(activeTradingProfileId);
@@ -5014,8 +5077,20 @@ ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName 
     return { ok: true, external: true };
   }
   if (res.filePath) {
+    // ปิด Server ที่เปิดอยู่ (EA Telment / EA For You) อัตโนมัติก่อนเปิดไฟล์ติดตั้ง และจำสถานะไว้เปิดกลับหลังอัปเดต (21 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const suspended = await suspendServersForUpdate().catch((err) => {
+      logAppError('update:suspendServers', err);
+      return { hubTrader: false, eaTrader: false };
+    });
     const openErr = await shell.openPath(res.filePath);
-    if (openErr) return { ok: false, error: openErr };
+    if (openErr) {
+      // เปิดไฟล์ติดตั้งไม่สำเร็จ → เปิด Server กลับคืนให้ทำงานต่อทันที
+      if (suspended?.hubTrader || suspended?.eaTrader) {
+        await resumeServersAfterUpdate().catch(() => {});
+      }
+      return { ok: false, error: openErr };
+    }
+    allowAppQuit = true;
     setTimeout(() => app.quit(), 1200);
     return { ok: true, external: false, filePath: res.filePath };
   }
@@ -5112,6 +5187,8 @@ app.whenReady().then(async () => {
   // เปิดโหมด Hub ค้างไว้ก่อนปิดเครื่อง/รีสตาร์ท → กลับมาเป็น Server ต่อเอง
   ensureHubTrader().start();
   ensureEaTrader().start();
+  // หากเพิ่งปิด Server อัตโนมัติเพื่ออัปเดตโปรแกรม → เปิด EA Telment / EA For You กลับอัตโนมัติ (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
+  resumeServersAfterUpdate().catch((err) => logAppError('update:resumeServers', err));
   try {
     const raw = await fs.readFile(HUB_DYNAMIC_FILE, 'utf8');
     const saved = JSON.parse(raw);

@@ -75,8 +75,11 @@ function setup(t, { admin = true, health = { ok: true }, snapshot = {}, killFail
         async setBlockedMarkets(m) { st.blockedMarkets = m; },
         async setExecutionMode() {},
         async refreshMt5Health() { return health; },
-        startLoop() { st.isRunning = true; this.ledger.autoEnabled = true; calls.started += 1; },
-        stopLoop({ preserveAutoEnabled = false } = {}) { st.isRunning = false; if (!preserveAutoEnabled) this.ledger.autoEnabled = false; calls.stopped += 1; }
+        loopActive: false,
+        isOrderManagerCategory: () => false,
+        pushActivity(type, market, message) { (calls.activity = calls.activity || []).push({ type, message }); },
+        startLoop() { if (this.loopActive) return; this.loopActive = true; st.isRunning = true; this.ledger.autoEnabled = true; calls.started += 1; },
+        stopLoop({ preserveAutoEnabled = false } = {}) { this.loopActive = false; st.isRunning = false; if (!preserveAutoEnabled) this.ledger.autoEnabled = false; calls.stopped += 1; }
       };
       calls.engines.push(eng);
       return eng;
@@ -732,4 +735,30 @@ test('the hub never touches an MT5 account the admin program is using', async (t
   await step({ sessions: [await ready()] });
   const report = calls.sync.at(-1).sessions[0];
   assert.match(JSON.stringify(report), /คำสั่งซ้อนกัน/);
+});
+
+// v2.293.0: บอท Admin ต้องรันตลอด ห้ามหยุด (21 ธ.ค. 2026 ผู้ใช้สั่ง)
+test('the admin bot restarts itself when it stops and cannot be stopped from the web', async (t) => {
+  const master = { ok: true, login: 'admin-login', positions: [] };
+  const { hub, step, calls } = setup(t, { master });
+  const adminRemote = async (status) => ({
+    id: ADMIN_SID, userId: 'admin', username: 'admin', broker: 'XM', status, isAdmin: true,
+    credEnc: status === 'PENDING' ? await browserEncrypt(calls.sync[0].publicKey, 'admin', { ...CRED, login: '999999' }) : ''
+  });
+  const options = { copySignals: true };
+  await hub.setEnabled(true);
+  await step({ sessions: [await adminRemote('PENDING')], options, blockedMarkets: [] });
+  await step({ sessions: [await adminRemote('READY')], options });
+  const eng = calls.engines[0];
+  await step({ sessions: [await adminRemote('READY')], options });
+  assert.equal(eng.loopActive, true, 'watchdog starts the admin bot on its own');
+  const stop = { id: 's1', sessionId: ADMIN_SID, type: 'STOP_BOT', payload: {}, expiresAt: Date.now() + 60_000 };
+  await step({ sessions: [await adminRemote('READY')], commands: [stop], options });
+  assert.equal(eng.loopActive, true, 'a STOP_BOT command is refused for the admin bot');
+  await step({ sessions: [await adminRemote('READY')], options });
+  assert.match(JSON.stringify(calls.sync.flatMap((b) => b.results).find((r) => r.id === 's1')), /ต้องรันตลอด/);
+  eng.stopLoop();
+  await step({ sessions: [await adminRemote('READY')], options });
+  assert.equal(eng.loopActive, true, 'bot is restarted after it stops by itself');
+  assert.ok((calls.activity || []).some((a) => a.type === 'HUB_MASTER_WATCHDOG'));
 });

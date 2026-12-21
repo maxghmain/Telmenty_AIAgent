@@ -11,7 +11,7 @@ const path = require('node:path');
 const nodeCrypto = require('node:crypto');
 const { spawn: nodeSpawn } = require('node:child_process');
 const mt5Profile = require('./mt5Profile.cjs');
-const { computeCapacity, decryptCredential } = require('./hubTrader.cjs');
+const { computeCapacity, createCpuSampler, getDiskFreeBytes, decryptCredential } = require('./hubTrader.cjs');
 
 const DUMP_SOURCE = path.join(__dirname, 'ea', 'telmentyDump.mq5');
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
@@ -60,11 +60,12 @@ function buildStartIni({ cred = null, expert = '', preset = '', script = '', sym
 
 function createEaTrader({
   home, os, safeStorage, fetchSync, fetchFile, isAdmin, getDeviceId, appVersion, listBrokers, sourceExeForBroker, anySourceExe,
-  bridge, stopDaemon, listPids, logError = () => {}, onChanged = () => {}, spawn = nodeSpawn, wait = delay, now = Date.now
+  bridge, stopDaemon, listPids, logError = () => {}, onChanged = () => {}, getPeerLoad = () => ({ userCount: 0, startingCount: 0 }), spawn = nodeSpawn, wait = delay, now = Date.now
 }) {
   const dir = path.join(home, '.telmenty', 'ea-trading');
   const stateFile = path.join(dir, 'state.json');
   const keyFile = path.join(dir, 'key.json');
+  const sampleCpu = typeof os.cpus === 'function' ? createCpuSampler(os) : () => 0;
   let cfg = { enabled: false, serverName: '', sessions: {} };
   try { cfg = { ...cfg, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) }; } catch { /* ยังไม่เคยเปิด */ }
   let keys = null;
@@ -165,6 +166,51 @@ function createEaTrader({
     await fsp.writeFile(target, data);
   }
 
+  /**
+   * หาชื่อคู่เงินที่มีข้อมูลจริงในโฟลเดอร์ Bases ของ MT5 (เช่น EURUSDm, XAUUSDm สำหรับ Exness)
+   * ป้องกันปัญหา hardcode EURUSD แล้วโบรกเกอร์ที่มี suffix เปิดกราฟไม่ขึ้นตอนอ่าน Input (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+   */
+  function findInspectSymbol(basesDir) {
+    try {
+      if (!fs.existsSync(basesDir)) return 'EURUSD';
+      const preferred = ['EURUSDm', 'EURUSD', 'EURUSDc', 'XAUUSDm', 'XAUUSD', 'GBPUSDm', 'GBPUSD', 'USDJPYm', 'USDJPY'];
+      const found = new Set();
+      for (const brokerEntry of fs.readdirSync(basesDir, { withFileTypes: true })) {
+        if (!brokerEntry.isDirectory()) continue;
+        const histDir = path.join(basesDir, brokerEntry.name, 'history');
+        if (!fs.existsSync(histDir)) continue;
+        for (const symEntry of fs.readdirSync(histDir, { withFileTypes: true })) {
+          if (symEntry.isDirectory() && /^[A-Za-z0-9._#+!-]{3,20}$/.test(symEntry.name)) {
+            found.add(symEntry.name);
+          }
+        }
+      }
+      for (const p of preferred) if (found.has(p)) return p;
+      const first = [...found][0];
+      return first || 'EURUSD';
+    } catch {
+      return 'EURUSD';
+    }
+  }
+
+  /** อ่านสาเหตุจริงจาก MT5 Logs เมื่อโหลด EA ไม่สำเร็จ เพื่อแสดงให้ผู้ใช้เห็นชัดๆ */
+  async function readInspectReason(pid) {
+    const dirs = [path.join(rootOf(pid), 'MQL5', 'Logs'), path.join(rootOf(pid), 'logs')];
+    const clues = [];
+    for (const logDir of dirs) {
+      const names = (await fsp.readdir(logDir).catch(() => [])).filter((n) => n.endsWith('.log')).sort().reverse().slice(0, 2);
+      for (const name of names) {
+        const text = decodeMt5Text(await fsp.readFile(path.join(logDir, name)).catch(() => Buffer.alloc(0)));
+        for (const line of text.split(/\r?\n/)) {
+          if (/cannot load|dll|not an expert|failed|error|invalid ex5|unresolved/i.test(line)) {
+            clues.push(line.trim().slice(-140));
+          }
+        }
+      }
+    }
+    return clues.length ? ` (${clues[clues.length - 1]})` : '';
+  }
+
   /** เปิด EA แบบห้ามเทรดและไม่ Login เพื่ออ่านรายการ Input แล้วปิดทันที */
   async function inspect({ fileId, sha256 }) {
     const pid = 'ea_inspect';
@@ -174,6 +220,7 @@ function createEaTrader({
     // ไม่ได้ Login จึงต้องมีข้อมูลคู่เงินตั้งต้น ไม่เช่นนั้นกราฟจะว่างและสคริปต์ไม่ทำงาน
     const bases = path.join(path.dirname(source), 'Bases');
     if (fs.existsSync(bases)) await fsp.cp(bases, path.join(rootOf(pid), 'Bases'), { recursive: true });
+    const inspectSymbol = findInspectSymbol(bases);
     const mql = path.join(rootOf(pid), 'MQL5');
     await installEa(pid, fileId, sha256);
     await fsp.mkdir(path.join(mql, 'Scripts', 'telmenty'), { recursive: true });
@@ -188,9 +235,12 @@ function createEaTrader({
     const dump = path.join(mql, 'Files', 'telmenty_inputs.tpl');
     await fsp.rm(dump, { force: true });
     try {
-      await launch(pid, buildStartIni({ expert: 'telmenty\\ea', script: 'telmenty\\dump', symbol: 'EURUSD', timeframe: 'M1' }));
+      await launch(pid, buildStartIni({ expert: 'telmenty\\ea', script: 'telmenty\\dump', symbol: inspectSymbol, timeframe: 'M1' }));
       const found = await waitFor(async () => fs.existsSync(dump) && parseTemplateInputs(decodeMt5Text(await fsp.readFile(dump))), 120);
-      if (!found) throw new Error('โหลด EA ไม่ได้ ตรวจว่าเป็น EA ของ MT5 (ไม่ใช่ Indicator) และไม่ต้องใช้ DLL');
+      if (!found) {
+        const detail = await readInspectReason(pid);
+        throw new Error(`โหลด EA ไม่ได้ ตรวจว่าเป็น EA ของ MT5 (ไม่ใช่ Indicator) และไม่ต้องใช้ DLL${detail}`);
+      }
       return found;
     } finally {
       await killProfile(pid);
@@ -343,9 +393,21 @@ function createEaTrader({
     return [...runtime].map(([id, rt]) => ({ id, status: rt.status, error: rt.error, snapshot: rt.snapshot }));
   }
 
+  /**
+   * คำนวณพื้นที่ว่างของเครื่อง (RAM + Disk Space + CPU) โดยนับรวมผู้ใช้งานที่กำลังเปิดอยู่ของ EA Telmenty (Hub Trader) ด้วย
+   * (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+   */
   function capacity() {
-    const count = Object.keys(cfg.sessions).length;
-    return computeCapacity({ freeBytes: os.freemem(), cpuPct: 0, startingCount: [...runtime.values()].filter((r) => r.status === 'STARTING').length, userCount: count }).left;
+    const peer = getPeerLoad() || { userCount: 0, startingCount: 0 };
+    const ownStarting = [...runtime.values()].filter((r) => r.status === 'STARTING').length;
+    const count = Object.keys(cfg.sessions).length + Number(peer.userCount || 0);
+    return computeCapacity({
+      freeBytes: os.freemem(),
+      diskFreeBytes: getDiskFreeBytes(dir),
+      cpuPct: sampleCpu(),
+      startingCount: ownStarting + Number(peer.startingCount || 0),
+      userCount: count
+    }).left;
   }
 
   async function tick() {
@@ -427,10 +489,20 @@ function createEaTrader({
   return {
     start, tick, setEnabled, inspect,
     isEnabled: () => cfg.enabled === true,
+    /** จำนวน Session ปัจจุบันของ EA Server สำหรับให้ Hub Trader (EA Telmenty) นำไปคำนวณพื้นที่ว่างร่วมกัน */
+    getLoad: () => ({
+      userCount: Object.keys(cfg.sessions).length,
+      startingCount: [...runtime.values()].filter((r) => r.status === 'STARTING').length
+    }),
     /** รองานเบื้องหลังให้จบ (ใช้ในเทสต์) */
     idle: () => Promise.all([...runtime.values()].map((r) => r.done)),
     getState: () => ({
-      enabled: cfg.enabled === true, serverName: cfg.serverName, lastSync, inspecting: Boolean(inspecting),
+      isAdmin: isAdmin(),
+      enabled: cfg.enabled === true,
+      serverName: cfg.serverName,
+      brokers: listBrokers(),
+      lastSync,
+      inspecting: Boolean(inspecting),
       sessions: reportSessions().map((s) => ({ id: s.id, status: s.status, error: s.error }))
     })
   };

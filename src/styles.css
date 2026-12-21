@@ -1046,8 +1046,13 @@ textarea { resize: vertical; }
 .om-form input[type="number"] { width: 140px; }
 .icon-btn.btn-warn { border-color: var(--warn); color: #fde68a; }
 
-/* Hub Trader (v2.243.0, 17 ธ.ค. 2026) — ปุ่มและหน้าต่างโหมด Server ของ Admin */
-#btn-trading-hub.hub-on { box-shadow: 0 0 0 2px #10b981; }
+/* Hub Trader & EA For You Server (v2.288.0, 21 ธ.ค. 2026) — แสงสถานะ Active บนปุ่ม Icon เมื่อเปิด Server [RULE-20] */
+#btn-trading-hub.hub-on,
+#btn-trading-ea-server.hub-on {
+  box-shadow: 0 0 0 2px #10b981, 0 0 12px rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.65);
+}
 .hub-overlay { position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center; background: rgba(3, 7, 18, 0.72); -webkit-app-region: no-drag; }
 .hub-overlay.hidden { display: none; }
 .hub-box { width: min(520px, 92vw); max-height: 84vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 18px; border-radius: 16px; background: #0f172a; border: 1px solid #1e293b; color: #e2e8f0; }
