@@ -2372,7 +2372,7 @@ function buildTradingRenderSig(state) {
   const selCandles = Array.isArray(selM?.recentCandles) ? selM.recentCandles : [];
   const lastC = selCandles.length > 0 ? selCandles[selCandles.length - 1] : null;
   const cl = selM?.chartLines;
-  const chartLinesSig = cl ? `${(cl.supports || []).join('/')}|${(cl.resistances || []).join('/')}|${cl.trigger?.price || ''}|${cl.plan?.sl || ''}:${cl.plan?.tp || ''}` : '';
+  const chartLinesSig = cl ? `${(cl.supports || []).join('/')}|${(cl.resistances || []).join('/')}|${cl.trigger?.price || ''}|${cl.plan?.sl || ''}:${cl.plan?.tp || ''}|${cl.wedge ? `${cl.wedge.upper?.[1]?.[1]}/${cl.wedge.lower?.[1]?.[1]}` : ''}` : '';
   const chartCandleSig = (lastC ? `${selCandles.length}:${lastC.time || ''}:${lastC.high || ''}:${lastC.low || ''}:${lastC.close || ''}` : '0') + `#${chartLinesSig}`;
   return [
     state.lastScanAt || '',
@@ -2464,6 +2464,7 @@ function renderTradingChartNow(state) {
     resistances: m?.chartLines?.resistances || [],
     trigger: m?.chartLines?.trigger || null,
     plan: m?.chartLines?.plan || null,
+    wedge: m?.chartLines?.wedge || null,
     positions: (state.openPositions || [])
       .filter((p) => p.marketId === selectedChartMarketId)
       .map((p) => ({ side: p.side, entry: Number(p.entryPrice), sl: Number(p.stopLoss), tp: Number(p.takeProfit) })),
@@ -2725,6 +2726,13 @@ function renderTradingMonitor(state) {
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs breakout-btn ${breakoutOn ? 'active' : ''}" data-tip="ทุกคู่: ทะลุไส้แท่ง 5 นาที ทยอยกู้ขาดทุนจนมีกำไร แล้วรอแนวรับแนวต้าน • All pairs: 5-minute breakout, recover losses step by step, then wait for S/R" style="opacity:${breakoutOn ? '1' : '0.45'};">${breakoutOn ? '✓' : '✕'} ⚡ 5 นาที</button>`);
     guardsEl.querySelector('.breakout-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ breakout: latestTradingState?.breakoutEnabled !== true });
+      if (st) renderTradingMonitor(st);
+    };
+    // เจอทรงลิ่มให้รอหลุดเส้นเทรนก่อน (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด ทำงานคู่กับกฎ 5 นาที
+    const wedgeOn = state.wedgeWaitEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs wedge-btn ${wedgeOn ? 'active' : ''}" data-tip="เจอทรงลิ่ม รอราคาหลุดเส้นเทรนก่อนเข้าไม้ (ใช้คู่กับกฎ 5 นาที) • Wedge: wait for the trendline break (5-minute rule)" style="opacity:${wedgeOn ? '1' : '0.45'};">${wedgeOn ? '✓' : '✕'} 📐 รอหลุดเส้น</button>`);
+    guardsEl.querySelector('.wedge-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ wedgeWait: latestTradingState?.wedgeWaitEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
     // สวิตช์ไม้สวนที่ SL (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
@@ -3559,7 +3567,8 @@ async function init() {
   }
   if ($('btn-trading-reset')) {
     $('btn-trading-reset').onclick = async () => {
-      const st = await api.resetTradingLedger?.();
+      // ปุ่มนี้รีเซ็ตเฉพาะ Win rate ไม่ล้างกฎ/ไม้/ยอดเงิน (22 ธ.ค. 2026 ผู้ใช้สั่ง)
+      const st = await api.resetTradingWinRate?.();
       if (st) renderTradingMonitor(st);
     };
   }

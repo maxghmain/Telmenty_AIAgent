@@ -1050,6 +1050,15 @@ async function getMt5HistoryPositions(fromTs, toTs = 0, auth = {}) {
   return await runMt5BridgeCommand({ action: 'history_positions', fromTs, toTs, ...auth }, timeoutMs);
 }
 
+/**
+ * ดึงสรุปผลกำไรขาดทุนรายวันจาก MT5 Deal History จริง (ย้อนหลัง daysBack วัน)
+ * เพื่อซิงค์ขึ้นตาราง D1 agent_mt5_daily_pnl แสดงบนปฏิทิน P&L Calendar (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+ */
+async function getMt5DailyPnl(daysBack = 90, auth = {}) {
+  const timeoutMs = (auth && auth.login) ? 40_000 : 25_000;
+  return await runMt5BridgeCommand({ action: 'daily_pnl', daysBack, ...auth }, timeoutMs);
+}
+
 async function modifyMt5Position(ticket, sl, tp = 0, auth = {}) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
   return await runMt5BridgeCommand({ action: 'modify_position', ticket, sl, tp, ...auth }, timeoutMs);
@@ -1481,6 +1490,7 @@ module.exports = {
   closeMt5Position,
   getMt5ClosedDealInfo,
   getMt5HistoryPositions,
+  getMt5DailyPnl,
   modifyMt5Position,
   modifyMt5PositionStrict,
   getMt5OrderManagerSnapshot,

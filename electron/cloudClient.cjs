@@ -621,7 +621,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     const dev = await getDeviceIdentity().catch(() => ({ deviceId: '' }));
     return apiFetch('/api/agent/trades', {
       method: 'POST',
-      body: { ...order, deviceId: dev.deviceId || '' }
+      body: { ...order, deviceId: dev.deviceId || '', appVersion: String(order.appVersion || '') }
     });
   }
 
@@ -644,6 +644,28 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     return apiFetch('/api/agent/order-manager/sync', {
       method: 'POST',
       body: { deviceId: dev.deviceId, deviceName: dev.deviceName || '', category, snapshot, appVersion }
+    });
+  }
+
+  /** ส่งสรุป MT5 Deal History รายวันขึ้นตาราง D1 agent_mt5_daily_pnl สำหรับปฏิทิน P&L Calendar (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25] */
+  async function syncMt5DailyPnl({ targetUserId = '', mt5Login = '', mt5Server = '', currency = 'USD', days = [] } = {}) {
+    if (!state.token || !mt5Login || !Array.isArray(days) || days.length === 0) return { ok: false };
+    return apiFetch('/api/agent/mt5-daily-pnl', {
+      method: 'POST',
+      body: { targetUserId, mt5Login: String(mt5Login), mt5Server: String(mt5Server || ''), currency: String(currency || 'USD'), days }
+    });
+  }
+
+  /**
+   * ส่ง Error Log ของโปรแกรมขึ้น D1 ตาราง app_error_logs (22 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+   * ต้อง Login แล้วเท่านั้น ถ้ายังไม่ Login จะไม่ส่ง (รายการถูกทิ้ง ไม่ค้างคิว)
+   */
+  async function reportClientLogs(entries = [], appVersion = '') {
+    if (!state.token || !Array.isArray(entries) || entries.length === 0) return { ok: false };
+    const dev = await getDeviceIdentity().catch(() => ({ deviceId: '', deviceName: '' }));
+    return apiFetch('/api/agent/client-log', {
+      method: 'POST',
+      body: { deviceId: dev.deviceId || '', deviceName: dev.deviceName || '', appVersion: String(appVersion || ''), entries }
     });
   }
 
@@ -761,6 +783,8 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
       });
     },
     syncOrderManager,
+    syncMt5DailyPnl,
+    reportClientLogs,
     syncHubTrader,
     syncEaTrader,
     completeOrderManagerCommand,

@@ -18,6 +18,26 @@ function marketOf(symbol) {
   return MARKETS.find((m) => s.startsWith(m)) || (s.startsWith('GOLD') ? 'XAUUSD' : '');
 }
 
+/** ภาพจากเว็บเก่ากว่านี้ห้ามใช้ ไม่งั้นเครื่องตามอาจปิดไม้ผิดจากข้อมูลเก่า (เว็บหลุด/เครื่องต้นทางดับ) */
+const REMOTE_STALE_MS = 30_000;
+/** ภาพไม้ของต้นทางที่เครื่องต้นทางส่งขึ้นเว็บ ต้องสดไม่เกินนี้ ไม่งั้นไม่ส่ง */
+const RELAY_FRESH_MS = 5_000;
+
+/** ตัดภาพไม้ต้นทางให้เหลือเฉพาะไม้ของบอทและฟิลด์ที่เครื่องตามต้องใช้ (ส่งขึ้นเว็บ) (22 ธ.ค. 2026 ผู้ใช้สั่ง) */
+function relayPositions(positions) {
+  return (positions || [])
+    .filter((p) => Number(p.magic) === BOT_MAGIC && marketOf(p.symbol))
+    .slice(0, 50)
+    .map((p) => ({ ticket: Number(p.ticket), symbol: String(p.symbol), side: String(p.side).toUpperCase(), sl: Number(p.sl) || 0, tp: Number(p.tp) || 0, priceOpen: Number(p.priceOpen) || 0, magic: BOT_MAGIC }));
+}
+
+/** แปลงภาพที่รับจากเว็บเป็นรูปเดียวกับที่ readMaster คืน เก่าเกิน/ไม่มีเลขบัญชี = อ่านต้นทางไม่ได้ (ไม่ทำอะไร) */
+function remoteMasterSnapshot(signal, nowMs = Date.now()) {
+  if (!signal || !signal.login || !Array.isArray(signal.positions)) return { ok: false, error: 'ยังไม่มีสัญญาณจากเว็บ' };
+  if (nowMs - Number(signal.baseAt || 0) > REMOTE_STALE_MS) return { ok: false, error: 'สัญญาณจากเว็บเก่าเกินไป' };
+  return { ok: true, login: String(signal.login), positions: signal.positions };
+}
+
 function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () => {} }) {
   /** ticket ต้นทาง -> เวลาที่เห็นครั้งแรก (0 = มีอยู่ก่อนเริ่มเฝ้า ไม่คัดลอก) */
   let seen = new Map();
@@ -213,4 +233,4 @@ function createSignalCopier({ readMaster, bridge, now = Date.now, logError = () 
   return { observe, sync, begin, settle, openIntent, status: () => ({ ok: master.ok, login: master.login, open: master.positions.size }) };
 }
 
-module.exports = { createSignalCopier, marketOf, BOT_MAGIC };
+module.exports = { createSignalCopier, marketOf, BOT_MAGIC, relayPositions, remoteMasterSnapshot, REMOTE_STALE_MS, RELAY_FRESH_MS };

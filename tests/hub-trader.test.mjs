@@ -676,6 +676,14 @@ test('the web dashboard carries the support, resistance, trigger and plan lines 
   assert.equal(out.pairs[0].lines.plan.tp, 3688);
 });
 
+test('a pair the admin has closed on the web is not shown as a tab, card or chart', () => {
+  const { buildDashboard } = require('../electron/hubTrader.cjs');
+  const row = (p) => ({ price: p, signal: 'HOLD', recentCandles: [{ openTime: '2026-12-22T00:00:00Z', open: p, high: p + 1, low: p - 1, close: p }] });
+  const out = buildDashboard({ enabledMarkets: ['BTCUSD', 'SOLUSD', 'XAUUSD'], blockedMarkets: ['SOLUSD'], latestAnalyses: { BTCUSD: row(44000), SOLUSD: row(59), XAUUSD: row(3600) } });
+  assert.deepEqual(out.pairs.map((p) => p.id), ['BTCUSD', 'XAUUSD']);
+  assert.deepEqual(Object.keys(out.charts), ['BTCUSD', 'XAUUSD']);
+});
+
 test('trades closed while the bot is stopped are sent even though the player leaves, and survive a restart', async (t) => {
   const { home, calls, step, joinReady } = setup(t);
   await joinReady();
@@ -761,4 +769,66 @@ test('the admin bot restarts itself when it stops and cannot be stopped from the
   await step({ sessions: [await adminRemote('READY')], options });
   assert.equal(eng.loopActive, true, 'bot is restarted after it stops by itself');
   assert.ok((calls.activity || []).some((a) => a.type === 'HUB_MASTER_WATCHDOG'));
+});
+
+// v2.300.0: ต้นทางสัญญาณข้ามเครื่อง Server — Admin เลือกต้นทางบนเว็บ เครื่องอื่นตามผ่านเว็บ (22 ธ.ค. 2026 ผู้ใช้สั่ง)
+const SRC_POS = { ticket: 7, symbol: 'XAUUSDm', side: 'BUY', priceOpen: 100, sl: 95, tp: 110, magic: 20261130 };
+
+test('a server without the admin follows the signal the web relays from another server', async (t) => {
+  const { hub, step, remote, joinReady, calls, live } = setup(t);
+  await joinReady();
+  const alice = async () => ({ ...(await remote('READY')), credEnc: '' });
+  const relay = (positions, ageMs = 0) => ({ options: { copySignals: true }, blockedMarkets: [], signalSource: 'admin-on-server-2', signal: { login: '777', positions, ageMs } });
+  await step({ sessions: [await alice()], ...relay([]) });
+  calls.engines[0].getState().enabledMarkets = ['XAUUSD'];
+  const start = { id: 'c1', sessionId: SID, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 60_000 };
+  await step({ sessions: [await alice()], commands: [start], ...relay([], 0) });
+  await hub.copyTick();
+  await new Promise((r) => setTimeout(r, 5));
+  await step({ sessions: [await alice()], ...relay([SRC_POS]) });
+  await hub.copyTick();
+  assert.equal(live.positions.length, 1, 'the new source trade is copied here');
+  await step({ sessions: [await alice()], ...relay([]) });
+  await hub.copyTick();
+  assert.deepEqual(calls.closed, [900], 'the copy closes when the source closes');
+});
+
+test('a stale relayed signal is ignored: nothing opens and nothing closes', async (t) => {
+  const { hub, step, remote, joinReady, calls, live } = setup(t);
+  await joinReady();
+  const alice = async () => ({ ...(await remote('READY')), credEnc: '' });
+  const relay = (positions, ageMs) => ({ options: { copySignals: true }, blockedMarkets: [], signalSource: 'admin-on-server-2', signal: { login: '777', positions, ageMs } });
+  await step({ sessions: [await alice()], ...relay([], 0) });
+  calls.engines[0].getState().enabledMarkets = ['XAUUSD'];
+  const start = { id: 'c1', sessionId: SID, type: 'START_BOT', payload: {}, expiresAt: Date.now() + 60_000 };
+  await step({ sessions: [await alice()], commands: [start], ...relay([], 0) });
+  await hub.copyTick();
+  await new Promise((r) => setTimeout(r, 5));
+  await step({ sessions: [await alice()], ...relay([SRC_POS], 0) });
+  await hub.copyTick();
+  assert.equal(live.positions.length, 1);
+  await step({ sessions: [await alice()], ...relay([], 60_000) });
+  await hub.copyTick();
+  assert.deepEqual(calls.closed, [], 'old data must never close a copy');
+});
+
+test('the server running the chosen admin uploads the source positions (bot trades only)', async (t) => {
+  const master = { ok: true, login: 'admin-login', positions: [SRC_POS, { ...SRC_POS, ticket: 8, magic: 1 }] };
+  const { hub, step, calls } = setup(t, { master });
+  const adminRemote = async (status) => ({
+    id: ADMIN_SID, userId: 'admin', username: 'admin', broker: 'XM', status, isAdmin: true,
+    credEnc: status === 'PENDING' ? await browserEncrypt(calls.sync[0].publicKey, 'admin', { ...CRED, login: '999999' }) : ''
+  });
+  const options = { copySignals: true };
+  await hub.setEnabled(true);
+  await step({ sessions: [await adminRemote('PENDING')], options, blockedMarkets: [], signalSource: 'admin' });
+  await step({ sessions: [await adminRemote('READY')], options, signalSource: 'admin' });
+  await hub.copyTick();
+  await step({ sessions: [await adminRemote('READY')], options, signalSource: 'admin' });
+  const sent = calls.sync.at(-1).signal;
+  assert.equal(sent.login, 'admin-login');
+  assert.deepEqual(sent.positions.map((p) => p.ticket), [7], 'manual trades are not relayed');
+  await step({ sessions: [await adminRemote('READY')], options, signalSource: '' });
+  await step({ sessions: [await adminRemote('READY')], options, signalSource: '' });
+  assert.equal(calls.sync.at(-1).signal, undefined, 'automatic mode relays nothing');
 });

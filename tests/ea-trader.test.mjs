@@ -9,7 +9,19 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { createEaTrader, parseTemplateInputs, buildStartIni } = require('../electron/eaTrader.cjs');
+const { createEaTrader, parseTemplateInputs, buildStartIni, pickInspectReason } = require('../electron/eaTrader.cjs');
+
+// 22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง: ไม่เปิดให้ EA ใช้ DLL ต้องบอกผู้ใช้ตรงๆ ไม่ใช่ขึ้น Log ที่ไม่เกี่ยวข้อง
+test('inspect reason names the DLL and ignores the MCP bind noise', () => {
+  const noise = '745\tMCP\tbind error on 127.0.0.1:22346 [Only one usage of each socket address (10048)]';
+  const dll = pickInspectReason(['cannot load \'C:\\x\\foo.dll\' [DLL loading is not allowed]', noise]);
+  assert.equal(dll.usesDll, true);
+  assert.match(dll.clue, /DLL loading is not allowed/);
+  const other = pickInspectReason(['expert ea initialization failed', noise]);
+  assert.equal(other.usesDll, false);
+  assert.match(other.clue, /initialization failed/);
+  assert.deepEqual(pickInspectReason([noise, '']), { usesDll: false, clue: '' });
+});
 
 test('inputs are read from a chart template', () => {
   const tpl = '<chart>\r\n<expert>\r\nname=ea\r\n<inputs>\r\nLots=0.10\r\nPeriod=12\r\nUseTP=true\r\nNote=a=b\r\n=== Group ===\r\n</inputs>\r\n</expert>';

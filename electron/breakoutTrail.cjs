@@ -8,21 +8,13 @@
 'use strict';
 
 const BREAKOUT_CONFIG = {
-  // ครอบคลุมครบทุกคู่เงินหลัก 8 คู่ เพื่อให้ Live และ Backtest ตรงกันทุกคู่ (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
-  markets: ['BTCUSD', 'XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'ETHUSD', 'SOLUSD'],
+  markets: ['BTCUSD', 'XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD'],
   barMs: 300_000,
   atrBars: 14,
   bufferAtr: 0.1, // ต้องพ้นไส้แท่งก่อนหน้าเท่านี้
-  startMove: 500, // BTC: เพดานระยะวิ่งเข้าทางสูงสุด (0.01 lot = 5 USD) ใช้คู่กับ btcStartAtr (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-  btcStartAtr: 2.5, // BTC: ช่วงตลาดเงียบลดลงตาม ATR(M5) เป็น Math.min(500, 2.5 * atr) ไม่ให้ไหลโดน BREAKOUT_REVERSE (21 ธ.ค. 2026)
-  btcLockTriggerAtr: 1.8, // BTC: เมื่อกำไรแตะ 1.8 ATR(M5) ให้เปิดระบบล็อกกำไร
-  btcLockFloorAtr: 0.3, // BTC: พื้นล็อกกำไรขั้นต่ำ (+0.3 ATR เหนือทุน)
-  startAtr: 2.5, // XAUUSD: ลดจาก 3.4 -> 2.5 เท่าของแท่ง 5 นาที เพื่อให้เก็บยอดได้บ่อยขึ้นโดยไม่ใส่ Profit-Lock แคบ (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-  // คู่เงิน Forex อื่น (ยกเว้น XAUUSD/BTCUSD) วิ่งเป็นคลื่นสั้นกว่า จึงลดเกณฑ์เริ่มจับยอดและเพิ่ม Profit-Lock
-  // เพื่อตัดกำไรให้ได้จริงก่อนกราฟย่อกลับไปขาดทุน (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — อ้างอิงสถิติ agent_trade_orders)
-  forexStartAtr: 1.5, // Forex: เริ่มจับยอดเมื่อวิ่งเข้าทาง 1.5 เท่าของ ATR(M5)
-  forexLockTriggerAtr: 1.0, // Forex: เมื่อกำไรแตะ 1.0 ATR(M5) ให้เปิดระบบล็อกกำไรกันไหลกลับขาดทุน
-  forexLockFloorAtr: 0.25, // Forex: พื้นล็อกกำไรขั้นต่ำ (+0.25 ATR เหนือทุน) ถ้าย่อมาแตะให้ปิดเก็บกำไรทันที
+  startMove: 500, // BTC: ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (0.01 lot = 5 USD) (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  startAtr: 1.0, // คู่อื่น: เริ่มจับยอดเมื่อวิ่งเข้าทาง 1 เท่าของแท่ง 5 นาที (ปรับจาก 3.4 ตาม Backtest 28 วัน ทองดีขึ้น Forex ขาดทุนน้อยลง) (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+  bearsPeriod: 13, // Bears Power M1 = Low แท่ง M1 ที่ปิดล่าสุด − EMA13 ของราคาปิด (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
   retrace: 0.3,
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
@@ -54,70 +46,14 @@ function nextReverseLevel(side, current, levels) {
 
 const isReverseHit = (side, price, level) => (side === 'BUY' ? price <= level : price >= level);
 
-/** คู่เงิน Forex ที่ไม่ใช่ BTCUSD และ XAUUSD (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) */
-function isForexMarket(marketId) {
-  const m = String(marketId || '').toUpperCase();
-  return m !== 'BTCUSD' && m !== 'XAUUSD';
-}
-
-/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC = min(500, 2.5 ATR), XAUUSD = 2.5 ATR, คู่ Forex อื่น = 1.5 ATR (21 ธ.ค. 2026) */
+/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC คงที่ คู่อื่นตามความผันผวนของแท่ง 5 นาที */
 function startMoveFor(marketId, atr, config = BREAKOUT_CONFIG) {
-  const m = String(marketId || '').toUpperCase();
-  if (m === 'BTCUSD') return atr > 0 ? Math.min(config.startMove, config.btcStartAtr * atr) : config.startMove;
-  if (m === 'XAUUSD') return config.startAtr * atr;
-  return config.forexStartAtr * atr;
-}
-
-/** เกณฑ์ Profit-Lock แยกตามประเภทตลาด: Forex (1.0/0.25 ATR), BTCUSD (1.8/0.3 ATR), XAUUSD ไม่ล็อกแคบ (21 ธ.ค. 2026) */
-function profitLockRule(marketId, config = BREAKOUT_CONFIG) {
-  const m = String(marketId || '').toUpperCase();
-  if (m === 'XAUUSD') return null;
-  if (m === 'BTCUSD') return { triggerAtr: config.btcLockTriggerAtr, floorAtr: config.btcLockFloorAtr };
-  return { triggerAtr: config.forexLockTriggerAtr, floorAtr: config.forexLockFloorAtr };
+  return String(marketId).toUpperCase() === 'BTCUSD' ? config.startMove : config.startAtr * atr;
 }
 
 /** ระยะกำไร (ราคา) เคยถึงเกณฑ์แล้วย่อลง 30% จากยอด */
 function isPeakExit(peakMove, move, startMove = BREAKOUT_CONFIG.startMove, config = BREAKOUT_CONFIG) {
   return peakMove >= startMove && move <= (1 - config.retrace) * peakMove;
-}
-
-/**
- * ล็อกกำไรเมื่อเคยบวกถึง triggerAtr แล้วราคาย่อกลับมาแตะ floorAtr (Forex และ BTCUSD; ไม่ล็อกแคบใน XAUUSD)
- * (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — อ้างอิงสถิติ agent_trade_orders)
- */
-function isProfitLockExit(marketId, peakMove, move, atr, config = BREAKOUT_CONFIG) {
-  const rule = profitLockRule(marketId, config);
-  if (!rule || !(atr > 0)) return false;
-  return peakMove >= rule.triggerAtr * atr && move <= rule.floorAtr * atr;
-}
-
-/**
- * ตัดกำไรเมื่อแท่ง M5 ที่ปิดแล้ว 2 แท่งล่าสุดเกิด Engulfing สวนทางไม้ที่ถืออยู่ (และไม้กำลังมีกำไร move > 0)
- * - ถือ SELL + เกิดแท่งเขียวกินแดง (Bullish Engulfing) → ปิดเก็บกำไรทันที
- * - ถือ BUY  + เกิดแท่งแดงกินเขียว (Bearish Engulfing) → ปิดเก็บกำไรทันที
- * (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — ใช้ร่วมกันทั้ง Live และ Backtest) [RULE-4, RULE-17, RULE-28]
- */
-function isEngulfProfitExit(side, move, m5Bars) {
-  if (!(Number(move) > 0) || !Array.isArray(m5Bars) || m5Bars.length < 3) return false;
-  const prev = m5Bars[m5Bars.length - 3];
-  const last = m5Bars[m5Bars.length - 2];
-  const pOpen = Number(prev?.open);
-  const pClose = Number(prev?.close);
-  const lOpen = Number(last?.open);
-  const lClose = Number(last?.close);
-  if (![pOpen, pClose, lOpen, lClose].every(Number.isFinite)) return false;
-  const pBody = Math.abs(pClose - pOpen);
-  const lBody = Math.abs(lClose - lOpen);
-  if (!(pBody > 0 && lBody >= pBody)) return false;
-  if (side === 'SELL') {
-    // แท่งก่อนหน้าแดง + แท่งล่าสุดเขียวกินเนื้อเทียนแท่งแดง (Bullish Engulfing)
-    return pClose < pOpen && lClose > lOpen && lOpen <= pClose && lClose >= pOpen;
-  }
-  if (side === 'BUY') {
-    // แท่งก่อนหน้าเขียว + แท่งล่าสุดแดงกินเนื้อเทียนแท่งเขียว (Bearish Engulfing)
-    return pClose > pOpen && lClose < lOpen && lOpen >= pClose && lClose <= pOpen;
-  }
-  return false;
 }
 
 /** รวมผลไม้ที่ปิดเข้ารอบ: net <= 0 คือขาดทุนที่ยังต้องกู้ เมื่อรอบเป็นบวกให้ล้างยอดและพักรอแนว */
@@ -156,6 +92,111 @@ function waitLevels(bars) {
     buyAt: hasS ? support + 0.2 * atr : null,
     sellAt: hasR ? resistance - 0.2 * atr : null
   };
+}
+
+/**
+ * Bears Power M1 (Elder-Ray 13) จากแท่ง M1 ที่ปิดแล้ว = Low แท่งล่าสุด − EMA13 ของราคาปิด คืน null ถ้าข้อมูลยังไม่พอ
+ * ใช้เป็นตัวคุมฝั่งของกฎ 5 นาที: Sell ต้องติดลบ (< 0) / Buy ต้องเป็นบวก (> 0) (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+ * ใช้แค่ 60 แท่งท้าย (EMA13 ลู่เข้าแล้ว) เพื่อให้ Live กับ Backtest ได้ค่าเดียวกัน
+ */
+function m1Bears(closedM1, period = BREAKOUT_CONFIG.bearsPeriod) {
+  if (!Array.isArray(closedM1) || closedM1.length < period + 2) return null;
+  const win = closedM1.slice(-60);
+  const k = 2 / (period + 1);
+  let ema = Number(win[0].close);
+  for (let i = 1; i < win.length; i += 1) ema = Number(win[i].close) * k + ema * (1 - k);
+  const bears = Number(win[win.length - 1].low) - ema;
+  return Number.isFinite(bears) ? bears : null;
+}
+
+/** Bears เห็นด้วยกับฝั่งไหม: Sell ต้อง < 0, Buy ต้อง > 0 (ไม่มีข้อมูล = ไม่กั้น) */
+function bearsAllows(side, bears) {
+  if (bears === null || bears === undefined) return true;
+  return side === 'SELL' ? bears < 0 : bears > 0;
+}
+
+/** Bears พลิกสวนไม้ที่ถืออยู่แล้ว: ถือ Sell แต่ Bears > 0 หรือถือ Buy แต่ Bears < 0 → กลับฝั่ง */
+function bearsFlip(side, bears) {
+  if (bears === null || bears === undefined) return false;
+  return side === 'SELL' ? bears > 0 : bears < 0;
+}
+
+const isGreen = (b) => Number(b.close) > Number(b.open);
+const isRed = (b) => Number(b.close) < Number(b.open);
+
+/**
+ * แท่ง M5 ที่ปิดหลังเปิดไม้เกิดแท่งกินสวนทางไหม: ถือ Sell → เขียวกินแดง / ถือ Buy → แดงกินเขียว (เนื้อแท่งคลุมเนื้อแท่งก่อนหน้า)
+ * ใช้ปลดล็อกการถือไม้ตาม Bears: พอเกิดแท่งกินสวนทาง กลับไปใช้จุดกลับฝั่งปกติ
+ */
+function m5EngulfAgainst(side, closedM5, sinceMs, config = BREAKOUT_CONFIG) {
+  const n = Array.isArray(closedM5) ? closedM5.length : 0;
+  if (n < 2) return false;
+  const last = closedM5[n - 1];
+  const prev = closedM5[n - 2];
+  if (!(Number(last.openTime) + config.barMs > Number(sinceMs || 0))) return false;
+  if (side === 'SELL') return isRed(prev) && isGreen(last) && Number(last.open) <= Number(prev.close) && Number(last.close) >= Number(prev.open);
+  return isGreen(prev) && isRed(last) && Number(last.open) >= Number(prev.close) && Number(last.close) <= Number(prev.open);
+}
+
+/** ใช้แท่ง M5 ที่ปิดแล้ว 48 แท่ง (4 ชั่วโมง) ยอด/ก้นสวิงต้องสูง/ต่ำกว่าข้างละ 2 แท่ง และปลายลิ่มต้องแคบลงอย่างน้อย 20% */
+const WEDGE_CONFIG = { bars: 48, swing: 2, points: 3, narrow: 0.8 };
+
+/** เส้นตรงที่พาดผ่านจุดสวิงได้พอดีที่สุด (least squares) points = [[ลำดับแท่ง, ราคา]] */
+function fitLine(points) {
+  const n = points.length;
+  const sx = points.reduce((s, p) => s + p[0], 0);
+  const sy = points.reduce((s, p) => s + p[1], 0);
+  const sxx = points.reduce((s, p) => s + p[0] * p[0], 0);
+  const sxy = points.reduce((s, p) => s + p[0] * p[1], 0);
+  const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+  return { slope, base: (sy - slope * sx) / n };
+}
+
+/**
+ * ตีเส้นเทรนบน-ล่างหาทรงลิ่ม (Wedge) จากแท่ง M5 ที่ปิดแล้ว ใช้ร่วมกันทั้งเทรดจริง Backtest และกราฟ
+ * RISING = ยอดและก้นยกขึ้นแต่บีบแคบ (มักหลุดลง), FALLING = กลับกัน คืน null ถ้าไม่ใช่ลิ่มหรือข้อมูลยังไม่ครบ
+ * upper/lower = ราคาเส้นที่ตำแหน่งแท่งที่กำลังก่อตัว ส่วน points ใช้วาดบนกราฟ [เวลา ms, ราคา]
+ * (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+ */
+function wedgeLines(closedM5, config = WEDGE_CONFIG) {
+  if (!Array.isArray(closedM5) || closedM5.length < config.bars) return null;
+  const win = closedM5.slice(-config.bars);
+  const highs = [];
+  const lows = [];
+  for (let i = config.swing; i < win.length - config.swing; i += 1) {
+    const around = win.slice(i - config.swing, i + config.swing + 1);
+    if (win[i].high === Math.max(...around.map((b) => b.high))) highs.push([i, Number(win[i].high)]);
+    if (win[i].low === Math.min(...around.map((b) => b.low))) lows.push([i, Number(win[i].low)]);
+  }
+  if (highs.length < config.points || lows.length < config.points) return null;
+  const top = highs.slice(-config.points);
+  const bottom = lows.slice(-config.points);
+  const up = fitLine(top);
+  const down = fitLine(bottom);
+  const at = (line, x) => line.slope * x + line.base;
+  const start = Math.min(top[0][0], bottom[0][0]);
+  const end = win.length;
+  const gapStart = at(up, start) - at(down, start);
+  const gapEnd = at(up, end) - at(down, end);
+  if (!(gapEnd > 0 && gapEnd < config.narrow * gapStart)) return null;
+  const type = up.slope > 0 && down.slope > 0 ? 'RISING' : (up.slope < 0 && down.slope < 0 ? 'FALLING' : null);
+  if (!type) return null;
+  const startTime = Number(win[start].openTime);
+  const endTime = Number(win[end - 1].openTime) + BREAKOUT_CONFIG.barMs;
+  return {
+    type,
+    upper: at(up, end),
+    lower: at(down, end),
+    upperPoints: [[startTime, at(up, start)], [endTime, at(up, end)]],
+    lowerPoints: [[startTime, at(down, start)], [endTime, at(down, end)]]
+  };
+}
+
+/** เจอลิ่มต้องรอหลุดเส้นก่อน: ลิ่มขาขึ้นเข้าได้แค่ Sell เมื่อราคาใต้เส้นล่าง ลิ่มขาลงเข้าได้แค่ Buy เมื่อราคาเหนือเส้นบน */
+function wedgeAllows(side, price, wedge) {
+  if (!wedge) return true;
+  if (wedge.type === 'RISING') return side === 'SELL' && price < wedge.lower;
+  return side === 'BUY' && price > wedge.upper;
 }
 
 /** รวมแท่งเล็กเป็นแท่ง 15 นาที เรียงตามเวลา */
@@ -202,4 +243,4 @@ function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits 
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
 }
 
-module.exports = { isForexMarket, profitLockRule, startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, isProfitLockExit, isEngulfProfitExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

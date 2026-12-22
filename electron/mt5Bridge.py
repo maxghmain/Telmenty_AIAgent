@@ -1497,6 +1497,79 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
             positions.sort(key=lambda p: p["closeTime"])
             return {"ok": True, "positions": positions, "count": len(positions)}
 
+        if action == "daily_pnl":
+            # ดึงสรุปผลกำไรขาดทุนรายวันจาก MT5 Deal History จริง (รวม profit+swap+commission+fee) ย้อนหลัง N วัน
+            # เพื่อซิงค์ขึ้นตาราง D1 agent_mt5_daily_pnl แสดงบนปฏิทิน P&L Calendar (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-6, RULE-17, RULE-25]
+            import datetime as _dt
+            days_back = max(1, min(180, int(payload.get("daysBack", 90) or 90)))
+            now_utc = _dt.datetime.now(_dt.timezone.utc)
+            from_dt = (now_utc - _dt.timedelta(days=days_back)).replace(tzinfo=None)
+            to_dt = (now_utc + _dt.timedelta(days=1)).replace(tzinfo=None)
+            acc = mt5.account_info()
+            mt5_login = str(getattr(acc, "login", "") or "")
+            mt5_server = str(getattr(acc, "server", "") or "")
+            currency = str(getattr(acc, "currency", "USD") or "USD")
+            deals = mt5.history_deals_get(from_dt, to_dt)
+            by_pos: dict = {}
+            for d in (deals or []):
+                pid = int(getattr(d, "position_id", 0) or 0)
+                if pid <= 0 or getattr(d, "type", None) not in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL):
+                    continue
+                by_pos.setdefault(pid, []).append(d)
+            ict_tz = _dt.timezone(_dt.timedelta(hours=7))
+            day_map: dict = {}
+            for pid, ds in by_pos.items():
+                ds.sort(key=lambda x: x.time_msc if hasattr(x, "time_msc") else x.time)
+                outs = [x for x in ds if getattr(x, "entry", None) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT, mt5.DEAL_ENTRY_OUT_BY)]
+                if not outs:
+                    continue
+                last_out = outs[-1]
+                close_ts = int(getattr(last_out, "time", 0) or 0)
+                if close_ts <= 0:
+                    continue
+                date_key = _dt.datetime.fromtimestamp(close_ts, tz=_dt.timezone.utc).astimezone(ict_tz).strftime("%Y-%m-%d")
+                net = sum(
+                    float(getattr(x, "profit", 0.0))
+                    + float(getattr(x, "swap", 0.0))
+                    + float(getattr(x, "commission", 0.0))
+                    + float(getattr(x, "fee", 0.0) or 0.0)
+                    for x in ds
+                )
+                sym = str(getattr(last_out, "symbol", "OTHER") or "OTHER").upper()
+                b = day_map.setdefault(date_key, {"date": date_key, "netPnl": 0.0, "trades": 0, "wins": 0, "losses": 0, "markets": {}})
+                b["netPnl"] += net
+                b["trades"] += 1
+                if net >= 0:
+                    b["wins"] += 1
+                else:
+                    b["losses"] += 1
+                m = b["markets"].setdefault(sym, {"marketId": sym, "netPnlUsd": 0.0, "trades": 0})
+                m["netPnlUsd"] += net
+                m["trades"] += 1
+            result_days = []
+            for date_key in sorted(day_map.keys()):
+                b = day_map[date_key]
+                mkts = sorted(
+                    [{"marketId": m["marketId"], "netPnlUsd": round(m["netPnlUsd"], 2), "trades": m["trades"]} for m in b["markets"].values()],
+                    key=lambda x: abs(x["netPnlUsd"]),
+                    reverse=True,
+                )
+                result_days.append({
+                    "date": date_key,
+                    "netPnl": round(b["netPnl"], 2),
+                    "trades": b["trades"],
+                    "wins": b["wins"],
+                    "losses": b["losses"],
+                    "markets": mkts,
+                })
+            return {
+                "ok": True,
+                "mt5Login": mt5_login,
+                "mt5Server": mt5_server,
+                "currency": currency,
+                "days": result_days,
+            }
+
         return {"ok": False, "code": "UNKNOWN_ACTION", "error": f"ไม่รู้จักคำสั่ง: {action}"}
     finally:
         if not keep_alive:

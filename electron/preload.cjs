@@ -80,6 +80,7 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   scanTradingNow: () => ipcRenderer.invoke('trading:scanNow'),
   closeTradingPosition: (payload) => ipcRenderer.invoke('trading:closePosition', payload),
   resetTradingLedger: () => ipcRenderer.invoke('trading:resetLedger'),
+  resetTradingWinRate: () => ipcRenderer.invoke('trading:resetWinRate'),
   setTradingExecutionMode: (payload) => ipcRenderer.invoke('trading:setExecutionMode', payload),
   checkMt5Status: () => ipcRenderer.invoke('trading:checkMt5'),
   getMt5Config: () => ipcRenderer.invoke('trading:getMt5Config'),

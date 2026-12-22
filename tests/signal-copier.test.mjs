@@ -103,3 +103,14 @@ test('when the admin order fails the orders sent with it are closed', async () =
   assert.equal(w.mine.length, 0);
   assert.equal(w.records.length, 1);
 });
+
+// v2.300.0: ภาพสัญญาณที่ส่งผ่านเว็บ (22 ธ.ค. 2026 ผู้ใช้สั่ง)
+test('relayed snapshots: stale or empty ones are rejected, fresh ones are accepted', () => {
+  const { remoteMasterSnapshot, relayPositions } = require('../electron/signalCopier.cjs');
+  const p = { ticket: 1, symbol: 'XAUUSDm', side: 'buy', priceOpen: 10, sl: 9, tp: 12, magic: 20261130 };
+  assert.equal(remoteMasterSnapshot(null, 1000).ok, false);
+  assert.equal(remoteMasterSnapshot({ login: '', positions: [], baseAt: 1000 }, 1000).ok, false);
+  assert.equal(remoteMasterSnapshot({ login: '7', positions: [], baseAt: 1000 }, 1000 + 31_000).ok, false);
+  assert.deepEqual(remoteMasterSnapshot({ login: '7', positions: [p], baseAt: 1000 }, 1000 + 29_000), { ok: true, login: '7', positions: [p] });
+  assert.deepEqual(relayPositions([p, { ...p, ticket: 2, magic: 5 }, { ...p, ticket: 3, symbol: 'FOO' }]).map((x) => [x.ticket, x.side]), [[1, 'BUY']]);
+});

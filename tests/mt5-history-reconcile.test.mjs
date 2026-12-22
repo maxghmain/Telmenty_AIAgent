@@ -32,6 +32,7 @@ beforeEach(() => {
   });
   eng.ledger.executionMode = 'MT5_LOCAL';
   eng.reconcileGapMs = 0;
+  eng.tradeHistoryStartMs = 0; // เทสต์ใช้ไม้จำลองวันที่เก่า จึงปิดเส้นตัดประวัติ
 });
 
 test('a stop-loss that was never recorded is added from MT5 history', async () => {
@@ -86,4 +87,10 @@ test('a large backlog is sent in batches so it stays under the server rate limit
   assert.equal(second.added, 10);
   assert.equal(second.pending, 0);
   assert.equal(new Set(pushed.map((o) => o.id)).size, 30);
+});
+
+test('positions opened before the history was reset are not added back to D1', async () => {
+  const src = fs.readFileSync(new URL('../electron/tradingEngine.cjs', import.meta.url), 'utf8');
+  assert.match(src, /TRADE_HISTORY_START_MS = Date\.parse\('2026-12-22T09:20:00Z'\)/);
+  assert.match(src, /openTime\) \* 1000 < \(this\.tradeHistoryStartMs \?\? TRADE_HISTORY_START_MS\)\) continue;/);
 });

@@ -6,7 +6,12 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { isForexMarket, startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, isProfitLockExit, isEngulfProfitExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+const { m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+// ครอบ getMt5Candles ก่อนโหลดเครื่องเทรด เพื่อจำลองการดึงแท่ง M15 จาก MT5 ในเทสต์ (22 ธ.ค. 2026)
+const bridge = require('../electron/mt5Bridge.cjs');
+const realGetCandles = bridge.getMt5Candles;
+let fakeCandles = null;
+bridge.getMt5Candles = (...args) => (fakeCandles ? fakeCandles(...args) : realGetCandles(...args));
 const { AutoTradingEngine, TRADING_MARKETS } = require('../electron/tradingEngine.cjs');
 
 /** แท่ง M1 นิ่งๆ กรอบ 100000-100100 จบที่เวลาปัจจุบัน */
@@ -16,6 +21,13 @@ function flatM1(count = 120, endMs = Date.now()) {
     openTime: new Date(end - (count - 1 - i) * 60_000).toISOString(),
     open: 100050, high: 100100, low: 100000, close: 100050
   }));
+}
+
+/** แท่ง M1 นิ่ง แต่คุม Bears M1: 'up' = Low แท่งที่ปิดล่าสุดสูงกว่า EMA13 (Bears > 0) / 'down' = ต่ำกว่า (Bears < 0) (22 ธ.ค. 2026) */
+function m1WithBears(dir, count = 120) {
+  const candles = flatM1(count);
+  if (dir === 'up') candles[candles.length - 2].low = 100060;
+  return candles;
 }
 
 async function makeEngine(t, options = {}) {
@@ -44,50 +56,11 @@ test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
   assert.equal(isPeakExit(1000, 700), true);
 });
 
-test('start move is min(500, 2.5 ATR) for BTC, 2.5 ATR for XAUUSD, and 1.5 ATR for Forex pairs', () => {
-  assert.equal(startMoveFor('BTCUSD', 300), 500);
-  assert.equal(startMoveFor('BTCUSD', 100), 250);
-  assert.equal(Number(startMoveFor('XAUUSD', 1.0).toFixed(2)), 2.5);
-  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.0003);
-  assert.equal(isPeakExit(0.00032, 0.0002, startMoveFor('EURUSD', 0.0002)), true);
-  assert.equal(isPeakExit(0.00025, 0, startMoveFor('EURUSD', 0.0002)), false);
-});
-
-test('profit lock protects Forex (1.0/0.25 ATR) and BTCUSD (1.8/0.3 ATR) without tight-locking XAUUSD', () => {
-  assert.equal(isForexMarket('EURUSD'), true);
-  assert.equal(isForexMarket('BTCUSD'), false);
-  assert.equal(isForexMarket('XAUUSD'), false);
-  // EURUSD: ATR = 0.0010, peak = 0.0011 (>= 1.0 ATR), move retraced to 0.00025 (<= 0.25 ATR) -> lock exit
-  assert.equal(isProfitLockExit('EURUSD', 0.0011, 0.00025, 0.0010), true);
-  assert.equal(isProfitLockExit('EURUSD', 0.0011, 0.0005, 0.0010), false);
-  assert.equal(isProfitLockExit('EURUSD', 0.0009, 0.0001, 0.0010), false);
-  // BTCUSD: ATR = 100, peak = 190 (>= 1.8 ATR), move retraced to 30 (<= 0.3 ATR) -> lock exit
-  assert.equal(isProfitLockExit('BTCUSD', 190, 30, 100), true);
-  assert.equal(isProfitLockExit('BTCUSD', 190, 60, 100), false);
-  assert.equal(isProfitLockExit('BTCUSD', 150, 10, 100), false);
-  // XAUUSD remains without tight profit-lock
-  assert.equal(isProfitLockExit('XAUUSD', 3.0, 0.1, 1.5), false);
-});
-
-test('M5 engulfing profit exit closes SELL on bullish engulfing and BUY on bearish engulfing only when in profit', () => {
-  const bullEngulfBars = [
-    { openTime: 0, open: 105, high: 106, low: 99, close: 100 }, // red
-    { openTime: 300_000, open: 99, high: 108, low: 98, close: 107 }, // green engulfs red
-    { openTime: 600_000, open: 107, high: 108, low: 106, close: 107 } // forming
-  ];
-  assert.equal(isEngulfProfitExit('SELL', 5, bullEngulfBars), true);
-  assert.equal(isEngulfProfitExit('SELL', 0, bullEngulfBars), false);
-  assert.equal(isEngulfProfitExit('SELL', -2, bullEngulfBars), false);
-  assert.equal(isEngulfProfitExit('BUY', 5, bullEngulfBars), false);
-
-  const bearEngulfBars = [
-    { openTime: 0, open: 100, high: 106, low: 99, close: 105 }, // green
-    { openTime: 300_000, open: 106, high: 107, low: 98, close: 99 }, // red engulfs green
-    { openTime: 600_000, open: 99, high: 100, low: 98, close: 99 } // forming
-  ];
-  assert.equal(isEngulfProfitExit('BUY', 5, bearEngulfBars), true);
-  assert.equal(isEngulfProfitExit('BUY', -1, bearEngulfBars), false);
-  assert.equal(isEngulfProfitExit('SELL', 5, bearEngulfBars), false);
+test('start move is 500 for BTC and 1 times the 5-minute range for the others', () => {
+  assert.equal(startMoveFor('BTCUSD', 147), 500);
+  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.0002);
+  assert.equal(isPeakExit(0.0007, 0.0004, startMoveFor('EURUSD', 0.0002)), true);
+  assert.equal(isPeakExit(0.00015, 0, startMoveFor('EURUSD', 0.0002)), false);
 });
 
 test('broker minimum distance keeps stops away from price', () => {
@@ -104,17 +77,24 @@ test('backstop stops sit beyond the reverse level and never loosen', () => {
   assert.deepEqual([near.sl, near.tp], [1010, 1090]);
 });
 
-test('live cycle: opens on a break, reverses on the other side, closes on the pullback', async (t) => {
+test('live cycle: opens on a break, holds while Bears agrees, flips when Bears flips, closes on the pullback', async (t) => {
   const engine = await makeEngine(t);
-  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(), livePrice: price });
+  const run = (price, dir = 'down') => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears(dir), livePrice: price });
   const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
-  await run(100050);
+  await run(100050, 'up');
   assert.equal(mine().length, 0);
-  await run(100120);
+  // Bears ติดลบ: ทะลุขึ้นแล้วก็ไม่เปิด Buy
+  await run(100120, 'down');
+  assert.equal(mine().length, 0, 'Buy needs Bears above 0');
+  await run(100120, 'up');
   assert.equal(mine()[0].side, 'BUY');
   assert.ok(mine()[0].stopLoss < 100000 && mine()[0].takeProfit > 100120);
-  await run(99980);
-  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_REVERSE']);
+  // ราคาหลุดจุดกลับฝั่งแต่ Bears ยัง > 0 และยังไม่มีแท่งกิน M5: ถือ Buy ไว้
+  await run(99980, 'up');
+  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades.length], ['BUY', 0]);
+  // Bears พลิกเป็นลบ: ปิด Buy แล้วเปิด Sell
+  await run(99980, 'down');
+  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_BEARS_FLIP']);
   await run(98980);
   await run(99400);
   assert.equal(mine().length, 0);
@@ -142,7 +122,8 @@ test('live cycle: recovers the loss step by step, then waits for support', async
   engine.loadBreakoutM15 = async () => Array.from({ length: 60 }, (_, i) => ({
     openTime: i * 900_000, high: i === 30 ? 103000 : 100100 + i / 1000, low: i === 20 ? 97000 : 100000 + i / 1000, close: 100050
   }));
-  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(), livePrice: price });
+  // Bears > 0 ตลอด: Buy ได้ และถือ Buy ไว้ ปิดด้วยกำไรย่อจากยอดเท่านั้น
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('up'), livePrice: price });
   const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
   const state = () => engine.ledger.breakoutState.BTCUSD;
   await run(100120);
@@ -202,21 +183,134 @@ test('backtest replays the same rule', async (t) => {
   assert.ok(trades.length > 0, 'expected breakout trades');
 });
 
-test('pendingReverse persists after a loss if order retry is blocked by cooldown', async (t) => {
+test('Bears gate: Sell needs Bears below 0, Buy needs Bears above 0, no data means no gate', () => {
+  assert.equal(bearsAllows('SELL', -0.1), true);
+  assert.equal(bearsAllows('SELL', 0.1), false);
+  assert.equal(bearsAllows('BUY', 0.1), true);
+  assert.equal(bearsAllows('BUY', -0.1), false);
+  assert.equal(bearsAllows('BUY', 0), false);
+  assert.equal(bearsAllows('SELL', null), true);
+  assert.equal(bearsFlip('SELL', 0.1), true);
+  assert.equal(bearsFlip('SELL', -0.1), false);
+  assert.equal(bearsFlip('BUY', -0.1), true);
+  assert.equal(bearsFlip('BUY', null), false);
+});
+
+test('Bears Power M1 is the last closed low minus EMA13 of the closes', () => {
+  const flat = Array.from({ length: 30 }, (_, i) => ({ openTime: i, open: 100, high: 101, low: 99, close: 100 }));
+  assert.equal(m1Bears(flat.slice(0, 10)), null, 'not enough bars');
+  assert.equal(Number(m1Bears(flat).toFixed(6)), -1);
+  const up = flat.map((b, i) => ({ ...b, close: 100 + i, low: 100 + i - 1 }));
+  assert.ok(m1Bears(up) > 0, 'a steady climb keeps the low above the EMA');
+});
+
+test('an M5 engulf against the position releases the Bears hold', () => {
+  const m5 = (o, c, i) => ({ openTime: i * 300_000, open: o, close: c, high: Math.max(o, c) + 0.1, low: Math.min(o, c) - 0.1 });
+  // ถือ Sell: แดงแล้วเขียวกินแดง = สวนทาง
+  const greenEngulfsRed = [m5(101, 100, 0), m5(99.9, 101.2, 1)];
+  assert.equal(m5EngulfAgainst('SELL', greenEngulfsRed, 0), true);
+  assert.equal(m5EngulfAgainst('BUY', greenEngulfsRed, 0), false);
+  // แท่งกินที่ปิดก่อนเปิดไม้ไม่นับ
+  assert.equal(m5EngulfAgainst('SELL', greenEngulfsRed, 10 * 300_000), false);
+  // ถือ Buy: เขียวแล้วแดงกินเขียว
+  assert.equal(m5EngulfAgainst('BUY', [m5(100, 101, 0), m5(101.2, 99.8, 1)], 0), true);
+});
+
+test('backtest holds a Buy through the reverse level while Bears stays above 0, then flips when Bears turns', async (t) => {
   const engine = await makeEngine(t);
-  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(), livePrice: price });
-  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
-  await run(100120);
-  assert.equal(mine()[0].side, 'BUY');
-  // จำลองว่าติด error cooldown ตอนปิด BREAKOUT_REVERSE
-  engine.breakoutErrAt = { BTCUSD: Date.now() };
-  await run(99980);
-  assert.equal(mine().length, 0);
-  assert.equal(engine.breakoutStateOf('BTCUSD').pendingReverse, 'SELL');
-  // เมื่อพ้น cooldown แม้ว่าราคาจะกลับมากลางกรอบ (100050) ระบบต้องเปิด SELL ต่อให้ทันทีไม่เงียบ
-  engine.breakoutErrAt = { BTCUSD: 0 };
-  await run(100050);
-  assert.equal(mine().length, 1);
-  assert.equal(mine()[0].side, 'SELL');
-  assert.equal(engine.breakoutStateOf('BTCUSD').pendingReverse, null);
+  // ขาขึ้นช้าๆ ให้ Bears > 0 แล้วย่อลงแรงจน Bears < 0
+  const base = Date.UTC(2026, 11, 1);
+  const candles = [];
+  let px = 100000;
+  for (let i = 0; i < 700; i += 1) {
+    const open = px;
+    px += i < 450 ? 25 : -45;
+    candles.push({ openTime: new Date(base + i * 60_000).toISOString(), open, close: px, high: Math.max(open, px) + 5, low: Math.min(open, px) - 5 });
+  }
+  const report = await engine.runSevenDayBacktest({ days: 1, marketId: 'BTCUSD', backtestLot: 0.01, backtestBalance: 1000, candlesByMarket: { BTCUSD: candles } });
+  assert.equal(report.ok, true);
+  const trades = report.exportTrades.filter((x) => x.planUsed === 'M5_BREAKOUT_TRAIL');
+  assert.ok(trades.length > 0);
+  assert.ok(trades.some((x) => x.closeReason === 'BREAKOUT_BEARS_FLIP' || x.closeReason === 'BREAKOUT_PEAK_RETRACE'), 'closed by a Bears flip or the peak retrace');
+  assert.ok(!trades.some((x) => x.side === 'SELL' && String(x.openedAt) < new Date(base + 450 * 60_000).toISOString()), 'no Sell while Bears is above 0');
+});
+
+/** แท่ง M15 จำลองจาก MT5 ต่อเนื่องกัน n แท่ง */
+function m15Rows(n) {
+  const end = Math.floor(Date.now() / 900_000) * 900_000;
+  return Array.from({ length: n }, (_, i) => ({ openTime: new Date(end - (n - 1 - i) * 900_000).toISOString(), open: 100, high: 110, low: 90, close: 100, volume: 1 }));
+}
+
+test('M15 history is pulled from MT5 again with more bars, then the last good set is kept when MT5 fails', async (t) => {
+  const engine = await makeEngine(t);
+  engine.ledger.executionMode = 'MT5_LOCAL';
+  const errors = [];
+  engine.logError = (src, err) => errors.push(`${src}: ${err.message}`);
+  t.after(() => { fakeCandles = null; });
+  const asked = [];
+  // รอบแรก MT5 ให้มาไม่พอ (30 แท่ง) รอบสองที่ขอ 300 แท่งได้ครบ
+  fakeCandles = async (_s, _tf, count) => { asked.push(count); return { ok: true, candles: m15Rows(count >= 300 ? 120 : 30) }; };
+  const first = await engine.loadBreakoutM15('BTCUSD', [], {});
+  assert.deepEqual(asked, [120, 300]);
+  assert.ok(first.length >= 40);
+  assert.equal(errors.length, 0);
+  // ต่อมา MT5 ล้มเหลว: ได้ชุดเดิมกลับไป และมีบันทึกสาเหตุ
+  engine.breakoutM15.BTCUSD.at -= 60_000;
+  fakeCandles = async () => ({ ok: false, code: 'NO_RATES', error: 'ไม่มีข้อมูลแท่งเทียน' });
+  const second = await engine.loadBreakoutM15('BTCUSD', [], {});
+  assert.equal(second.length, first.length);
+  assert.match(errors[0], /breakoutM15.*BTCUSD.*NO_RATES/);
+});
+
+// 22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง: รีเซ็ต Win rate ต้องล้างแค่ชนะ/แพ้ ไม่ล้างกฎ (เดิมสร้างบัญชีใหม่ทั้งก้อน ทำให้โหมดรอแนวและยอดกู้ขาดทุนหาย)
+test('reset win rate clears wins and losses only, never the rule state', async (t) => {
+  const engine = await makeEngine(t);
+  engine.ledger.wins = 7;
+  engine.ledger.losses = 3;
+  engine.ledger.breakoutState = { BTCUSD: { wait: true, net: -42.5 } };
+  engine.ledger.openPositions = [{ id: 'p1', marketId: 'XAUUSD' }];
+  engine.ledger.enabledMarkets = ['BTCUSD', 'XAUUSD'];
+  engine.ledger.balanceUsd = 12345;
+  await engine.resetWinRate();
+  assert.deepEqual([engine.ledger.wins, engine.ledger.losses], [0, 0]);
+  assert.deepEqual(engine.ledger.breakoutState.BTCUSD, { wait: true, net: -42.5 });
+  assert.equal(engine.ledger.openPositions.length, 1);
+  assert.deepEqual(engine.ledger.enabledMarkets, ['BTCUSD', 'XAUUSD']);
+  assert.equal(engine.ledger.balanceUsd, 12345);
+});
+
+// ทรงลิ่ม: เจอแล้วรอหลุดเส้นก่อนเข้าไม้ (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+const { wedgeLines, wedgeAllows } = (await import('node:module')).createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+
+/** แท่ง M5 แกว่งระหว่างเส้นบน-ล่างที่ชันไม่เท่ากัน dir = 1 ลิ่มขาขึ้น, -1 ลิ่มขาลง */
+const wedgeBars = (dir) => Array.from({ length: 48 }, (_, i) => {
+  const upper = 120 + 0.2 * i;
+  const lower = 100 + 0.5 * i;
+  const wave = (i % 8 < 4 ? i % 8 : 8 - (i % 8)) / 4;
+  const mid = lower + (upper - lower) * (0.1 + 0.8 * wave);
+  const high = wave === 1 ? upper : mid + 0.5;
+  const low = wave === 0 ? lower : mid - 0.5;
+  const flip = (v) => (dir === 1 ? v : 300 - v);
+  return { openTime: i * 300_000, high: Math.max(flip(high), flip(low)), low: Math.min(flip(high), flip(low)), close: flip(mid) };
+});
+
+test('ลิ่มขาขึ้น: ห้าม Buy และ Sell ได้ต่อเมื่อหลุดเส้นล่าง', () => {
+  const w = wedgeLines(wedgeBars(1));
+  assert.equal(w.type, 'RISING');
+  assert.equal(wedgeAllows('BUY', w.upper + 10, w), false);
+  assert.equal(wedgeAllows('SELL', w.lower + 0.1, w), false);
+  assert.equal(wedgeAllows('SELL', w.lower - 0.1, w), true);
+});
+
+test('ลิ่มขาลง: ห้าม Sell และ Buy ได้ต่อเมื่อทะลุเส้นบน', () => {
+  const w = wedgeLines(wedgeBars(-1));
+  assert.equal(w.type, 'FALLING');
+  assert.equal(wedgeAllows('SELL', w.lower - 10, w), false);
+  assert.equal(wedgeAllows('BUY', w.upper - 0.1, w), false);
+  assert.equal(wedgeAllows('BUY', w.upper + 0.1, w), true);
+});
+
+test('ไม่ใช่ลิ่มหรือแท่งไม่ครบ: ไม่กั้นไม้', () => {
+  assert.equal(wedgeLines(wedgeBars(1).slice(0, 20)), null);
+  assert.equal(wedgeAllows('BUY', 1, null), true);
 });

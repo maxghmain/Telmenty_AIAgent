@@ -19,7 +19,7 @@ const nodeFs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const nodeCrypto = require('node:crypto');
-const { createSignalCopier } = require('./signalCopier.cjs');
+const { createSignalCopier, relayPositions, remoteMasterSnapshot, RELAY_FRESH_MS } = require('./signalCopier.cjs');
 
 const SYNC_MS = 3000;
 const SNAPSHOT_MS = 5000;
@@ -38,7 +38,7 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait'];
 
 function normalizeMaxLot(value) {
   const n = Number(value);
@@ -94,12 +94,19 @@ function computeCapacity({ freeBytes, diskFreeBytes = null, cpuPct, startingCoun
  * ข้อมูลหน้าเทรดบนเว็บ: กราฟ, สถานะรายคู่, ข่าว, กิจกรรมล่าสุด และสถิติ
  * ย่อให้เล็กพอสำหรับ snapshot (เว็บทิ้งก้อนที่เกิน 60,000 ตัวอักษร) (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
  */
+/** คู่ที่เปิดอยู่จริง = enabledMarkets หักคู่ที่ถูกบล็อก (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17] */
+function shownMarkets(st = {}) {
+  const blocked = new Set(Array.isArray(st.blockedMarkets) ? st.blockedMarkets : []);
+  return (Array.isArray(st.enabledMarkets) ? st.enabledMarkets : []).filter((m) => !blocked.has(m));
+}
+
 function buildDashboard(st = {}) {
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const text = (v, max) => String(v || '').slice(0, max);
   const charts = {};
   const pairs = [];
-  for (const id of Array.isArray(st.enabledMarkets) ? st.enabledMarkets : []) {
+  // คู่ที่ถูกปิด (บล็อก) ที่หน้าเว็บ ห้ามส่งไปโชว์เป็นแท็บ/การ์ดอีก (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง: ปิดแล้วยังขึ้น)
+  for (const id of shownMarkets(st)) {
     const a = st.latestAnalyses?.[id] || {};
     const rows = (Array.isArray(a.recentCandles) ? a.recentCandles : []).slice(-90).map((c) => {
       const t = num(c.openTime ? Date.parse(c.openTime) : (c.time ?? c.t));
@@ -207,6 +214,8 @@ function createHubTrader({ adminLogins = async () => [],
   logError = () => {},
   onChanged = () => {},
   getPeerLoad = () => ({ userCount: 0, startingCount: 0 }),
+  syncDailyPnl = null,
+  getDailyPnl = null,
   now = Date.now,
   retryDelayMs = 3000
 }) {
@@ -385,6 +394,11 @@ function createHubTrader({ adminLogins = async () => [],
 
   let hubOptions = null;
   let hubBlocked = null;
+  // ต้นทางสัญญาณที่ Admin เลือกบนเว็บ (users.id, '' = อัตโนมัติ) และภาพไม้ที่รับจากเว็บเมื่อต้นทางอยู่เครื่องอื่น
+  // ตาราง agent_hub_signal ฝั่งเว็บ (22 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-25]
+  let signalSourceUserId = '';
+  let remoteSignal = null;
+  let lastMasterRead = null;
 
   // ---- สัญญาณกลาง: บัญชีผู้ใช้ทำตามบอทของ Admin (20 ธ.ค. 2026 ผู้ใช้สั่ง) ----
   const copier = createSignalCopier({
@@ -404,14 +418,30 @@ function createHubTrader({ adminLogins = async () => [],
   /** ต้นทางสัญญาณ = Session ของ User Admin บนเว็บ (ชื่อ admin ก่อน ไม่มีก็คนที่เข้ามาก่อน) (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
   function masterId() {
     const admins = Object.entries(cfg.sessions).filter(([, r]) => r.isAdmin === true && r.ready);
+    // Admin เลือกต้นทางไว้: ใช้เฉพาะบัญชีนั้น ถ้าไม่ได้อยู่เครื่องนี้ = คืนว่าง แล้ว readMaster จะอ่านภาพจากเว็บแทน
+    if (signalSourceUserId) return admins.find(([, r]) => r.userId === signalSourceUserId)?.[0] || '';
     admins.sort(([, a], [, b]) => (b.username === 'admin') - (a.username === 'admin') || (a.createdAt || 0) - (b.createdAt || 0));
     return admins[0]?.[0] || '';
   }
 
   async function readMaster() {
     const id = masterId();
-    if (!id) return { ok: false, error: 'ยังไม่มีบัญชี Admin บน Server นี้' };
-    return bridge.snapshot(await getMt5Auth(profileIdForSession(id)));
+    if (!id) {
+      // ต้นทางอยู่เครื่อง Server อื่น: ใช้ภาพไม้ที่เว็บส่งมาให้ ไม่ต้องมี Admin บนเครื่องนี้
+      if (signalSourceUserId) return remoteMasterSnapshot(remoteSignal, now());
+      return { ok: false, error: 'ยังไม่มีบัญชี Admin บน Server นี้' };
+    }
+    const snap = await bridge.snapshot(await getMt5Auth(profileIdForSession(id)));
+    // เครื่องต้นทางเก็บภาพล่าสุดไว้ส่งขึ้นเว็บให้เครื่องอื่น อ่านไม่ผ่านห้ามส่ง (กันเครื่องตามเข้าใจว่าไม้ปิดหมด)
+    lastMasterRead = snap?.ok && snap.login ? { at: now(), login: String(snap.login), positions: relayPositions(snap.positions) } : null;
+    return snap;
+  }
+
+  /** ภาพไม้ต้นทางที่เครื่องนี้ต้องส่งขึ้นเว็บ (เฉพาะเครื่องที่รันบัญชีต้นทางที่ Admin เลือก และภาพยังสด) */
+  function relayPayload() {
+    if (!signalSourceUserId || !copyOn() || !masterId() || !lastMasterRead) return undefined;
+    if (now() - lastMasterRead.at > RELAY_FRESH_MS) return undefined;
+    return { login: lastMasterRead.login, positions: lastMasterRead.positions };
   }
 
   /** บอทบนโปรแกรมพักชั่วคราวขณะใช้สัญญาณจาก Admin บนเว็บ ก่อนได้ค่าจากเว็บใช้ค่าที่จำไว้ */
@@ -533,12 +563,22 @@ function createHubTrader({ adminLogins = async () => [],
     }
     const st = s.engine ? s.engine.getState() : {};
     s.snapshotAt = now();
+    // ซิงค์ MT5 Deal History รายวันของ User เว็บแต่ละคนขึ้นตาราง D1 agent_mt5_daily_pnl ทุก 5 นาที (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+    if (res?.ok && rec?.userId && typeof getDailyPnl === 'function' && typeof syncDailyPnl === 'function' && (now() - Number(s.dailyPnlAt || 0) >= 300_000)) {
+      s.dailyPnlAt = now();
+      getMt5Auth(profileIdForSession(id))
+        .then((auth) => getDailyPnl(auth))
+        .then((dp) => (dp?.ok && dp.mt5Login && Array.isArray(dp.days) && dp.days.length > 0
+          ? syncDailyPnl({ targetUserId: rec.userId, mt5Login: dp.mt5Login, mt5Server: dp.mt5Server, currency: dp.currency, days: dp.days })
+          : null))
+        .catch(() => {});
+    }
     s.snapshot = {
       ...(res?.ok ? {} : s.snapshot),
       login: rec?.login || '',
       connected: Boolean(res?.ok),
       botRunning: rec?.copyMode ? rec.following === true : Boolean(st.isRunning),
-      markets: Array.isArray(st.enabledMarkets) ? st.enabledMarkets : [],
+      markets: shownMarkets(st),
       lotCap: normalizeMaxLot(rec?.maxLot),
       minLot: Number(st.minLot || 0.01),
       maxLot: Number(st.maxLot || 0.01),
@@ -908,6 +948,10 @@ function createHubTrader({ adminLogins = async () => [],
   function applyRemote(data) {
     if (data.options && typeof data.options === 'object') {
       hubOptions = data.options;
+      if (typeof data.signalSource === 'string') signalSourceUserId = data.signalSource;
+      remoteSignal = data.signal && data.signal.login && Array.isArray(data.signal.positions)
+        ? { login: String(data.signal.login), positions: data.signal.positions, baseAt: now() - Math.max(0, Number(data.signal.ageMs) || 0) }
+        : null;
       if (cfg.webSignal !== copyOn()) { cfg.webSignal = copyOn(); save(); }
     }
     for (const remote of data.sessions || []) {
@@ -1029,7 +1073,8 @@ function createHubTrader({ adminLogins = async () => [],
           brokers: accepting ? listBrokers() : [],
           appVersion,
           sessions: sending.map(({ id, rep }) => ({ id, status: rep.status, error: rep.error, snapshot: runtime.get(id)?.snapshot || {}, trades: queuedTrades(id) })),
-          results
+          results,
+          signal: relayPayload()
         });
       } catch (err) {
         res = { ok: false, error: err?.message || String(err) };

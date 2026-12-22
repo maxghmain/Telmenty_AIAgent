@@ -58,6 +58,19 @@ function buildStartIni({ cred = null, expert = '', preset = '', script = '', sym
   return `\ufeff${lines.join('\r\n')}\r\n`;
 }
 
+/**
+ * เลือกบรรทัด Log ที่บอกสาเหตุได้ดีที่สุด (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง ไม่เปิดให้ EA ใช้ DLL)
+ * ลำดับ: DLL ก่อน > โหลด EA ไม่ได้ > Log อื่นที่มีคำว่า error/failed ส่วน MCP bind error เป็น Log ปกติของ MT5 หลายตัว จึงข้าม
+ */
+function pickInspectReason(lines) {
+  const usable = lines.filter((line) => line && !/mcp\s+bind error/i.test(line));
+  const dll = usable.filter((line) => /dll/i.test(line) && /(not allowed|cannot load|failed|error|denied|disabled|import)/i.test(line));
+  const load = usable.filter((line) => /cannot load|not an expert|invalid ex5|unresolved|TELMENTY/i.test(line));
+  const other = usable.filter((line) => /failed|error/i.test(line));
+  const pick = dll.length ? dll : load.length ? load : other;
+  return { usesDll: dll.length > 0, clue: pick.length ? pick[pick.length - 1].trim().slice(-140) : '' };
+}
+
 function createEaTrader({
   home, os, safeStorage, fetchSync, fetchFile, isAdmin, getDeviceId, appVersion, listBrokers, sourceExeForBroker, anySourceExe,
   bridge, stopDaemon, listPids, logError = () => {}, onChanged = () => {}, getPeerLoad = () => ({ userCount: 0, startingCount: 0 }), spawn = nodeSpawn, wait = delay, now = Date.now
@@ -193,22 +206,22 @@ function createEaTrader({
     }
   }
 
-  /** อ่านสาเหตุจริงจาก MT5 Logs เมื่อโหลด EA ไม่สำเร็จ เพื่อแสดงให้ผู้ใช้เห็นชัดๆ */
+  /**
+   * อ่านสาเหตุจริงจาก MT5 Logs เมื่อโหลด EA ไม่สำเร็จ เพื่อแสดงให้ผู้ใช้เห็นชัดๆ
+   * แก้ไข (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง): ไม่เปิดให้ EA ใช้ DLL เด็ดขาด จึงต้องบอกผู้ใช้ตรงๆ ว่าล้มเพราะ DLL
+   * (เดิมเลือกบรรทัดสุดท้ายซึ่งมักเป็น Log ไม่เกี่ยวข้อง ผู้ใช้เลยไม่รู้สาเหตุจริง)
+   */
   async function readInspectReason(pid) {
     const dirs = [path.join(rootOf(pid), 'MQL5', 'Logs'), path.join(rootOf(pid), 'logs')];
-    const clues = [];
+    const lines = [];
     for (const logDir of dirs) {
       const names = (await fsp.readdir(logDir).catch(() => [])).filter((n) => n.endsWith('.log')).sort().reverse().slice(0, 2);
       for (const name of names) {
         const text = decodeMt5Text(await fsp.readFile(path.join(logDir, name)).catch(() => Buffer.alloc(0)));
-        for (const line of text.split(/\r?\n/)) {
-          if (/cannot load|dll|not an expert|failed|error|invalid ex5|unresolved/i.test(line)) {
-            clues.push(line.trim().slice(-140));
-          }
-        }
+        lines.push(...text.split(/\r?\n/));
       }
     }
-    return clues.length ? ` (${clues[clues.length - 1]})` : '';
+    return pickInspectReason(lines);
   }
 
   /** เปิด EA แบบห้ามเทรดและไม่ Login เพื่ออ่านรายการ Input แล้วปิดทันที */
@@ -224,21 +237,33 @@ function createEaTrader({
     const mql = path.join(rootOf(pid), 'MQL5');
     await installEa(pid, fileId, sha256);
     await fsp.mkdir(path.join(mql, 'Scripts', 'telmenty'), { recursive: true });
+    await fsp.mkdir(path.join(mql, 'Files'), { recursive: true });
     const script = path.join(mql, 'Scripts', 'telmenty', 'dump.mq5');
-    await fsp.writeFile(script, await fsp.readFile(DUMP_SOURCE));
+    const srcBuf = await fsp.readFile(DUMP_SOURCE);
+    const prevBuf = await fsp.readFile(script).catch(() => null);
+    const sourceChanged = !prevBuf || !prevBuf.equals(srcBuf);
+    await fsp.writeFile(script, srcBuf);
     const compiled = script.replace(/mq5$/, 'ex5');
-    if (!fs.existsSync(compiled)) {
+    if (sourceChanged || !fs.existsSync(compiled)) {
+      await fsp.rm(compiled, { force: true });
       const editor = path.join(rootOf(pid), 'MetaEditor64.exe');
       spawn(editor, ['/portable', `/compile:"${script}"`], { windowsHide: true, windowsVerbatimArguments: true, argv0: `"${editor}"`, stdio: 'ignore' });
       if (!(await waitFor(async () => fs.existsSync(compiled), 60))) throw new Error('คอมไพล์ตัวอ่าน Input ไม่สำเร็จ (ต้องมี MetaEditor64.exe)');
     }
+    // สร้าง Template แปะ EA เพื่อให้ dump.mq5 ใช้ ChartApplyTemplate โดยไม่ต้องใส่ Expert+Script ซ้อนใน [StartUp] (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+    const attachTpl = path.join(mql, 'Files', 'telmenty_attach.tpl');
+    const attachContent = '<chart>\r\n<expert>\r\nname=ea\r\npath=Experts\\telmenty\\ea.ex5\r\nexpertmode=1\r\n</expert>\r\n</chart>\r\n';
+    await fsp.writeFile(attachTpl, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(attachContent, 'utf16le')]));
     const dump = path.join(mql, 'Files', 'telmenty_inputs.tpl');
     await fsp.rm(dump, { force: true });
     try {
-      await launch(pid, buildStartIni({ expert: 'telmenty\\ea', script: 'telmenty\\dump', symbol: inspectSymbol, timeframe: 'M1' }));
+      await launch(pid, buildStartIni({ script: 'telmenty\\dump', symbol: inspectSymbol, timeframe: 'M1' }));
       const found = await waitFor(async () => fs.existsSync(dump) && parseTemplateInputs(decodeMt5Text(await fsp.readFile(dump))), 120);
       if (!found) {
-        const detail = await readInspectReason(pid);
+        const { usesDll, clue } = await readInspectReason(pid);
+        const detail = clue ? ` (${clue})` : '';
+        // ไม่รองรับ DLL (เหมือน VPS ของ MetaQuotes) ต้องบอกผู้ใช้ให้ชัดว่าใช้ EA ตัวนี้ไม่ได้เพราะอะไร
+        if (usesDll) throw new Error(`EA นี้ต้องใช้ DLL ซึ่งระบบไม่เปิดให้เพื่อความปลอดภัย กรุณาใช้ EA ที่ไม่ใช้ DLL / EA needs a DLL, which is not allowed${detail}`);
         throw new Error(`โหลด EA ไม่ได้ ตรวจว่าเป็น EA ของ MT5 (ไม่ใช่ Indicator) และไม่ต้องใช้ DLL${detail}`);
       }
       return found;
@@ -508,4 +533,4 @@ function createEaTrader({
   };
 }
 
-module.exports = { createEaTrader, parseTemplateInputs, buildStartIni, decodeMt5Text };
+module.exports = { createEaTrader, parseTemplateInputs, buildStartIni, decodeMt5Text, pickInspectReason };

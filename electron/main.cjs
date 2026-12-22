@@ -26,6 +26,7 @@ const { createHubTrader } = require('./hubTrader.cjs');
 const { createEaTrader } = require('./eaTrader.cjs');
 const { listTerminalPids } = require('./mt5BrandGuard.cjs');
 const { createCloudClient } = require('./cloudClient.cjs');
+const { createRemoteLogger } = require('./remoteLog.cjs');
 const { OrderManagerService } = require('./orderManager.cjs');
 const { createBrandGuard } = require('./mt5BrandGuard.cjs');
 const mt5Profile = require('./mt5Profile.cjs');
@@ -125,9 +126,17 @@ function emitCloudTelemetry(purpose, rawTelemetry = null) {
   }
 }
 
+// สำเนา Error Log ขึ้น D1 (app_error_logs) ทุก 60 วินาที ไว้ Debug จากเว็บ (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+const remoteLogger = createRemoteLogger({
+  send: (entries) => cloudClient.reportClientLogs(entries, app.getVersion())
+});
+remoteLogger.start();
+
 function logAppError(source, errOrMsg, meta = {}, level = 'ERROR') {
   try {
-    return appendErrorLog(LOGS_DIR, source, errOrMsg, meta, level);
+    const file = appendErrorLog(LOGS_DIR, source, errOrMsg, meta, level);
+    remoteLogger.enqueue(source, errOrMsg, level, meta);
+    return file;
   } catch {
     return '';
   }
@@ -141,6 +150,8 @@ function logAppWarn(source, msg, meta = {}) {
 function logTrace(event, detail = {}) {
   try {
     appendTraceLog(LOGS_DIR, event, detail);
+    // Trace (วงจรชีวิตโปรแกรม) ส่งขึ้น D1 ด้วย (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    remoteLogger.enqueue(`trace:${event}`, event, 'TRACE', detail && typeof detail === 'object' ? detail : { detail: String(detail ?? '') });
   } catch {
     // ข้ามหากเขียน Trace ไม่สำเร็จ
   }
@@ -3955,7 +3966,7 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
       },
       fetchCloudBrain: () => cloudClient.fetchBrain(),
       pushCloudBrainOutcome: (outcome) => cloudClient.recordBrainOutcome(outcome),
-      pushCloudTradeOrder: (order) => cloudClient.recordTradeOrder(order),
+      pushCloudTradeOrder: (order) => cloudClient.recordTradeOrder({ ...order, appVersion: app.getVersion() }),
       fetchCloudTradeOrders: (opts) => cloudClient.listTradeOrders(opts),
       seedCloudBrain: (buckets) => cloudClient.seedBrain(buckets),
       onStateUpdate: (st) => {
@@ -3991,6 +4002,8 @@ function ensureHubTrader() {
     appVersion: app.getVersion(),
     getPeerLoad: () => (eaTraderService ? eaTraderService.getLoad() : { userCount: 0, startingCount: 0 }),
     fetchSync: (body) => cloudClient.syncHubTrader(body),
+    syncDailyPnl: (payload) => cloudClient.syncMt5DailyPnl(payload),
+    getDailyPnl: (auth) => mt5Bridge.getMt5DailyPnl(90, auth),
     isAdmin: () => {
       const st = cloudClient.getPublicState();
       return Boolean(st.loggedIn && st.isPrivileged);
@@ -4257,6 +4270,17 @@ async function runOrderManagerSyncOnce() {
             ? { ok: true, at: snap.at, balance: snap.balance, equity: snap.equity, floatingPnl: snap.floatingPnl, currency: snap.currency, login: snap.login, server: snap.server, positions: snap.positions, pendingOrders: snap.pendingOrders, symbols: snap.symbols, byMarket: snap.byMarket, slSettings }
             : { ok: false, at: new Date().toISOString(), error: snap?.error || 'MT5 offline', code: snap?.code || '' }
         }).catch(() => null);
+        // ซิงค์ MT5 Deal History รายวันขึ้น D1 (ตาราง agent_mt5_daily_pnl) ทุก 5 นาที สำหรับปฏิทิน P&L Calendar (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+        if (snap?.ok && Date.now() - Number(global.__lastMt5DailyPnlSyncAt || 0) >= 300_000) {
+          global.__lastMt5DailyPnlSyncAt = Date.now();
+          const mt5BridgeMod = require('./mt5Bridge.cjs');
+          getDecryptedMt5Auth(activeTradingProfileId)
+            .then((auth) => mt5BridgeMod.getMt5DailyPnl(90, auth || {}))
+            .then((dp) => (dp?.ok && dp.mt5Login && Array.isArray(dp.days) && dp.days.length > 0
+              ? cloudClient.syncMt5DailyPnl({ mt5Login: dp.mt5Login, mt5Server: dp.mt5Server, currency: dp.currency, days: dp.days })
+              : null))
+            .catch((err) => logAppError('mt5DailyPnl:sync', err));
+        }
         omFastMode = Boolean(res?.fastMode);
         const commands = Array.isArray(res?.commands) ? res.commands.slice(0, 5) : [];
         for (const cmd of commands) {
@@ -4795,6 +4819,12 @@ ipcMain.handle('trading:closePosition', async (_event, { positionId } = {}) => {
   const eng = ensureTradingEngine();
   await eng.ensureInitialized();
   return eng.manualClosePosition(positionId);
+});
+// รีเซ็ตเฉพาะ Win rate ไม่ล้างกฎ/สถานะบอท (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+ipcMain.handle('trading:resetWinRate', async () => {
+  const eng = ensureTradingEngine();
+  await eng.ensureInitialized();
+  return eng.resetWinRate();
 });
 ipcMain.handle('trading:resetLedger', async () => {
   const eng = ensureTradingEngine();

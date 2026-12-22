@@ -177,6 +177,40 @@ export function renderCandlestickChart(canvas, opts = {}) {
   });
   ctx.stroke();
 
+  // เส้นเทรนทรงลิ่มที่บอทใช้รอหลุด (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ลากตามเวลาของแท่ง M1 ที่โชว์อยู่
+  if (opts.wedge) {
+    const timeOf = (c) => {
+      const t = c.openTime ?? c.time;
+      const n = typeof t === 'number' ? t : Date.parse(t);
+      return n < 1e12 ? n * 1000 : n;
+    };
+    const drawTrend = (points) => {
+      if (!Array.isArray(points) || points.length !== 2) return;
+      const [[t1, p1], [t2, p2]] = points;
+      ctx.beginPath();
+      let started = false;
+      candles.forEach((c, idx) => {
+        const t = timeOf(c);
+        if (!(t >= t1 && t <= t2)) return;
+        const x = padLeft + idx * stepX + stepX / 2;
+        const y = yOf(p1 + ((p2 - p1) * (t - t1)) / (t2 - t1));
+        if (started) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+        started = true;
+      });
+      ctx.stroke();
+    };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padLeft, padTop, plotW, plotH);
+    ctx.clip();
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 2;
+    drawTrend(opts.wedge.upper);
+    drawTrend(opts.wedge.lower);
+    ctx.restore();
+  }
+
   // Horizontal SL / TP / Current Price lines
   const drawLevel = (val, color, label) => {
     if (!Number.isFinite(val) || val <= 0) return;
