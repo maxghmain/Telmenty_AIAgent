@@ -81,11 +81,25 @@ function waitLevels(bars) {
     if (window[i].low === Math.min(...around.map((b) => b.low))) lows.push(window[i].low);
     if (window[i].high === Math.max(...around.map((b) => b.high))) highs.push(window[i].high);
   }
-  const support = Math.max(...lows.filter((v) => v < price));
-  const resistance = Math.min(...highs.filter((v) => v > price));
-  const hasS = Number.isFinite(support);
-  const hasR = Number.isFinite(resistance);
-  if (!(atr > 0) || (!hasS && !hasR) || (hasS && hasR && resistance - support <= 1.2 * atr)) return null;
+  // เรียงแนวจากใกล้ราคาออกไปไกล ปิดท้ายด้วยจุดต่ำ/สูงสุดของช่วง
+  const supports = [...lows, Math.min(...window.map((b) => b.low))].filter((v) => v < price).sort((a, b) => b - a);
+  const resistances = [...highs, Math.max(...window.map((b) => b.high))].filter((v) => v > price).sort((a, b) => a - b);
+  // คู่แนวใกล้สุดแคบเกินไป ให้ขยับฝั่งที่แนวถัดไปอยู่ใกล้กว่าออกไป ไม่ทิ้งทั้งสองเส้น
+  // (เดิมคืนค่าว่าง หลังชนะครบรอบคู่เงินจึงไม่มีเส้นและไม่เข้าไม้นานหลายชั่วโมง) (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+  let s = 0;
+  let r = 0;
+  while (s < supports.length && r < resistances.length && resistances[r] - supports[s] <= 1.2 * atr) {
+    const stepS = s + 1 < supports.length ? supports[s] - supports[s + 1] : Infinity;
+    const stepR = r + 1 < resistances.length ? resistances[r + 1] - resistances[r] : Infinity;
+    if (stepS === Infinity && stepR === Infinity) return null;
+    if (stepS <= stepR) s += 1;
+    else r += 1;
+  }
+  const support = supports[s];
+  const resistance = resistances[r];
+  const hasS = support !== undefined;
+  const hasR = resistance !== undefined;
+  if (!(atr > 0) || (!hasS && !hasR)) return null;
   return {
     support: hasS ? support : null,
     resistance: hasR ? resistance : null,

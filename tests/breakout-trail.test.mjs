@@ -280,7 +280,8 @@ test('reset win rate clears wins and losses only, never the rule state', async (
 });
 
 // ทรงลิ่ม: เจอแล้วรอหลุดเส้นก่อนเข้าไม้ (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-const { wedgeLines, wedgeAllows } = (await import('node:module')).createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+const createRequireWedge = (await import('node:module')).createRequire(import.meta.url);
+const { wedgeLines, wedgeAllows } = createRequireWedge('../electron/breakoutTrail.cjs');
 
 /** แท่ง M5 แกว่งระหว่างเส้นบน-ล่างที่ชันไม่เท่ากัน dir = 1 ลิ่มขาขึ้น, -1 ลิ่มขาลง */
 const wedgeBars = (dir) => Array.from({ length: 48 }, (_, i) => {
@@ -313,4 +314,18 @@ test('ลิ่มขาลง: ห้าม Sell และ Buy ได้ต่�
 test('ไม่ใช่ลิ่มหรือแท่งไม่ครบ: ไม่กั้นไม้', () => {
   assert.equal(wedgeLines(wedgeBars(1).slice(0, 20)), null);
   assert.equal(wedgeAllows('BUY', 1, null), true);
+});
+
+test('แนวใกล้สุดแคบเกินไป: ขยับออกไปแนวถัดไป ไม่ปล่อยให้เส้นหาย (22 ธ.ค. 2026)', () => {
+  const { waitLevels } = createRequireWedge('../electron/breakoutTrail.cjs');
+  // แกว่งกว้างช่วงแรก แล้วบีบแคบรอบ 100
+  const bars = Array.from({ length: 80 }, (_, i) => {
+    const amp = i < 40 ? 10 : 0.6;
+    const mid = 100 + amp * Math.sin((i * Math.PI) / 4);
+    return { openTime: i * 900_000, high: mid + 0.5, low: mid - 0.5, close: mid };
+  });
+  const levels = waitLevels(bars);
+  assert.ok(levels, 'ต้องมีแนว');
+  const atr = bars.slice(-15, -1).reduce((sum, b) => sum + b.high - b.low, 0) / 14;
+  assert.ok(levels.resistance - levels.support > 1.2 * atr);
 });

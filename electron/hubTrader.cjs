@@ -122,6 +122,8 @@ function buildDashboard(st = {}) {
       lines: {
         supports: prices(cl.supports),
         resistances: prices(cl.resistances),
+        // เส้นเทรนทรงลิ่ม [เวลา ms, ราคา] สองจุดต่อเส้น (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+        wedge: cl.wedge ? { type: text(cl.wedge.type, 8), upper: cl.wedge.upper, lower: cl.wedge.lower } : null,
         trigger: cl.trigger && num(cl.trigger.price) > 0 ? { side: text(cl.trigger.side, 4), price: num(cl.trigger.price), invalidate: num(cl.trigger.invalidate) } : null,
         plan: cl.plan && num(cl.plan.sl) > 0 ? { side: text(cl.plan.side, 4), entry: num(cl.plan.entry), sl: num(cl.plan.sl), tp: num(cl.plan.tp) } : null
       },

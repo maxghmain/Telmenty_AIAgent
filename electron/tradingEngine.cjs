@@ -6505,7 +6505,8 @@ class AutoTradingEngine {
     // Bears Power M1 คุมฝั่ง (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง): Sell ต้อง < 0, Buy ต้อง > 0 ถือไม้จนกว่า Bears พลิกหรือเกิดแท่งกิน M5 สวนทาง [RULE-17, RULE-28]
     const bears = m1Bears(candles.slice(0, -1));
     const m5Closed = m5Bars.slice(0, -1);
-    const wedge = this.ledger.wedgeWaitEnabled === true ? wedgeLines(m5Closed) : null;
+    // เส้นลิ่มคำนวณเสมอเพื่อวาดบนกราฟโปรแกรมและเว็บ ส่วนการกั้นไม้ขึ้นกับสวิตช์ (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    const wedge = wedgeLines(m5Closed);
     // สลับบัญชี MT5 หรือโหมดเทรด ยอดขาดทุนของบัญชีเดิมไม่ตามไป
     const login = this.ledger.mt5Status?.login;
     if (isMt5 && login) {
@@ -6641,7 +6642,7 @@ class AutoTradingEngine {
     // Bears M1 ไม่เห็นด้วยกับฝั่งนี้: รอ ไม่เปิดไม้
     if (!bearsAllows(side, bears)) return;
     // ทรงลิ่มที่ยังไม่หลุดเส้น: รอ ไม่เปิดไม้
-    if (!wedgeAllows(side, price, wedge)) return;
+    if (this.ledger.wedgeWaitEnabled === true && !wedgeAllows(side, price, wedge)) return;
     if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
     if (!this.tradableMarkets().includes(marketId)) return;
 
