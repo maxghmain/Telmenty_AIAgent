@@ -419,3 +419,18 @@ test('หน้าเทรดบอกความคิดของบอท�
   assert.match(think(), /เก็บกำไร: สูงสุด/);
   assert.match(think(), /ฝั่งผิดทาง: ปิดเมื่อราคาถึง/);
 });
+
+test('โหมดตรงข้าม: สัญญาณ Buy เปิด Sell และปิดแล้วไม่กลับฝั่งต่อ (23 ธ.ค. 2026)', async (t) => {
+  const engine = await makeEngine(t);
+  await engine.setStrategyConfig({ inverseMode: true });
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('up'), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  await run(100050);
+  await run(100120);
+  assert.equal(mine()[0].side, 'SELL');
+  assert.equal(mine()[0].inverted, true);
+  assert.ok(mine()[0].reverseLevel > 100120, 'reverse level sits away from the entry');
+  assert.ok(mine()[0].stopLoss > 100120 && mine()[0].takeProfit < 100120);
+  await run(101500);
+  assert.equal(mine().length, 0, 'closed at the reverse level without opening the other side');
+});

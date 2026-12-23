@@ -2740,6 +2740,14 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ wedgeWait: latestTradingState?.wedgeWaitEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
+    // โหมดตรงข้าม: สัญญาณ Buy เปิด Sell (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const inverseOn = state.inverseModeEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs inverse-btn ${inverseOn ? 'active' : ''}" data-tip="สัญญาณ Buy เปิด Sell / Sell เปิด Buy • Opposite mode: trade against the signal" style="opacity:${inverseOn ? '1' : '0.45'};">${inverseOn ? '✓' : '✕'} 🔁 โหมดตรงข้าม</button>`);
+    guardsEl.querySelector('.inverse-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ inverseMode: latestTradingState?.inverseModeEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // โหมดเทรนด์: บอทเลือกเองว่าตลาดแคบหรือมีเทรนด์ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const modeOn = state.trendModeEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trendmode-btn ${modeOn ? 'active' : ''}" data-tip="มีเทรนด์: ให้กำไรวิ่งนานขึ้นและเข้าตามเทรนด์ต่อ • Trend mode: let winners run and keep following the trend" style="opacity:${modeOn ? '1' : '0.45'};">${modeOn ? '✓' : '✕'} 🧭 โหมดเทรนด์</button>`);
