@@ -10506,7 +10506,7 @@ class AutoTradingEngine {
                 cycle.wait = false;
                 cycle.hold = null;
                 const reverseLevel = fromLevel || inverted ? levelEntryReverse(openSide, entryPrice, levels) : nextReverseLevel(openSide, 0, levels);
-                pos = { side: openSide, entryPrice, reverseLevel, fromLevel, peakMove: 0, openBarIdx: idx, openedAt: at };
+                pos = { side: openSide, inverted, entryPrice, reverseLevel, fromLevel, peakMove: 0, openBarIdx: idx, openedAt: at };
                 pos.initialStopLoss = pos.reverseLevel;
               }
             }

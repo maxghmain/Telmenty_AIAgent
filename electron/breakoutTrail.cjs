@@ -301,6 +301,13 @@ function toM15(candles) {
 
 /** ไม้ที่เข้าจากแนว ราคาอาจอยู่เลยจุดกลับฝั่งของแท่ง 5 นาทีแล้ว จึงเริ่มเลื่อนตามเมื่อราคากลับเข้าฝั่งที่ถูกก่อน */
 function followReverseLevel(pos, price, levels) {
+  // ไม้โหมดตรงข้ามเปิดสวนแนวเบรก: ถ้าเลื่อนไปที่ไส้แท่งก่อนหน้า จุดกลับฝั่งจะอยู่เลยราคาและโดนปิดทันที
+  // จึงเลื่อนตามได้แต่ต้องห่างราคาอย่างน้อย 1 แท่ง M5 และไม่ถอยกลับ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+  if (pos.inverted) {
+    const candidate = levelEntryReverse(pos.side, price, levels);
+    if (!(Number(pos.reverseLevel) > 0)) return candidate;
+    return pos.side === 'BUY' ? Math.max(pos.reverseLevel, candidate) : Math.min(pos.reverseLevel, candidate);
+  }
   if (pos.fromLevel) {
     const inside = pos.side === 'BUY' ? price > levels.sellBelow : price < levels.buyAbove;
     if (!inside) return pos.reverseLevel;

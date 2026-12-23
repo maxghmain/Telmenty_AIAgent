@@ -431,6 +431,11 @@ test('โหมดตรงข้าม: สัญญาณ Buy เปิด Sel
   assert.equal(mine()[0].inverted, true);
   assert.ok(mine()[0].reverseLevel > 100120, 'reverse level sits away from the entry');
   assert.ok(mine()[0].stopLoss > 100120 && mine()[0].takeProfit < 100120);
+  // ราคานิ่งหรือแกว่งเล็กน้อยหลังเปิด ต้องไม่โดนปิดทันที
+  const opened = mine()[0].id;
+  await run(100120);
+  await run(100160);
+  assert.equal(mine()[0]?.id, opened, 'stays open right after the entry');
   await run(101500);
   assert.equal(mine().length, 0, 'closed at the reverse level without opening the other side');
 });
