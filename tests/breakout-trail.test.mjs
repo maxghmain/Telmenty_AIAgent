@@ -405,3 +405,17 @@ test('โหมดเทรนด์ปิดอยู่เป็นค่า�
   await engine.setStrategyConfig({ trendMode: true });
   assert.equal(engine.ledger.trendModeEnabled, true);
 });
+
+test('หน้าเทรดบอกความคิดของบอทเป็นข้อๆ ทั้งตอนรอและตอนถือไม้ (23 ธ.ค. 2026)', async (t) => {
+  const engine = await makeEngine(t);
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('up'), livePrice: price });
+  const think = () => engine.ledger.latestAnalyses.BTCUSD.botThinking.join(' | ');
+  await run(100050);
+  assert.match(think(), /ตลาด: .*โหมดเทรนด์ปิด/);
+  assert.match(think(), /รอ: Buy เมื่อทะลุ/);
+  assert.match(think(), /เข้าได้ฝั่ง BUY/);
+  await run(100120);
+  await run(100400);
+  assert.match(think(), /เก็บกำไร: สูงสุด/);
+  assert.match(think(), /ฝั่งผิดทาง: ปิดเมื่อราคาถึง/);
+});

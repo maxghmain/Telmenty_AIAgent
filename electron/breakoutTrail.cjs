@@ -74,6 +74,39 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
   return change > 0 ? 'BUY' : (change < 0 ? 'SELL' : null);
 }
 
+/**
+ * ความคิดของบอทตอนนี้ เป็นข้อๆ สำหรับหน้าเทรดในโปรแกรมและเว็บ: ตลาดเป็นแบบไหน รออะไร ติดตัวกรองไหน
+ * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+ * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
+ */
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, bears, wedge, trend, pos, sr, waiting, debt, spread = 0, hold }) {
+  const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
+  const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
+  const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
+  if (pos) {
+    const dir = pos.side === 'BUY' ? 1 : -1;
+    const entry = Number(pos.entryPrice);
+    const peak = Number(pos.peakMove || 0);
+    const minPeak = trendMode && trendDir ? Math.max(spread, levels.atr) : spread;
+    out.push(peak > minPeak
+      ? `เก็บกำไร: สูงสุด ${show(peak)} ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * peak * (1 - BREAKOUT_CONFIG.retrace))}`
+      : `เก็บกำไร: รอกำไรเกิน ${show(minPeak)} ก่อนเริ่มจับยอด`);
+    out.push(pos.m5Against
+      ? `ฝั่งผิดทาง: มีแท่ง 5 นาทีกินสวนแล้ว ปิดเมื่อ Bears หันสวน หรือราคาถึง ${show(pos.reverseLevel)}`
+      : `ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)} และ Bears หันสวน`);
+  } else if (waiting) {
+    out.push(`รอ: Buy ที่แนวรับ ${show(sr?.buyAt)} (ราคา ${show(price)}) หรือ Sell ที่แนวต้าน ${show(sr?.sellAt)}`);
+  } else {
+    out.push(`รอ: Buy เมื่อทะลุ ${show(levels.buyAbove)} (อีก ${show(Math.max(0, levels.buyAbove - price))}) หรือ Sell เมื่อหลุด ${show(levels.sellBelow)} (อีก ${show(Math.max(0, price - levels.sellBelow))})`);
+  }
+  if (bears !== null && bears !== undefined) out.push(`Bears ${Number(bears).toFixed(digits + 1)}: ตอนนี้เข้าได้ฝั่ง ${bears > 0 ? 'BUY' : (bears < 0 ? 'SELL' : '-')}`);
+  if (wedge) out.push(wedge.type === 'RISING' ? 'เส้นลิ่มขาขึ้น: รอ Sell ตอนหลุดเส้นล่าง' : 'เส้นลิ่มขาลง: รอ Buy ตอนทะลุเส้นบน');
+  if (trend && (trend.sellOnly || trend.waitLower)) out.push('เส้นแนวโน้ม: งด Buy จนกว่าจะหลุดเงื่อนไข');
+  if (hold) out.push('พักหลังปิดเก็บกำไร: รอแท่งใหม่และสัญญาณรอบใหม่');
+  if (debt > 0) out.push(`รอบนี้ยังต้องกู้ขาดทุน ${debt.toFixed(2)}`);
+  return out;
+}
+
 /** ปิดเก็บกำไรตอนย่อ 50% แล้วหยุดดูท่าทีก่อน ไม่ออกไม้ต่อทันที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28] */
 function startPeakHold(state, barTime) {
   state.hold = { barTime, armed: false };
@@ -352,4 +385,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, trendDirection, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

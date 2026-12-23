@@ -468,7 +468,7 @@ const M1_TIMEFRAME = 'M1';
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 const {
-  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, isSideways, trendDirection, m1Bears, trendState, trendAllows, TREND_CONFIG, bearsAllows, bearsFlip, m5EngulfAgainst, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse
+  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, isSideways, trendDirection, botThinking, m1Bears, trendState, trendAllows, TREND_CONFIG, bearsAllows, bearsFlip, m5EngulfAgainst, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
@@ -6253,7 +6253,7 @@ class AutoTradingEngine {
   async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
-    if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) delete a.botStatus;
+    if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
     // เจอทรงลิ่มให้รอหลุดเส้นเทรนก่อนเข้าไม้ (ปิดไว้เป็นค่าเริ่มต้น 22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
     if (typeof wedgeWait === 'boolean') this.ledger.wedgeWaitEnabled = wedgeWait;
     if (typeof trendLine === 'boolean') this.ledger.trendLineEnabled = trendLine;
@@ -6441,6 +6441,7 @@ class AutoTradingEngine {
       confirmedSignal: 'HOLD',
       zoneStatus: 'MARKET_CLOSE_GUARD',
       botStatus: `พักช่วง${label}: ปิดไม้และงดเข้าจนตลาดเปิด`,
+      botThinking: [],
       reasons: [`ช่วงก่อน/ระหว่าง${label}: ปิดไม้และงดเข้าไม้ใหม่จนตลาดเปิดอีกครั้ง`],
       chartLines: null,
       recentCandles: candles.length ? candles.slice(-120) : (this.ledger.latestAnalyses[marketId]?.recentCandles || []),
@@ -6760,6 +6761,12 @@ class AutoTradingEngine {
     const say = (status) => { this.ledger.latestAnalyses[marketId].botStatus = status; };
     const ENTRY_TEXT = { break: 'ราคาทะลุแท่ง 5 นาที', level: 'ราคาถึงแนวรับ/แนวต้าน', reverse: 'กลับฝั่งจากไม้ก่อน' };
     const mine = kept.find((p) => p.marketId === marketId);
+    // ความคิดของบอทเป็นข้อๆ ให้หน้าเทรดทั้งโปรแกรมและเว็บ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    this.ledger.latestAnalyses[marketId].botThinking = botThinking({
+      price, digits: spec.decimals, levels, sideways: isSideways(m5Closed), trendDir: trendDirection(m5Closed), trendMode: this.ledger.trendModeEnabled === true,
+      bears, wedge: this.ledger.wedgeWaitEnabled === true ? wedge : null, trend, pos: mine?.planUsed === BREAKOUT_PLAN_ID ? mine : null,
+      sr, waiting, debt, spread: Math.max(0, Number(brokerCap?.spread || 0)), hold: Boolean(state.hold)
+    });
     if (mine) {
       say(mine.planUsed !== BREAKOUT_PLAN_ID
         ? `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`
