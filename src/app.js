@@ -2740,6 +2740,14 @@ function renderTradingMonitor(state) {
       const st = await api.setTradingStrategyConfig?.({ wedgeWait: latestTradingState?.wedgeWaitEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
+    // โหมดเทรนด์: บอทเลือกเองว่าตลาดแคบหรือมีเทรนด์ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const modeOn = state.trendModeEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trendmode-btn ${modeOn ? 'active' : ''}" data-tip="มีเทรนด์: ให้กำไรวิ่งนานขึ้นและเข้าตามเทรนด์ต่อ • Trend mode: let winners run and keep following the trend" style="opacity:${modeOn ? '1' : '0.45'};">${modeOn ? '✓' : '✕'} 🧭 โหมดเทรนด์</button>`);
+    guardsEl.querySelector('.trendmode-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ trendMode: latestTradingState?.trendModeEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // กฎเส้นแนวโน้มยอดต่อยอดจาก M1 (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const trendOn = state.trendLineEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trend-btn ${trendOn ? 'active' : ''}" data-tip="ทุกคู่ (กฎ 5 นาที): แตะเส้นยอดที่ต่ำลง หรือแตะเส้นบนในขาขึ้น จะงด Buy • All pairs: no Buy after touching the trendline" style="opacity:${trendOn ? '1' : '0.45'};">${trendOn ? '✓' : '✕'} 📈 เส้นแนวโน้ม</button>`);

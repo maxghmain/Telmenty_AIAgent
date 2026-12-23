@@ -63,6 +63,17 @@ function isSideways(closedM5, config = BREAKOUT_CONFIG) {
   return path > 0 && Math.abs(closes[closes.length - 1] - closes[0]) / path < config.sideEfficiency;
 }
 
+/**
+ * โหมดเทรนด์ (สวิตช์): ฝั่งของเทรนด์จากแท่ง 5 นาทีที่ปิดแล้ว คืน null เมื่อตลาดแคบหรือข้อมูลไม่พอ
+ * มีเทรนด์ → ให้กำไรวิ่งครบ 1 แท่ง M5 ก่อนจับยอด และหลังรอบกำไรเข้าตามเทรนด์ต่อ ไม่รอแนวรับ/ต้าน
+ * (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+ */
+function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
+  if (!Array.isArray(closedM5) || closedM5.length <= config.sideBars || isSideways(closedM5, config)) return null;
+  const change = Number(closedM5[closedM5.length - 1].close) - Number(closedM5[closedM5.length - 1 - config.sideBars].close);
+  return change > 0 ? 'BUY' : (change < 0 ? 'SELL' : null);
+}
+
 /** ปิดเก็บกำไรตอนย่อ 50% แล้วหยุดดูท่าทีก่อน ไม่ออกไม้ต่อทันที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28] */
 function startPeakHold(state, barTime) {
   state.hold = { barTime, armed: false };
@@ -341,4 +352,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, trendDirection, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

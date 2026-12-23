@@ -389,3 +389,19 @@ test('กฎเส้นแนวโน้มใช้ทุกคู่เง�
   assert.deepEqual(TREND_CONFIG.markets, BREAKOUT_CONFIG.markets);
   assert.ok(TREND_CONFIG.markets.includes('EURUSD'));
 });
+
+test('โหมดเทรนด์: บอกฝั่งเทรนด์เอง และคืนว่างเมื่อตลาดแคบ (23 ธ.ค. 2026)', async () => {
+  const { trendDirection } = (await import('node:module')).createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+  const m5 = (fn) => Array.from({ length: 13 }, (_, i) => ({ close: fn(i) }));
+  assert.equal(trendDirection(m5((i) => 100 + i)), 'BUY');
+  assert.equal(trendDirection(m5((i) => 100 - i)), 'SELL');
+  assert.equal(trendDirection(m5((i) => 100 + (i % 2))), null);
+  assert.equal(trendDirection([{ close: 1 }]), null);
+});
+
+test('โหมดเทรนด์ปิดอยู่เป็นค่าเริ่มต้น และเปิดได้จากการตั้งค่า', async (t) => {
+  const engine = await makeEngine(t);
+  assert.notEqual(engine.ledger.trendModeEnabled, true);
+  await engine.setStrategyConfig({ trendMode: true });
+  assert.equal(engine.ledger.trendModeEnabled, true);
+});
