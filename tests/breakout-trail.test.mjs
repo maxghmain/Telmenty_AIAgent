@@ -77,7 +77,7 @@ test('backstop stops sit beyond the reverse level and never loosen', () => {
   assert.deepEqual([near.sl, near.tp], [1010, 1090]);
 });
 
-test('live cycle: opens on a break, holds while Bears agrees, flips when Bears flips, closes on the pullback', async (t) => {
+test('live cycle: opens on a break, holds while Bears agrees, flips on Bears only after an M5 engulf, closes on the pullback', async (t) => {
   const engine = await makeEngine(t);
   const run = (price, dir = 'down') => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears(dir), livePrice: price });
   const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
@@ -92,8 +92,12 @@ test('live cycle: opens on a break, holds while Bears agrees, flips when Bears f
   // ราคาหลุดจุดกลับฝั่งแต่ Bears ยัง > 0 และยังไม่มีแท่งกิน M5: ถือ Buy ไว้
   await run(99980, 'up');
   assert.deepEqual([mine()[0].side, engine.ledger.closedTrades.length], ['BUY', 0]);
-  // Bears พลิกเป็นลบ: ปิด Buy แล้วเปิด Sell
-  await run(99980, 'down');
+  // Bears พลิกเป็นลบแต่ยังไม่มีแท่ง M5 กินสวนทาง: ห้ามตัด (23 ธ.ค. 2026)
+  await run(100060, 'down');
+  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades.length], ['BUY', 0]);
+  // มีแท่ง M5 กินสวนทางแล้ว: ปิด Buy แล้วเปิด Sell
+  mine()[0].m5Against = true;
+  await run(100060, 'down');
   assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_BEARS_FLIP']);
   await run(98980);
   await run(99400);
@@ -223,7 +227,7 @@ test('an M5 engulf against the position releases the Bears hold', () => {
   assert.equal(m5EngulfAgainst('BUY', [m5(100, 101, 0), m5(101.2, 99.8, 1)], 0), true);
 });
 
-test('backtest holds a Buy through the reverse level while Bears stays above 0, then flips when Bears turns', async (t) => {
+test('backtest holds a Buy through the reverse level while Bears stays above 0, and never cuts on Bears before an M5 engulf', async (t) => {
   const engine = await makeEngine(t);
   // ขาขึ้นช้าๆ ให้ Bears > 0 แล้วย่อลงแรงจน Bears < 0
   const base = Date.UTC(2026, 11, 1);
@@ -238,7 +242,7 @@ test('backtest holds a Buy through the reverse level while Bears stays above 0, 
   assert.equal(report.ok, true);
   const trades = report.exportTrades.filter((x) => x.planUsed === 'M5_BREAKOUT_TRAIL');
   assert.ok(trades.length > 0);
-  assert.ok(trades.some((x) => x.closeReason === 'BREAKOUT_BEARS_FLIP' || x.closeReason === 'BREAKOUT_PEAK_RETRACE'), 'closed by a Bears flip or the peak retrace');
+  assert.ok(trades.some((x) => ['BREAKOUT_REVERSE', 'BREAKOUT_BEARS_FLIP', 'BREAKOUT_PEAK_RETRACE'].includes(x.closeReason)), 'closed by the reverse level, a Bears flip or the peak retrace');
   assert.ok(!trades.some((x) => x.side === 'SELL' && String(x.openedAt) < new Date(base + 450 * 60_000).toISOString()), 'no Sell while Bears is above 0');
 });
 

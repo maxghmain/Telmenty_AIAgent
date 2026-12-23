@@ -6668,7 +6668,8 @@ class AutoTradingEngine {
       const peakExit = isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
       if (!pos.m5Against && m5EngulfAgainst(pos.side, m5Closed, Date.parse(pos.openedAt || '') || 0)) pos.m5Against = true;
       // ถือไม้ไม่กลับฝั่งตามจุดกลับเดิม ขณะ Bears ยังเห็นด้วยกับฝั่งที่ถือและยังไม่มีแท่งกิน M5 สวนทาง
-      const bearsFlipNow = !peakExit && bearsFlip(pos.side, bears);
+      // ห้าม Bears ตัดไม้ก่อนมีแท่ง M5 กินสวนทาง ราคานิ่งแล้ว Bears สลับบวกลบจนปิดรัว (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+      const bearsFlipNow = !peakExit && pos.m5Against === true && bearsFlip(pos.side, bears);
       const bearsHold = !pos.m5Against && bearsAllows(pos.side, bears);
       const reverse = !peakExit && (bearsFlipNow || (!bearsHold && isReverseHit(pos.side, price, pos.reverseLevel)));
       if (peakExit || reverse) {
@@ -10419,7 +10420,8 @@ class AutoTradingEngine {
               const move = profitAt(to) / units;
               pos.peakMove = Math.max(pos.peakMove, move);
               if (!pos.m5Against && m5EngulfAgainst(pos.side, m5Closed, Date.parse(pos.openedAt || '') || 0)) pos.m5Against = true;
-              const bearsFlipNow = bearsFlip(pos.side, bears);
+              // RULE-28: เงื่อนไขเดียวกับเทรดจริง (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+              const bearsFlipNow = pos.m5Against === true && bearsFlip(pos.side, bears);
               const bearsHold = !pos.m5Against && bearsAllows(pos.side, bears);
               if (isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) {
                 const keep = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace) + spread;
