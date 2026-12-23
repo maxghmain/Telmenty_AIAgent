@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, startMoveFor, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+const { m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
 // ครอบ getMt5Candles ก่อนโหลดเครื่องเทรด เพื่อจำลองการดึงแท่ง M15 จาก MT5 ในเทสต์ (22 ธ.ค. 2026)
 const bridge = require('../electron/mt5Bridge.cjs');
 const realGetCandles = bridge.getMt5Candles;
@@ -50,17 +50,21 @@ test('levels sit just outside the previous closed bar, and the reverse level onl
   assert.equal(nextReverseLevel('SELL', 120, levels), 111);
 });
 
-test('peak exit needs a 500 price move in profit and a 30% give-back', () => {
-  assert.equal(isPeakExit(499, 0), false);
-  assert.equal(isPeakExit(1000, 701), false);
-  assert.equal(isPeakExit(1000, 700), true);
+test('peak exit works as soon as profit passes the spread and gives back 50%', () => {
+  assert.equal(isPeakExit(0, -1), false, 'never in profit');
+  assert.equal(isPeakExit(10, 0, 12), false, 'peak still inside the spread');
+  assert.equal(isPeakExit(100, 51), false);
+  assert.equal(isPeakExit(100, 50), true);
 });
 
-test('start move is 500 for BTC and 1 times the 5-minute range for the others', () => {
-  assert.equal(startMoveFor('BTCUSD', 147), 500);
-  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.0002);
-  assert.equal(isPeakExit(0.0007, 0.0004, startMoveFor('EURUSD', 0.0002)), true);
-  assert.equal(isPeakExit(0.00015, 0, startMoveFor('EURUSD', 0.0002)), false);
+test('a flat market is sideways and locks the stop, a trend is not', () => {
+  const m5 = (closes) => closes.map((close) => ({ close }));
+  assert.equal(isSideways(m5(Array.from({ length: 13 }, (_, i) => 100 + (i % 2)))), true);
+  assert.equal(isSideways(m5(Array.from({ length: 13 }, (_, i) => 100 + i))), false);
+  const base = { side: 'BUY', price: 110, reverseLevel: 95, atr: 5 };
+  assert.equal(backstopStops(base).sl, 90);
+  assert.equal(backstopStops({ ...base, lock: 105 }).sl, 105);
+  assert.equal(backstopStops({ ...base, lock: 109, minDist: 4 }).sl, 106);
 });
 
 test('broker minimum distance keeps stops away from price', () => {
@@ -100,7 +104,7 @@ test('live cycle: opens on a break, holds while Bears agrees, flips on Bears onl
   await run(100060, 'down');
   assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_BEARS_FLIP']);
   await run(98980);
-  await run(99400);
+  await run(99600);
   assert.equal(mine().length, 0);
   assert.equal(engine.ledger.closedTrades[0].closeReason, 'BREAKOUT_PEAK_RETRACE');
 });
@@ -133,7 +137,7 @@ test('live cycle: recovers the loss step by step, then waits for support', async
   await run(100120);
   state().net = -100000;
   await run(101200);
-  await run(100800);
+  await run(100600);
   assert.equal(mine().length, 0, 'a winner closes even while the loss is larger');
   const won = engine.ledger.closedTrades[0].pnlUsd;
   assert.ok(won > 0);
@@ -148,7 +152,7 @@ test('live cycle: recovers the loss step by step, then waits for support', async
   await run(100800);
   state().net = -0.01;
   await run(102000);
-  await run(101500);
+  await run(101300);
   assert.equal(mine().length, 0);
   assert.deepEqual([state().net, state().wait], [0, true]);
   state().hold.barTime -= 300_000;
