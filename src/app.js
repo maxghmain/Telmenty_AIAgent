@@ -2838,7 +2838,7 @@ function renderTradingMonitor(state) {
             const secUnit = currentLang === 'th' ? 'วิ' : (currentLang === 'ja' ? '秒' : 's');
             return `<div class="muted" style="font-size:11px; margin-top:3px; padding:4px 6px; border-radius:6px; background:rgba(167,243,208,0.07); border:1px solid rgba(167,243,208,0.18); color:#a7f3d0;">🧠 <strong>${aiTitle}</strong> <span style="color:${aiBadgeColor}; font-weight:700;">${escapeHtml(aiSig)}${aiConf > 0 ? ` (${aiConf}%)` : ''}</span> <span style="opacity:0.75;">• ${escapeHtml(ai.modelUsed || 'LLM')} • ~${aiView.nextSec}${secUnit}</span><div style="color:#e2e8f0; margin-top:2px;">${escapeHtml(aiSummaryText)}</div></div>`;
           })() : `<div class="muted" style="font-size:11px; margin-top:3px; color:#94a3b8;" title="${escapeHtml(aiView.tip)}">${aiView.icon} ${escapeHtml(aiView.text)}</div>`}
-          <div class="muted" style="font-size:11px; margin-top:4px;">${(m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
+          <div class="muted" style="font-size:11px; margin-top:4px;">${m.botStatus && !m.paused ? `🤖 ${escapeHtml(m.botStatus)}` : (m.reasons || []).slice(0, 2).map(escapeHtml).join(' • ')}</div>
         </div>
       `;
     }).join('');

@@ -139,7 +139,7 @@ function buildDashboard(st = {}) {
       price: num(a.price),
       signal: text(a.signal || 'HOLD', 12),
       zone: text(a.zoneStatus, 48),
-      why: text(a.feedError || (a.marketNews?.locked ? a.marketNews.reason : '') || reasons.slice(-2).join(' · '), 240)
+      why: text(a.feedError || (a.marketNews?.locked ? a.marketNews.reason : '') || (a.botStatus ? `บอท: ${a.botStatus}` : '') || reasons.slice(-2).join(' · '), 240)
     });
   }
   const cal = st.economicCalendar || {};

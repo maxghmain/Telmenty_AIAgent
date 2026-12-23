@@ -6253,6 +6253,7 @@ class AutoTradingEngine {
   async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
+    if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) delete a.botStatus;
     // เจอทรงลิ่มให้รอหลุดเส้นเทรนก่อนเข้าไม้ (ปิดไว้เป็นค่าเริ่มต้น 22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
     if (typeof wedgeWait === 'boolean') this.ledger.wedgeWaitEnabled = wedgeWait;
     if (typeof trendLine === 'boolean') this.ledger.trendLineEnabled = trendLine;
@@ -6438,6 +6439,7 @@ class AutoTradingEngine {
       signal: 'HOLD',
       confirmedSignal: 'HOLD',
       zoneStatus: 'MARKET_CLOSE_GUARD',
+      botStatus: `พักช่วง${label}: ปิดไม้และงดเข้าจนตลาดเปิด`,
       reasons: [`ช่วงก่อน/ระหว่าง${label}: ปิดไม้และงดเข้าไม้ใหม่จนตลาดเปิดอีกครั้ง`],
       chartLines: null,
       recentCandles: candles.length ? candles.slice(-120) : (this.ledger.latestAnalyses[marketId]?.recentCandles || []),
@@ -6736,8 +6738,19 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
+    // คำบอกว่าบอทกำลังทำอะไร แสดงบนหน้าเทรดทั้งโปรแกรมและเว็บ ไม่มีผลต่อการตัดสินใจ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+    const say = (status) => { this.ledger.latestAnalyses[marketId].botStatus = status; };
+    const ENTRY_TEXT = { break: 'ราคาทะลุแท่ง 5 นาที', level: 'ราคาถึงแนวรับ/แนวต้าน', reverse: 'กลับฝั่งจากไม้ก่อน' };
+    const mine = kept.find((p) => p.marketId === marketId);
+    if (mine) {
+      say(mine.planUsed !== BREAKOUT_PLAN_ID
+        ? `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`
+        : `ถือ ${mine.side} (เข้าเพราะ${ENTRY_TEXT[mine.entryBy] || 'กฎ 5 นาที'}) • ${Number(mine.peakMove || 0) >= startMoveFor(marketId, levels.atr) ? 'กำลังจับยอด ปิดเมื่อกำไรย่อ 30%' : 'รอกำไรถึงเกณฑ์จับยอด'} • กลับฝั่งถ้า Bears พลิก`);
+    } else if (!isMarketEnabled) say('คู่นี้ปิดอยู่ ไม่เข้าไม้');
+    else if (closedNow) say(state.hold ? 'ปิดเก็บกำไรแล้ว หยุดดูก่อน รอสัญญาณรอบใหม่' : 'เพิ่งปิดไม้ รอรอบถัดไป');
+
     // เข้าไม้: ไม้เดียวต่อคู่ และฝั่งเดิมไม่เข้าซ้ำในแท่งเดิม
-    if (this.scanAbortRequested || !isMarketEnabled || closedNow || kept.some((p) => p.marketId === marketId)) return;
+    if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine) return;
     let side;
     if (state.wait) {
       side = sr?.buyAt && price <= sr.buyAt ? 'BUY' : (sr?.sellAt && price >= sr.sellAt ? 'SELL' : null);
@@ -6745,16 +6758,21 @@ class AutoTradingEngine {
       side = reverseTo || (price >= levels.buyAbove ? 'BUY' : (price <= levels.sellBelow ? 'SELL' : null));
     }
     // ช่วงหยุดดูหลังปิดเก็บกำไร: ยังไม่เปิดไม้
-    if (!peakHoldAllows(state, side, levels.barTime)) return;
-    if (!side || (!state.wait && !reverseTo && state[side] === levels.barTime)) return;
+    if (!peakHoldAllows(state, side, levels.barTime)) return say('ปิดเก็บกำไรแล้ว หยุดดูก่อน รอสัญญาณรอบใหม่');
+    if (!side) {
+      return say(state.wait
+        ? `รอ Buy ใกล้แนวรับ ${show(sr?.buyAt)} หรือ Sell ใกล้แนวต้าน ${show(sr?.sellAt)}`
+        : `รอราคาเบรก: Buy เหนือ ${show(levels.buyAbove)} / Sell ใต้ ${show(levels.sellBelow)}`);
+    }
+    if (!state.wait && !reverseTo && state[side] === levels.barTime) return say(`แท่งนี้เข้า ${side} ไปแล้ว รอแท่งใหม่`);
     // Bears M1 ไม่เห็นด้วยกับฝั่งนี้: รอ ไม่เปิดไม้
-    if (!bearsAllows(side, bears)) return;
+    if (!bearsAllows(side, bears)) return say(`ถึงจุด ${side} แล้วแต่ยังไม่เข้า: Bears ยังไม่${side === 'SELL' ? 'ติดลบ' : 'เป็นบวก'}`);
     // ทรงลิ่มที่ยังไม่หลุดเส้น: รอ ไม่เปิดไม้
-    if (this.ledger.wedgeWaitEnabled === true && !wedgeAllows(side, price, wedge)) return;
+    if (this.ledger.wedgeWaitEnabled === true && !wedgeAllows(side, price, wedge)) return say(`ถึงจุด ${side} แล้วแต่ยังไม่เข้า: อยู่ในทรงลิ่ม รอหลุดเส้น${wedge.type === 'RISING' ? 'ล่างแล้วค่อย Sell' : 'บนแล้วค่อย Buy'}`);
     // แตะเส้นแนวโน้มแล้ว: งด Buy
-    if (!trendAllows(side, trend)) return;
-    if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
-    if (!this.tradableMarkets().includes(marketId)) return;
+    if (!trendAllows(side, trend)) return say('ถึงจุด BUY แล้วแต่ยังไม่เข้า: ราคาชนเส้นแนวโน้มด้านบน');
+    if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return say('ส่งคำสั่งไม่สำเร็จเมื่อครู่ รอลองใหม่');
+    if (!this.tradableMarkets().includes(marketId)) return say('คู่นี้ยังเทรดไม่ได้ตอนนี้');
 
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
     const fromLevel = Boolean(state.wait);
@@ -6771,7 +6789,7 @@ class AutoTradingEngine {
         const msg = String(res?.error || res?.code || 'MT5 error');
         this.pushActivity('MT5_ERROR', marketId, `เปิด ${side} (M5 Breakout) ไม่สำเร็จ: ${msg}`);
         this.logError('trading:breakoutOrder', new Error(msg), { marketId, side, lot });
-        return;
+        return say(`เปิด ${side} ไม่สำเร็จ: ${msg.slice(0, 120)}`);
       }
       mt5Ticket = res.ticket || null;
       entryPrice = Number(res.price || entryPrice);
@@ -6791,6 +6809,7 @@ class AutoTradingEngine {
       timeframe: M5_ONLY_TIMEFRAME,
       planUsed: BREAKOUT_PLAN_ID,
       side,
+      entryBy: fromLevel ? 'level' : (reverseTo ? 'reverse' : 'break'),
       lot,
       entryPrice,
       initialStopLoss: sl,
@@ -6809,6 +6828,7 @@ class AutoTradingEngine {
       reasons: this.ledger.latestAnalyses[marketId].reasons,
       openedAt: new Date(nowMs).toISOString()
     });
+    say(`เพิ่งเปิด ${side} (${fromLevel ? ENTRY_TEXT.level : (reverseTo ? ENTRY_TEXT.reverse : ENTRY_TEXT.break)})`);
     this.pushActivity('BREAKOUT_OPEN', marketId, `เปิด ${side} ${lot} lot @ ${entryPrice} (SL กันเหนียว ${sl})`);
   }
 

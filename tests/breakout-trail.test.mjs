@@ -363,3 +363,15 @@ test('หลังปิดเก็บกำไร: ไม่เข้าใน
   assert.equal(peakHoldAllows(state, null, 400), true);
   assert.equal(peakHoldAllows(state, 'BUY', 400), true);
 });
+
+test('หน้าเทรดบอกว่าบอทกำลังทำอะไร: รอเบรก แล้วถือไม้พร้อมเหตุที่เข้า (23 ธ.ค. 2026)', async (t) => {
+  const engine = await makeEngine(t);
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('up'), livePrice: price });
+  const status = () => engine.ledger.latestAnalyses.BTCUSD.botStatus;
+  await run(100050);
+  assert.match(status(), /รอราคาเบรก/);
+  await run(100120);
+  assert.match(status(), /เพิ่งเปิด BUY/);
+  await run(100125);
+  assert.match(status(), /ถือ BUY \(เข้าเพราะราคาทะลุแท่ง 5 นาที\)/);
+});
