@@ -375,3 +375,9 @@ test('หน้าเทรดบอกว่าบอทกำลังทำ�
   await run(100125);
   assert.match(status(), /ถือ BUY \(เข้าเพราะราคาทะลุแท่ง 5 นาที\)/);
 });
+
+test('กฎเส้นแนวโน้มใช้ทุกคู่เงินของกฎ 5 นาที (23 ธ.ค. 2026)', async () => {
+  const { TREND_CONFIG, BREAKOUT_CONFIG } = (await import('node:module')).createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+  assert.deepEqual(TREND_CONFIG.markets, BREAKOUT_CONFIG.markets);
+  assert.ok(TREND_CONFIG.markets.includes('EURUSD'));
+});

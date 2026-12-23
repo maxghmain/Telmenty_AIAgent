@@ -281,7 +281,8 @@ function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits 
  * ขาขึ้น (ยอดและก้นยกขึ้น) + ราคาแตะเส้นบน → ห้าม Buy จนกว่าราคาจะลงมาแตะเส้นล่าง
  * สูตรเดียวกับ src/services/trendLines.js และ app/utils/trendLines.ts ของเว็บ แก้ที่ใดต้องแก้ให้ครบ
  */
-const TREND_CONFIG = { markets: ['XAUUSD'], window: 48, swing: 2, replay: 60, tol: 0.2, atrBars: 14 };
+// ใช้ทุกคู่เงินของกฎ 5 นาที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิมเฉพาะทอง)
+const TREND_CONFIG = { markets: BREAKOUT_CONFIG.markets, window: 48, swing: 2, replay: 60, tol: 0.2, atrBars: 14 };
 
 function trendState(closed, config = TREND_CONFIG) {
   if (!Array.isArray(closed) || closed.length < 2 * config.swing + 4) return null;

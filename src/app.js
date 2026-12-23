@@ -2742,7 +2742,7 @@ function renderTradingMonitor(state) {
     };
     // กฎเส้นแนวโน้มยอดต่อยอดจาก M1 (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const trendOn = state.trendLineEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trend-btn ${trendOn ? 'active' : ''}" data-tip="ทอง (กฎ 5 นาที): แตะเส้นยอดที่ต่ำลง หรือแตะเส้นบนในขาขึ้น จะงด Buy • Gold: no Buy after touching the trendline" style="opacity:${trendOn ? '1' : '0.45'};">${trendOn ? '✓' : '✕'} 📈 เส้นแนวโน้ม</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trend-btn ${trendOn ? 'active' : ''}" data-tip="ทุกคู่ (กฎ 5 นาที): แตะเส้นยอดที่ต่ำลง หรือแตะเส้นบนในขาขึ้น จะงด Buy • All pairs: no Buy after touching the trendline" style="opacity:${trendOn ? '1' : '0.45'};">${trendOn ? '✓' : '✕'} 📈 เส้นแนวโน้ม</button>`);
     guardsEl.querySelector('.trend-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ trendLine: latestTradingState?.trendLineEnabled !== true });
       if (st) renderTradingMonitor(st);
