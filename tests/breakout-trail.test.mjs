@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
+const { startMoveFor, isSideways, breakoutLevels, nextReverseLevel, isPeakExit, backstopStops, settleCycle, waitLevels } = require('../electron/breakoutTrail.cjs');
 // ครอบ getMt5Candles ก่อนโหลดเครื่องเทรด เพื่อจำลองการดึงแท่ง M15 จาก MT5 ในเทสต์ (22 ธ.ค. 2026)
 const bridge = require('../electron/mt5Bridge.cjs');
 const realGetCandles = bridge.getMt5Candles;
@@ -50,21 +50,18 @@ test('levels sit just outside the previous closed bar, and the reverse level onl
   assert.equal(nextReverseLevel('SELL', 120, levels), 111);
 });
 
-test('peak exit works as soon as profit passes the spread and gives back 50%', () => {
-  assert.equal(isPeakExit(0, -1), false, 'never in profit');
-  assert.equal(isPeakExit(10, 0, 12), false, 'peak still inside the spread');
-  assert.equal(isPeakExit(100, 51), false);
-  assert.equal(isPeakExit(100, 50), true);
+test('peak exit needs the start move and a 30% give-back', () => {
+  assert.equal(isPeakExit(499, 0), false);
+  assert.equal(isPeakExit(1000, 701), false);
+  assert.equal(isPeakExit(1000, 700), true);
+  assert.equal(startMoveFor('BTCUSD', 147), 500);
+  assert.equal(Number(startMoveFor('EURUSD', 0.0002).toFixed(5)), 0.0002);
 });
 
-test('a flat market is sideways and locks the stop, a trend is not', () => {
+test('a flat market is sideways, a trend is not', () => {
   const m5 = (closes) => closes.map((close) => ({ close }));
   assert.equal(isSideways(m5(Array.from({ length: 13 }, (_, i) => 100 + (i % 2)))), true);
   assert.equal(isSideways(m5(Array.from({ length: 13 }, (_, i) => 100 + i))), false);
-  const base = { side: 'BUY', price: 110, reverseLevel: 95, atr: 5 };
-  assert.equal(backstopStops(base).sl, 90);
-  assert.equal(backstopStops({ ...base, lock: 105 }).sl, 105);
-  assert.equal(backstopStops({ ...base, lock: 109, minDist: 4 }).sl, 106);
 });
 
 test('broker minimum distance keeps stops away from price', () => {
@@ -81,30 +78,20 @@ test('backstop stops sit beyond the reverse level and never loosen', () => {
   assert.deepEqual([near.sl, near.tp], [1010, 1090]);
 });
 
-test('live cycle: opens on a break, holds while Bears agrees, flips on Bears only after an M5 engulf, closes on the pullback', async (t) => {
+test('live cycle: opens on a break, flips on the reverse level, closes on the pullback', async (t) => {
   const engine = await makeEngine(t);
-  const run = (price, dir = 'down') => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears(dir), livePrice: price });
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('down'), livePrice: price });
   const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
-  await run(100050, 'up');
+  await run(100050);
   assert.equal(mine().length, 0);
-  // Bears ติดลบ: ทะลุขึ้นแล้วก็ไม่เปิด Buy
-  await run(100120, 'down');
-  assert.equal(mine().length, 0, 'Buy needs Bears above 0');
-  await run(100120, 'up');
+  // กฎ 5 นาทีล้วน: ทะลุขึ้นก็เปิด Buy ไม่ดู Bears (23 ธ.ค. 2026)
+  await run(100120);
   assert.equal(mine()[0].side, 'BUY');
   assert.ok(mine()[0].stopLoss < 100000 && mine()[0].takeProfit > 100120);
-  // ราคาหลุดจุดกลับฝั่งแต่ Bears ยัง > 0 และยังไม่มีแท่งกิน M5: ถือ Buy ไว้
-  await run(99980, 'up');
-  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades.length], ['BUY', 0]);
-  // Bears พลิกเป็นลบแต่ยังไม่มีแท่ง M5 กินสวนทาง: ห้ามตัด (23 ธ.ค. 2026)
-  await run(100060, 'down');
-  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades.length], ['BUY', 0]);
-  // มีแท่ง M5 กินสวนทางแล้ว: ปิด Buy แล้วเปิด Sell
-  mine()[0].m5Against = true;
-  await run(100060, 'down');
-  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_BEARS_FLIP']);
-  await run(98980);
-  await run(99600);
+  await run(99880);
+  assert.deepEqual([mine()[0].side, engine.ledger.closedTrades[0].closeReason], ['SELL', 'BREAKOUT_REVERSE']);
+  await run(98780);
+  await run(99400);
   assert.equal(mine().length, 0);
   assert.equal(engine.ledger.closedTrades[0].closeReason, 'BREAKOUT_PEAK_RETRACE');
 });
@@ -198,42 +185,8 @@ test('backtest replays the same rule', async (t) => {
   assert.ok(trades.length > 0, 'expected breakout trades');
 });
 
-test('Bears gate: Sell needs Bears below 0, Buy needs Bears above 0, no data means no gate', () => {
-  assert.equal(bearsAllows('SELL', -0.1), true);
-  assert.equal(bearsAllows('SELL', 0.1), false);
-  assert.equal(bearsAllows('BUY', 0.1), true);
-  assert.equal(bearsAllows('BUY', -0.1), false);
-  assert.equal(bearsAllows('BUY', 0), false);
-  assert.equal(bearsAllows('SELL', null), true);
-  assert.equal(bearsFlip('SELL', 0.1), true);
-  assert.equal(bearsFlip('SELL', -0.1), false);
-  assert.equal(bearsFlip('BUY', -0.1), true);
-  assert.equal(bearsFlip('BUY', null), false);
-});
-
-test('Bears Power M1 is the last closed low minus EMA13 of the closes', () => {
-  const flat = Array.from({ length: 30 }, (_, i) => ({ openTime: i, open: 100, high: 101, low: 99, close: 100 }));
-  assert.equal(m1Bears(flat.slice(0, 10)), null, 'not enough bars');
-  assert.equal(Number(m1Bears(flat).toFixed(6)), -1);
-  const up = flat.map((b, i) => ({ ...b, close: 100 + i, low: 100 + i - 1 }));
-  assert.ok(m1Bears(up) > 0, 'a steady climb keeps the low above the EMA');
-});
-
-test('an M5 engulf against the position releases the Bears hold', () => {
-  const m5 = (o, c, i) => ({ openTime: i * 300_000, open: o, close: c, high: Math.max(o, c) + 0.1, low: Math.min(o, c) - 0.1 });
-  // ถือ Sell: แดงแล้วเขียวกินแดง = สวนทาง
-  const greenEngulfsRed = [m5(101, 100, 0), m5(99.9, 101.2, 1)];
-  assert.equal(m5EngulfAgainst('SELL', greenEngulfsRed, 0), true);
-  assert.equal(m5EngulfAgainst('BUY', greenEngulfsRed, 0), false);
-  // แท่งกินที่ปิดก่อนเปิดไม้ไม่นับ
-  assert.equal(m5EngulfAgainst('SELL', greenEngulfsRed, 10 * 300_000), false);
-  // ถือ Buy: เขียวแล้วแดงกินเขียว
-  assert.equal(m5EngulfAgainst('BUY', [m5(100, 101, 0), m5(101.2, 99.8, 1)], 0), true);
-});
-
-test('backtest holds a Buy through the reverse level while Bears stays above 0, and never cuts on Bears before an M5 engulf', async (t) => {
+test('backtest closes only on the reverse level or the pullback', async (t) => {
   const engine = await makeEngine(t);
-  // ขาขึ้นช้าๆ ให้ Bears > 0 แล้วย่อลงแรงจน Bears < 0
   const base = Date.UTC(2026, 11, 1);
   const candles = [];
   let px = 100000;
@@ -243,11 +196,9 @@ test('backtest holds a Buy through the reverse level while Bears stays above 0, 
     candles.push({ openTime: new Date(base + i * 60_000).toISOString(), open, close: px, high: Math.max(open, px) + 5, low: Math.min(open, px) - 5 });
   }
   const report = await engine.runSevenDayBacktest({ days: 1, marketId: 'BTCUSD', backtestLot: 0.01, backtestBalance: 1000, candlesByMarket: { BTCUSD: candles } });
-  assert.equal(report.ok, true);
   const trades = report.exportTrades.filter((x) => x.planUsed === 'M5_BREAKOUT_TRAIL');
   assert.ok(trades.length > 0);
-  assert.ok(trades.some((x) => ['BREAKOUT_REVERSE', 'BREAKOUT_BEARS_FLIP', 'BREAKOUT_PEAK_RETRACE'].includes(x.closeReason)), 'closed by the reverse level, a Bears flip or the peak retrace');
-  assert.ok(!trades.some((x) => x.side === 'SELL' && String(x.openedAt) < new Date(base + 450 * 60_000).toISOString()), 'no Sell while Bears is above 0');
+  assert.ok(!trades.some((x) => x.closeReason === 'BREAKOUT_BEARS_FLIP'));
 });
 
 /** แท่ง M15 จำลองจาก MT5 ต่อเนื่องกัน n แท่ง */
@@ -413,9 +364,9 @@ test('หน้าเทรดบอกความคิดของบอท�
   await run(100050);
   assert.match(think(), /ตลาด: .*โหมดเทรนด์ปิด/);
   assert.match(think(), /รอ: Buy เมื่อทะลุ/);
-  assert.match(think(), /เข้าได้ฝั่ง BUY/);
+  assert.doesNotMatch(think(), /Bears/);
   await run(100120);
-  await run(100400);
+  await run(100700);
   assert.match(think(), /เก็บกำไร: สูงสุด/);
   assert.match(think(), /ฝั่งผิดทาง: ปิดเมื่อราคาถึง/);
 });

@@ -2750,7 +2750,7 @@ function renderTradingMonitor(state) {
 
     // โหมดเทรนด์: บอทเลือกเองว่าตลาดแคบหรือมีเทรนด์ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const modeOn = state.trendModeEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trendmode-btn ${modeOn ? 'active' : ''}" data-tip="มีเทรนด์: ให้กำไรวิ่งนานขึ้นและเข้าตามเทรนด์ต่อ • Trend mode: let winners run and keep following the trend" style="opacity:${modeOn ? '1' : '0.45'};">${modeOn ? '✓' : '✕'} 🧭 โหมดเทรนด์</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trendmode-btn ${modeOn ? 'active' : ''}" data-tip="มีเทรนด์: เข้าตามเทรนด์ต่อ ไม่รอแนวรับ/ต้าน • Trend mode: keep following the trend" style="opacity:${modeOn ? '1' : '0.45'};">${modeOn ? '✓' : '✕'} 🧭 โหมดเทรนด์</button>`);
     guardsEl.querySelector('.trendmode-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ trendMode: latestTradingState?.trendModeEnabled !== true });
       if (st) renderTradingStudio(st);

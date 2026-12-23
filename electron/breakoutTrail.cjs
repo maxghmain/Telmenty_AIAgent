@@ -1,5 +1,5 @@
 /**
- * กฎแท่ง 5 นาที (ใช้กับทุกคู่เงิน 21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง): ทะลุไส้แท่งก่อนหน้า กลับฝั่งเมื่อทะลุอีกด้าน ปิดเมื่อกำไรย่อจากยอด 50%
+ * กฎแท่ง 5 นาที (ใช้กับทุกคู่เงิน 21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง): ทะลุไส้แท่งก่อนหน้า กลับฝั่งเมื่อทะลุอีกด้าน ปิดเมื่อกำไรย่อจากยอด 30%
  * (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
  * ขาดทุนสะสมไว้ ทยอยกู้คืนด้วยกำไรทีละไม้ เมื่อคืนครบและมีกำไรจึงพักรอราคาถึงแนวรับ (Buy) หรือแนวต้าน (Sell) ก่อนใช้กฎ 5 นาทีต่อ
  * เทรดจริงและ Backtest ใช้ฟังก์ชันชุดนี้ร่วมกัน
@@ -12,9 +12,10 @@ const BREAKOUT_CONFIG = {
   barMs: 300_000,
   atrBars: 14,
   bufferAtr: 0.1, // ต้องพ้นไส้แท่งก่อนหน้าเท่านี้
-  bearsPeriod: 13, // Bears Power M1 = Low แท่ง M1 ที่ปิดล่าสุด − EMA13 ของราคาปิด (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-  // ตัดกำไรเมื่อย่อ 50% ใช้ทันทีที่มีกำไรเกินค่า spread ไม่รอระยะจับยอด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิม 30% และรอ 500/1 ATR)
-  retrace: 0.5,
+  startMove: 500, // BTC: ราคาวิ่งเข้าทางเท่านี้จึงเริ่มจับยอด (0.01 lot = 5 USD) (20 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  startAtr: 1.0, // คู่อื่น: เริ่มจับยอดเมื่อวิ่งเข้าทาง 1 เท่าของแท่ง 5 นาที (22 ธ.ค. 2026)
+  // กลับมาตัดกำไรแบบเดิม: ย่อ 30% หลังถึงเกณฑ์จับยอด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง ยกเลิกแบบย่อ 50% ทันที ปิดไม้ไวเกินไป)
+  retrace: 0.3,
   sideBars: 12, // ตลาดแคบ: ดูแท่ง 5 นาทีที่ปิดแล้ว 12 แท่ง
   sideEfficiency: 0.3, // ระยะสุทธิ / ระยะที่วิ่งรวม ต่ำกว่านี้คือกราฟไม่ไปไหน
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
@@ -47,14 +48,18 @@ function nextReverseLevel(side, current, levels) {
 
 const isReverseHit = (side, price, level) => (side === 'BUY' ? price <= level : price >= level);
 
-/** เคยมีกำไรเกินค่า spread (minPeak) แล้วย่อลง 50% จากยอด */
-function isPeakExit(peakMove, move, minPeak = 0, config = BREAKOUT_CONFIG) {
-  return peakMove > minPeak && move <= (1 - config.retrace) * peakMove;
+/** ระยะวิ่งเข้าทางที่ต้องถึงก่อนเริ่มจับยอด: BTC คงที่ คู่อื่นตามความผันผวนของแท่ง 5 นาที */
+function startMoveFor(marketId, atr, config = BREAKOUT_CONFIG) {
+  return String(marketId).toUpperCase() === 'BTCUSD' ? config.startMove : config.startAtr * atr;
+}
+
+/** ระยะกำไร (ราคา) เคยถึงเกณฑ์แล้วย่อลง 30% จากยอด */
+function isPeakExit(peakMove, move, startMove = BREAKOUT_CONFIG.startMove, config = BREAKOUT_CONFIG) {
+  return peakMove >= startMove && move <= (1 - config.retrace) * peakMove;
 }
 
 /**
- * ตลาดแคบ กราฟไม่ไปไหน: ใช้ตัดสินว่าจะย้าย SL ที่โบรกเกอร์ตามกำไรเพื่อเก็บสั้นหรือไม่
- * ตลาดมีเทรนด์ใช้ SL กันเหนียวเดิม (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+ * ตลาดแคบ กราฟไม่ไปไหน: ใช้กับโหมดเทรนด์และข้อความบนหน้าเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  */
 function isSideways(closedM5, config = BREAKOUT_CONFIG) {
   if (!Array.isArray(closedM5) || closedM5.length <= config.sideBars) return false;
@@ -79,7 +84,7 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
  * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
  */
-function botThinking({ price, digits, levels, sideways, trendDir, trendMode, bears, wedge, trend, pos, sr, waiting, debt, spread = 0, hold, inverse }) {
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse }) {
   const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
   const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
   const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
@@ -88,19 +93,15 @@ function botThinking({ price, digits, levels, sideways, trendDir, trendMode, bea
     const dir = pos.side === 'BUY' ? 1 : -1;
     const entry = Number(pos.entryPrice);
     const peak = Number(pos.peakMove || 0);
-    const minPeak = trendMode && trendDir ? Math.max(spread, levels.atr) : spread;
-    out.push(peak > minPeak
+    out.push(peak >= startMove
       ? `เก็บกำไร: สูงสุด ${show(peak)} ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * peak * (1 - BREAKOUT_CONFIG.retrace))}`
-      : `เก็บกำไร: รอกำไรเกิน ${show(minPeak)} ก่อนเริ่มจับยอด`);
-    out.push(pos.m5Against
-      ? `ฝั่งผิดทาง: มีแท่ง 5 นาทีกินสวนแล้ว ปิดเมื่อ Bears หันสวน หรือราคาถึง ${show(pos.reverseLevel)}`
-      : `ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)} และ Bears หันสวน`);
+      : `เก็บกำไร: รอกำไรวิ่งถึง ${show(startMove)} ก่อนเริ่มจับยอด`);
+    out.push(`ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)}`);
   } else if (waiting) {
     out.push(`รอ: Buy ที่แนวรับ ${show(sr?.buyAt)} (ราคา ${show(price)}) หรือ Sell ที่แนวต้าน ${show(sr?.sellAt)}`);
   } else {
     out.push(`รอ: Buy เมื่อทะลุ ${show(levels.buyAbove)} (อีก ${show(Math.max(0, levels.buyAbove - price))}) หรือ Sell เมื่อหลุด ${show(levels.sellBelow)} (อีก ${show(Math.max(0, price - levels.sellBelow))})`);
   }
-  if (bears !== null && bears !== undefined) out.push(`Bears ${Number(bears).toFixed(digits + 1)}: ตอนนี้เข้าได้ฝั่ง ${bears > 0 ? 'BUY' : (bears < 0 ? 'SELL' : '-')}`);
   if (wedge) out.push(wedge.type === 'RISING' ? 'เส้นลิ่มขาขึ้น: รอ Sell ตอนหลุดเส้นล่าง' : 'เส้นลิ่มขาลง: รอ Buy ตอนทะลุเส้นบน');
   if (trend && (trend.sellOnly || trend.waitLower)) out.push('เส้นแนวโน้ม: งด Buy จนกว่าจะหลุดเงื่อนไข');
   if (hold) out.push('พักหลังปิดเก็บกำไร: รอแท่งใหม่และสัญญาณรอบใหม่');
@@ -108,7 +109,7 @@ function botThinking({ price, digits, levels, sideways, trendDir, trendMode, bea
   return out;
 }
 
-/** ปิดเก็บกำไรตอนย่อ 50% แล้วหยุดดูท่าทีก่อน ไม่ออกไม้ต่อทันที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28] */
+/** ปิดเก็บกำไรตอนย่อ 30% แล้วหยุดดูท่าทีก่อน ไม่ออกไม้ต่อทันที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28] */
 function startPeakHold(state, barTime) {
   state.hold = { barTime, armed: false };
 }
@@ -177,51 +178,6 @@ function waitLevels(bars) {
   };
 }
 
-/**
- * Bears Power M1 (Elder-Ray 13) จากแท่ง M1 ที่ปิดแล้ว = Low แท่งล่าสุด − EMA13 ของราคาปิด คืน null ถ้าข้อมูลยังไม่พอ
- * ใช้เป็นตัวคุมฝั่งของกฎ 5 นาที: Sell ต้องติดลบ (< 0) / Buy ต้องเป็นบวก (> 0) (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
- * ใช้แค่ 60 แท่งท้าย (EMA13 ลู่เข้าแล้ว) เพื่อให้ Live กับ Backtest ได้ค่าเดียวกัน
- */
-function m1Bears(closedM1, period = BREAKOUT_CONFIG.bearsPeriod) {
-  if (!Array.isArray(closedM1) || closedM1.length < period + 2) return null;
-  const win = closedM1.slice(-60);
-  const k = 2 / (period + 1);
-  let ema = Number(win[0].close);
-  for (let i = 1; i < win.length; i += 1) ema = Number(win[i].close) * k + ema * (1 - k);
-  const bears = Number(win[win.length - 1].low) - ema;
-  return Number.isFinite(bears) ? bears : null;
-}
-
-/** Bears เห็นด้วยกับฝั่งไหม: Sell ต้อง < 0, Buy ต้อง > 0 (ไม่มีข้อมูล = ไม่กั้น) */
-function bearsAllows(side, bears) {
-  if (bears === null || bears === undefined) return true;
-  return side === 'SELL' ? bears < 0 : bears > 0;
-}
-
-/** Bears พลิกสวนไม้ที่ถืออยู่แล้ว: ถือ Sell แต่ Bears > 0 หรือถือ Buy แต่ Bears < 0 → กลับฝั่ง */
-function bearsFlip(side, bears) {
-  if (bears === null || bears === undefined) return false;
-  return side === 'SELL' ? bears > 0 : bears < 0;
-}
-
-const isGreen = (b) => Number(b.close) > Number(b.open);
-const isRed = (b) => Number(b.close) < Number(b.open);
-
-/**
- * แท่ง M5 ที่ปิดหลังเปิดไม้เกิดแท่งกินสวนทางไหม: ถือ Sell → เขียวกินแดง / ถือ Buy → แดงกินเขียว (เนื้อแท่งคลุมเนื้อแท่งก่อนหน้า)
- * ใช้ปลดล็อกการถือไม้ตาม Bears: พอเกิดแท่งกินสวนทาง กลับไปใช้จุดกลับฝั่งปกติ
- */
-function m5EngulfAgainst(side, closedM5, sinceMs, config = BREAKOUT_CONFIG) {
-  const n = Array.isArray(closedM5) ? closedM5.length : 0;
-  if (n < 2) return false;
-  const last = closedM5[n - 1];
-  const prev = closedM5[n - 2];
-  if (!(Number(last.openTime) + config.barMs > Number(sinceMs || 0))) return false;
-  if (side === 'SELL') return isRed(prev) && isGreen(last) && Number(last.open) <= Number(prev.close) && Number(last.close) >= Number(prev.open);
-  return isGreen(prev) && isRed(last) && Number(last.open) >= Number(prev.close) && Number(last.close) <= Number(prev.open);
-}
-
-/** ใช้แท่ง M5 ที่ปิดแล้ว 48 แท่ง (4 ชั่วโมง) ยอด/ก้นสวิงต้องสูง/ต่ำกว่าข้างละ 2 แท่ง และปลายลิ่มต้องแคบลงอย่างน้อย 20% */
 const WEDGE_CONFIG = { bars: 48, swing: 2, points: 3, narrow: 0.8 };
 
 /** เส้นตรงที่พาดผ่านจุดสวิงได้พอดีที่สุด (least squares) points = [[ลำดับแท่ง, ราคา]] */
@@ -322,14 +278,12 @@ function levelEntryReverse(side, price, levels) {
 }
 
 /** SL/TP กันเหนียว: SL เลื่อนเข้าหากำไรเท่านั้น TP เลื่อนหนีราคาเท่านั้น */
-function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2, minDist = 0, lock = 0 }, config = BREAKOUT_CONFIG) {
+function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2, minDist = 0 }, config = BREAKOUT_CONFIG) {
   const dir = side === 'BUY' ? 1 : -1;
   const round = (v) => Number(v.toFixed(digits));
   // โบรกเกอร์ไม่รับ SL/TP ที่ใกล้ราคากว่าระยะขั้นต่ำ (คู่ Forex แท่ง 5 นาทีแคบ)
   const farSl = (price - reverseLevel) * dir + config.stopAtr * atr;
-  let wantSl = round(price - dir * Math.max(farSl, minDist));
-  // ตลาดแคบ: ดัน SL ขึ้นมาล็อกกำไร (lock) โดยไม่ใกล้ราคากว่าระยะขั้นต่ำของโบรกเกอร์
-  if (lock > 0 && (lock - wantSl) * dir > 0) wantSl = round(dir > 0 ? Math.min(lock, price - minDist) : Math.max(lock, price + minDist));
+  const wantSl = round(price - dir * Math.max(farSl, minDist));
   const nextSl = !(sl > 0) || (wantSl - sl) * dir > config.moveAtr * atr ? wantSl : sl;
   const nextTp = !(tp > 0) || (tp - price) * dir < config.pushAtr * atr ? round(price + dir * Math.max(config.targetAtr * atr, minDist)) : tp;
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
@@ -393,4 +347,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
