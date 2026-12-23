@@ -20,6 +20,7 @@ import { createIcon2D } from './services/icons2d.js';
 import { formatToolActivity, formatDetailedActivityEvent } from './services/activityFormatter.js';
 import { TRADING_PRESETS, sanitizeMarketSymbol } from './services/tradingAnalyst.js';
 import { renderCandlestickChart } from './services/tradingChart.js';
+import { trendLines } from './services/trendLines.js';
 import {
   sliceVisibleChatMessages,
   capDiffLines,
@@ -2323,6 +2324,8 @@ function wireEvents() {
 
 let latestTradingState = null;
 let selectedChartMarketId = 'XAUUSD';
+// กรอบเวลาที่ดูบนกราฟ (M1 คือกรอบที่บอทใช้ตีเส้นแนวโน้ม) (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+let selectedChartTimeframe = 'M1';
 let tradingRenderRaf = null;
 let pendingTradingState = null;
 let lastTradingRenderSig = '';
@@ -2452,8 +2455,10 @@ function renderTradingChartNow(state) {
   if (!canvas || !state) return;
   const m = state.latestAnalyses?.[selectedChartMarketId];
   const feedLabel = m?.feedSource === 'MT5_REALTIME' ? 'MT5 REALTIME' : 'YAHOO';
+  const frameCandles = (selectedChartTimeframe === 'M1' ? m?.recentCandles : m?.chartFrames?.[selectedChartTimeframe]) || [];
   renderCandlestickChart(canvas, {
-    candles: m?.recentCandles || [],
+    candles: frameCandles,
+    trend: trendLines(frameCandles.slice(0, -1)),
     price: m?.price,
     stopLoss: m?.stopLoss,
     takeProfit: m?.takeProfit,
@@ -2469,7 +2474,7 @@ function renderTradingChartNow(state) {
       .filter((p) => p.marketId === selectedChartMarketId)
       .map((p) => ({ side: p.side, entry: Number(p.entryPrice), sl: Number(p.stopLoss), tp: Number(p.takeProfit) })),
     decimals: selectedChartMarketId === 'USDJPY' || selectedChartMarketId === 'SOLUSD' ? 3 : (selectedChartMarketId === 'EURUSD' || selectedChartMarketId === 'GBPUSD' || selectedChartMarketId === 'AUDUSD' ? 5 : 2),
-    title: `${m?.name || selectedChartMarketId} • M1 (${feedLabel})`
+    title: `${m?.name || selectedChartMarketId} • ${selectedChartTimeframe} (${feedLabel})`
   });
 }
 
@@ -2733,6 +2738,13 @@ function renderTradingMonitor(state) {
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs wedge-btn ${wedgeOn ? 'active' : ''}" data-tip="เจอทรงลิ่ม รอราคาหลุดเส้นเทรนก่อนเข้าไม้ (ใช้คู่กับกฎ 5 นาที) • Wedge: wait for the trendline break (5-minute rule)" style="opacity:${wedgeOn ? '1' : '0.45'};">${wedgeOn ? '✓' : '✕'} 📐 รอหลุดเส้น</button>`);
     guardsEl.querySelector('.wedge-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ wedgeWait: latestTradingState?.wedgeWaitEnabled !== true });
+      if (st) renderTradingMonitor(st);
+    };
+    // กฎเส้นแนวโน้มยอดต่อยอดจาก M1 (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const trendOn = state.trendLineEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trend-btn ${trendOn ? 'active' : ''}" data-tip="ทอง (กฎ 5 นาที): แตะเส้นยอดที่ต่ำลง หรือแตะเส้นบนในขาขึ้น จะงด Buy • Gold: no Buy after touching the trendline" style="opacity:${trendOn ? '1' : '0.45'};">${trendOn ? '✓' : '✕'} 📈 เส้นแนวโน้ม</button>`);
+    guardsEl.querySelector('.trend-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ trendLine: latestTradingState?.trendLineEnabled !== true });
       if (st) renderTradingMonitor(st);
     };
     // สวิตช์ไม้สวนที่ SL (19 ธ.ค. 2026 ผู้ใช้สั่ง) ค่าเริ่มต้นปิด
@@ -3364,6 +3376,13 @@ async function init() {
       document.querySelectorAll('.chart-sym-btn').forEach((b) => b.classList.toggle('active', b === btn));
       if (latestTradingState) renderTradingChartNow(latestTradingState);
     };
+  });
+  document.querySelectorAll('.chart-tf-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectedChartTimeframe = btn.dataset.tf || 'M1';
+      document.querySelectorAll('.chart-tf-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      if (latestTradingState) renderTradingChartNow(latestTradingState);
+    });
   });
   if ($('btn-trading-vision-scan')) {
     $('btn-trading-vision-scan').onclick = async () => {

@@ -135,12 +135,19 @@ test('live cycle: recovers the loss step by step, then waits for support', async
   assert.ok(won > 0);
   assert.deepEqual([state().net, state().wait], [Number((won - 100000).toFixed(2)), false]);
   delete state().BUY;
+  // ปิดเก็บกำไรแล้วหยุดดูก่อน: เบรกเดิมยังไม่เปิดไม้ ต้องขึ้นแท่งใหม่ ราคากลับเข้ากรอบ แล้วเบรกอีกรอบ (23 ธ.ค. 2026)
+  await run(100800);
+  assert.equal(mine().length, 0, 'no new order right after a pullback close');
+  state().hold.barTime -= 300_000;
+  const range = engine.ledger.latestAnalyses.BTCUSD.chartLines;
+  await run((range.supports[0] + range.resistances[0]) / 2);
   await run(100800);
   state().net = -0.01;
   await run(102000);
   await run(101500);
   assert.equal(mine().length, 0);
   assert.deepEqual([state().net, state().wait], [0, true]);
+  state().hold.barTime -= 300_000;
   await run(100800);
   assert.equal(mine().length, 0, 'a break alone no longer opens');
   await run(engine.ledger.latestAnalyses.BTCUSD.chartLines.supports[0]);
@@ -328,4 +335,31 @@ test('แนวใกล้สุดแคบเกินไป: ขยับอ
   assert.ok(levels, 'ต้องมีแนว');
   const atr = bars.slice(-15, -1).reduce((sum, b) => sum + b.high - b.low, 0) / 14;
   assert.ok(levels.resistance - levels.support > 1.2 * atr);
+});
+
+test('falling peaks touched: no buy, sell stays allowed; chart copy agrees with the bot', async () => {
+  const { trendState, trendAllows } = require('../electron/breakoutTrail.cjs');
+  const { trendLines } = await import('../src/services/trendLines.js');
+  // ยอดต่ำลง 2 ยอด แล้วเด้งกลับมาแตะเส้น
+  const highs = [100, 101, 110, 101, 100, 99, 100, 106, 100, 99, 98, 99, 100, 101.9];
+  const bars = highs.map((h, i) => ({ openTime: new Date(Date.UTC(2026, 11, 22, 3, i)).toISOString(), open: h - 1, high: h, low: h - 2 - (i % 5 === 4 ? 2 : 0), close: i === highs.length - 1 ? 100 : h - 1 }));
+  const bot = trendState(bars);
+  assert.equal(bot.sellOnly, true);
+  assert.equal(trendAllows('BUY', bot), false);
+  assert.equal(trendAllows('SELL', bot), true);
+  assert.equal(trendAllows('BUY', null), true);
+  const chart = trendLines(bars);
+  assert.deepEqual([chart.upper, chart.lower, chart.sellOnly, chart.waitLower], [bot.upper, bot.lower, bot.sellOnly, bot.waitLower]);
+});
+
+// ปิดตอนย่อ 30% แล้วหยุดดูก่อน (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+test('หลังปิดเก็บกำไร: ไม่เข้าในแท่งเดิม และไม่เข้าจนกว่าราคาออกจากเงื่อนไขแล้วกลับมาเข้าใหม่', async () => {
+  const { startPeakHold, peakHoldAllows } = (await import('node:module')).createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+  const state = {};
+  assert.equal(peakHoldAllows(state, 'BUY', 100), true);
+  startPeakHold(state, 100);
+  assert.equal(peakHoldAllows(state, null, 100), false);
+  assert.equal(peakHoldAllows(state, 'BUY', 400), false);
+  assert.equal(peakHoldAllows(state, null, 400), true);
+  assert.equal(peakHoldAllows(state, 'BUY', 400), true);
 });

@@ -178,7 +178,7 @@ export function renderCandlestickChart(canvas, opts = {}) {
   ctx.stroke();
 
   // เส้นเทรนทรงลิ่มที่บอทใช้รอหลุด (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ลากตามเวลาของแท่ง M1 ที่โชว์อยู่
-  if (opts.wedge) {
+  if (opts.wedge || opts.trend) {
     const timeOf = (c) => {
       const t = c.openTime ?? c.time;
       const n = typeof t === 'number' ? t : Date.parse(t);
@@ -206,8 +206,13 @@ export function renderCandlestickChart(canvas, opts = {}) {
     ctx.clip();
     ctx.strokeStyle = '#f43f5e';
     ctx.lineWidth = 2;
-    drawTrend(opts.wedge.upper);
-    drawTrend(opts.wedge.lower);
+    drawTrend(opts.wedge?.upper);
+    drawTrend(opts.wedge?.lower);
+    // เส้นยอดต่อยอด/ก้นต่อก้น สีเหลืองอำพัน (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.5;
+    drawTrend(opts.trend?.upperPoints);
+    drawTrend(opts.trend?.lowerPoints);
     ctx.restore();
   }
 

@@ -646,7 +646,11 @@
                 <button type="button" class="icon-btn btn-xs chart-sym-btn" data-sym="ETHUSD" data-tip="แสดงกราฟ ETH/USD">ETH/USD</button>
                 <button type="button" class="icon-btn btn-xs chart-sym-btn" data-sym="SOLUSD" data-tip="แสดงกราฟ SOL/USD">SOL/USD</button>
               </div>
-              <span class="muted" style="font-size:11px;">Local Canvas + Chromium Vision</span>
+              <div style="display:flex; gap:4px;">
+                <button type="button" class="icon-btn btn-xs chart-tf-btn active" data-tf="M1" data-tip="กราฟ 1 นาที (กรอบที่บอทตีเส้นแนวโน้ม) • 1-minute chart">M1</button>
+                <button type="button" class="icon-btn btn-xs chart-tf-btn" data-tf="M5" data-tip="กราฟ 5 นาที • 5-minute chart">M5</button>
+                <button type="button" class="icon-btn btn-xs chart-tf-btn" data-tf="M15" data-tip="กราฟ 15 นาที • 15-minute chart">M15</button>
+              </div>
             </div>
             <canvas id="trading-chart-canvas" width="760" height="320" class="trading-chart-canvas"></canvas>
           </div>

@@ -21,8 +21,9 @@ const path = require('node:path');
 const nodeCrypto = require('node:crypto');
 const { createSignalCopier, relayPositions, remoteMasterSnapshot, RELAY_FRESH_MS } = require('./signalCopier.cjs');
 
-const SYNC_MS = 3000;
-const SNAPSHOT_MS = 5000;
+// หน้าเว็บต้องสดขึ้น: อ่าน MT5 และส่งขึ้นเว็บทุก 2 วินาที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+const SYNC_MS = 2000;
+const SNAPSHOT_MS = 2000;
 const MB = 1024 * 1024;
 /** RAM ที่กันไว้ให้ Windows และ RAM ที่คิดต่อ User 1 คน — วัดบนเครื่อง Server จริง: MT5 ~51 MB + Python ~21 MB แล้วเผื่อกราฟ/ประวัติราคา (17 ธ.ค. 2026 ลดจาก 1536/350) */
 const RESERVE_MB = 768;
@@ -38,7 +39,7 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine'];
 
 function normalizeMaxLot(value) {
   const n = Number(value);
@@ -104,15 +105,23 @@ function buildDashboard(st = {}) {
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const text = (v, max) => String(v || '').slice(0, max);
   const charts = {};
+  // แท่ง M5/M15 ให้หน้าเว็บเลือกกรอบเวลา (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) จำกัดจำนวนแท่งกันข้อมูลใหญ่เกิน
+  const charts5 = {};
+  const charts15 = {};
+  const toRows = (list, count) => (Array.isArray(list) ? list : []).slice(-count).map((c) => {
+    const t = num(c.openTime ? (typeof c.openTime === 'number' ? c.openTime : Date.parse(c.openTime)) : (c.time ?? c.t));
+    return [Math.round(t > 1e12 ? t / 1000 : t), num(c.open), num(c.high), num(c.low), num(c.close)];
+  }).filter((r) => r[2] > 0 && r[3] > 0);
   const pairs = [];
   // คู่ที่ถูกปิด (บล็อก) ที่หน้าเว็บ ห้ามส่งไปโชว์เป็นแท็บ/การ์ดอีก (22 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง: ปิดแล้วยังขึ้น)
   for (const id of shownMarkets(st)) {
     const a = st.latestAnalyses?.[id] || {};
-    const rows = (Array.isArray(a.recentCandles) ? a.recentCandles : []).slice(-90).map((c) => {
-      const t = num(c.openTime ? Date.parse(c.openTime) : (c.time ?? c.t));
-      return [Math.round(t > 1e12 ? t / 1000 : t), num(c.open), num(c.high), num(c.low), num(c.close)];
-    }).filter((r) => r[2] > 0 && r[3] > 0);
+    const rows = toRows(a.recentCandles, 90);
     if (rows.length) charts[id] = rows;
+    const m5 = toRows(a.chartFrames?.M5, 60);
+    const m15 = toRows(a.chartFrames?.M15, 96);
+    if (m5.length) charts5[id] = m5;
+    if (m15.length) charts15[id] = m15;
     const reasons = Array.isArray(a.reasons) ? a.reasons.filter((r) => typeof r === 'string') : [];
     // เส้นแนวรับ/แนวต้าน/จุดรอยิง/แผน SL-TP ให้กราฟบนเว็บวาดทับ (18 ธ.ค. 2026 ผู้ใช้สั่ง)
     const cl = a.chartLines || {};
@@ -136,6 +145,8 @@ function buildDashboard(st = {}) {
   const cal = st.economicCalendar || {};
   const out = {
     charts,
+    charts5,
+    charts15,
     pairs,
     news: {
       locked: Boolean(cal.locked),
@@ -149,7 +160,11 @@ function buildDashboard(st = {}) {
     })),
     stats: { wins: num(st.wins), losses: num(st.losses), winRate: num(st.winRate), pnl: num(st.totalPnlUsd) }
   };
-  if (JSON.stringify(out).length > 45_000) out.charts = {};
+  // ข้อมูลใหญ่เกิน ทิ้งกรอบเวลาเสริมก่อน แล้วค่อยกราฟ M1 (เพดานฝั่งเว็บ MAX_SNAPSHOT_CHARS = 200,000)
+  for (const key of ['charts15', 'charts5', 'charts']) {
+    if (JSON.stringify(out).length <= 150_000) break;
+    out[key] = {};
+  }
   return out;
 }
 

@@ -56,6 +56,23 @@ function isPeakExit(peakMove, move, startMove = BREAKOUT_CONFIG.startMove, confi
   return peakMove >= startMove && move <= (1 - config.retrace) * peakMove;
 }
 
+/** ปิดเก็บกำไรตอนย่อ 30% แล้วหยุดดูท่าทีก่อน ไม่ออกไม้ต่อทันที (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28] */
+function startPeakHold(state, barTime) {
+  state.hold = { barTime, armed: false };
+}
+
+/**
+ * พ้นช่วงหยุดดูหรือยัง: ต้องขึ้นแท่ง 5 นาทีใหม่ และเห็นราคาอยู่นอกเงื่อนไขเข้าก่อนหนึ่งครั้ง (side ว่าง)
+ * แล้วจึงนับการเข้าสูตรรอบใหม่ ใช้ร่วมกันทั้งเทรดจริงและ Backtest
+ */
+function peakHoldAllows(state, side, barTime) {
+  const hold = state.hold;
+  if (!hold) return true;
+  if (!(barTime > hold.barTime)) return false;
+  if (!side) hold.armed = true;
+  return hold.armed;
+}
+
 /** รวมผลไม้ที่ปิดเข้ารอบ: net <= 0 คือขาดทุนที่ยังต้องกู้ เมื่อรอบเป็นบวกให้ล้างยอดและพักรอแนว */
 function settleCycle(state, pnl) {
   const net = Number((Number(state.net || 0) + Number(pnl || 0)).toFixed(2));
@@ -257,4 +274,61 @@ function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits 
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
 }
 
-module.exports = { WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+/**
+ * เส้นแนวโน้มยอดต่อยอด/ก้นต่อก้น จากแท่ง M1 ที่ปิดแล้ว (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+ * เส้นบนลากผ่านยอดสวิง 2 จุดล่าสุด เส้นล่างผ่านก้นสวิง 2 จุดล่าสุด
+ * ยอดต่ำลง + ราคาแตะเส้นบน → ห้าม Buy (เหลือ Sell) จนกว่าจะปิดทะลุเส้นขึ้นไปหรือยอดเลิกต่ำลง
+ * ขาขึ้น (ยอดและก้นยกขึ้น) + ราคาแตะเส้นบน → ห้าม Buy จนกว่าราคาจะลงมาแตะเส้นล่าง
+ * สูตรเดียวกับ src/services/trendLines.js และ app/utils/trendLines.ts ของเว็บ แก้ที่ใดต้องแก้ให้ครบ
+ */
+const TREND_CONFIG = { markets: ['XAUUSD'], window: 48, swing: 2, replay: 60, tol: 0.2, atrBars: 14 };
+
+function trendState(closed, config = TREND_CONFIG) {
+  if (!Array.isArray(closed) || closed.length < 2 * config.swing + 4) return null;
+  const rows = closed.slice(-(config.window + config.replay)).map((b) => [Date.parse(b.openTime || '') || Number(b.openTime || b.time), Number(b.high), Number(b.low), Number(b.close)]);
+  let sellOnly = false;
+  let waitLower = false;
+  let lines = null;
+  // เล่นซ้ำแท่งล่าสุดทีละแท่ง ผลจึงขึ้นกับแท่งที่ปิดแล้วเท่านั้น (Live กับ Backtest ได้ค่าเดียวกัน)
+  for (let j = Math.max(2 * config.swing + 3, rows.length - config.replay); j < rows.length; j += 1) {
+    const win = rows.slice(Math.max(0, j - config.window + 1), j + 1);
+    const pivots = (col, best) => {
+      const out = [];
+      for (let i = config.swing; i < win.length - config.swing; i += 1) {
+        if (win[i][col] === best(...win.slice(i - config.swing, i + config.swing + 1).map((r) => r[col]))) out.push([i, win[i][col]]);
+      }
+      return out.slice(-2);
+    };
+    const hi = pivots(1, Math.max);
+    const lo = pivots(2, Math.min);
+    if (hi.length < 2 || lo.length < 2) continue;
+    const tail = win.slice(-config.atrBars);
+    const atr = tail.reduce((s, r) => s + (r[1] - r[2]), 0) / tail.length;
+    const at = (p) => p[1][1] + ((p[1][1] - p[0][1]) / (p[1][0] - p[0][0])) * (win.length - p[1][0]);
+    const upper = at(hi);
+    const lower = at(lo);
+    const falling = hi[1][1] < hi[0][1];
+    const rising = hi[1][1] > hi[0][1] && lo[1][1] > lo[0][1];
+    const tol = config.tol * atr;
+    const [, high, low, close] = rows[j];
+    if (falling && high >= upper - tol && close <= upper + tol) sellOnly = true;
+    if (!falling || close > upper + tol) sellOnly = false;
+    if (rising && high >= upper - tol) waitLower = true;
+    if (!rising || low <= lower + tol) waitLower = false;
+    const endTime = win[win.length - 1][0] + 60_000;
+    lines = {
+      upper,
+      lower,
+      upperPoints: [[win[hi[0][0]][0], hi[0][1]], [endTime, upper]],
+      lowerPoints: [[win[lo[0][0]][0], lo[0][1]], [endTime, lower]]
+    };
+  }
+  return lines ? { ...lines, sellOnly, waitLower } : null;
+}
+
+/** กฎเส้นแนวโน้มกั้นเฉพาะ Buy */
+function trendAllows(side, trend) {
+  return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
+}
+
+module.exports = { startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, m1Bears, bearsAllows, bearsFlip, m5EngulfAgainst, startMoveFor, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
