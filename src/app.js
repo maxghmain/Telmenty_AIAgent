@@ -2750,7 +2750,7 @@ function renderTradingMonitor(state) {
 
     // กันหน้าทุนแล้วเลื่อน SL ตามกำไร ใช้แทนการย่อ 30% (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const trailOn = state.slTrailEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sltrail-btn ${trailOn ? 'active' : ''}" data-tip="กำไรถึง 1 แท่ง M5 กันหน้าทุน แล้วเลื่อน SL ตามห่าง 2 แท่ง (แทนย่อ 30%) • Break-even and trailing stop" style="opacity:${trailOn ? '1' : '0.45'};">${trailOn ? '✓' : '✕'} 🔒 เลื่อน SL</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sltrail-btn ${trailOn ? 'active' : ''}" data-tip="กำไรถึง 2 แท่ง M5 กันหน้าทุน แล้วเลื่อน SL ตามห่าง 2 แท่ง (แทนย่อ 30%) • Break-even and trailing stop" style="opacity:${trailOn ? '1' : '0.45'};">${trailOn ? '✓' : '✕'} 🔒 เลื่อน SL</button>`);
     guardsEl.querySelector('.sltrail-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ slTrail: latestTradingState?.slTrailEnabled !== true });
       if (st) renderTradingStudio(st);
@@ -2766,7 +2766,7 @@ function renderTradingMonitor(state) {
 
     // กรองแรง Bear (ทองกับ BTC): เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const bearOn = state.bearSellEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="ทอง -1.4 / BTC -50 ปิด Buy และเปิด Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="ทอง -1.4 / BTC -50 ไม้ Buy เปลี่ยนเป็น Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);
     guardsEl.querySelector('.bearsell-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ bearSell: latestTradingState?.bearSellEnabled !== true });
       if (st) renderTradingStudio(st);

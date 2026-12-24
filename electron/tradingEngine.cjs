@@ -6641,7 +6641,6 @@ class AutoTradingEngine {
     // ระยะ SL/TP ขั้นต่ำของโบรกเกอร์ (stops level + spread) กันคำสั่งถูกปฏิเสธ
     const minDist = Math.max(0, Number(brokerCap?.minStopDist || 0)) + Math.max(0, Number(brokerCap?.spread || 0));
     let reverseTo = null;
-    let bearFlip = false;
     let closedNow = false;
     const kept = [];
     for (const pos of (this.ledger.openPositions || [])) {
@@ -6679,10 +6678,8 @@ class AutoTradingEngine {
       const trailOn = this.ledger.slTrailEnabled === true;
       const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
       const peakExit = trailOn ? floor !== null && move <= floor : isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
-      // แรง Bear ถึงค่า: ไม่ถือ Buy ต่อ ปิดแล้วเปิด Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
-      const bearExit = !peakExit && BREAKOUT_CONFIG.bearsExit && pos.side === 'BUY' && !bearSellAllows(pos.side, bears, marketId);
-      const reverse = !peakExit && !bearExit && isReverseHit(pos.side, price, pos.reverseLevel);
-      if (peakExit || reverse || bearExit) {
+      const reverse = !peakExit && isReverseHit(pos.side, price, pos.reverseLevel);
+      if (peakExit || reverse) {
         let ok = true;
         if (isMt5 && pos.mt5Ticket) {
           const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -6692,18 +6689,15 @@ class AutoTradingEngine {
         const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
         // ปิดเก็บกำไรแล้วหยุดดูท่าที รอเข้าสูตรรอบใหม่
         if (peakExit) startPeakHold(state, levels.barTime);
-        this.closePositionRecord(pos, fill.exitPx, peakExit ? (trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE') : (bearExit ? 'BREAKOUT_BEARS_EXIT' : 'BREAKOUT_REVERSE'), { exactPnlUsd: fill.exactPnl });
+        this.closePositionRecord(pos, fill.exitPx, peakExit ? (trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE') : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
         this.pushActivity('BREAKOUT_CLOSE', marketId, peakExit
           ? `ปิดเก็บกำไร ${pos.side}: ราคาวิ่งเข้าทางสุด ${pos.peakMove.toFixed(spec.decimals)} ย่อเหลือ ${move.toFixed(spec.decimals)}`
-          : (bearExit
-            ? `ปิด ${pos.side}: แรง Bear ${bears.toFixed(2)} กลับเป็น Sell`
-            : `ปิด ${pos.side} กลับฝั่ง: ราคา ${price} ทะลุ ${pos.reverseLevel.toFixed(spec.decimals)}`));
+          : `ปิด ${pos.side} กลับฝั่ง: ราคา ${price} ทะลุ ${pos.reverseLevel.toFixed(spec.decimals)}`);
         // กลับฝั่งแล้วรอบเป็นกำไร: ไม่เปิดฝั่งตรงข้าม พักรอแนว
         // โหมดเทรนด์: หลังรอบกำไรยังกลับฝั่งได้ถ้าฝั่งใหม่ตรงกับเทรนด์
         const nextSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
         // โหมดตรงข้าม: ปิดแล้วไม่กลับฝั่งต่อ รอสัญญาณใหม่
-        if (bearExit) bearFlip = true;
-        else if (reverse && !pos.inverted && this.ledger.inverseModeEnabled !== true && this.ledger.confirmCloseEnabled !== true && (!state.wait || nextSide === trendDir)) reverseTo = nextSide;
+        if (reverse && !pos.inverted && this.ledger.inverseModeEnabled !== true && this.ledger.confirmCloseEnabled !== true && (!state.wait || nextSide === trendDir)) reverseTo = nextSide;
         else closedNow = true;
         continue;
       }
@@ -6765,7 +6759,7 @@ class AutoTradingEngine {
 
     // คำบอกว่าบอทกำลังทำอะไร แสดงบนหน้าเทรดทั้งโปรแกรมและเว็บ ไม่มีผลต่อการตัดสินใจ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
     const say = (status) => { this.ledger.latestAnalyses[marketId].botStatus = status; };
-    const ENTRY_TEXT = { break: 'ราคาทะลุแท่ง 5 นาที', level: 'ราคาถึงแนวรับ/แนวต้าน', reverse: 'กลับฝั่งจากไม้ก่อน', bear: 'แรง Bear กลับเป็น Sell' };
+    const ENTRY_TEXT = { break: 'ราคาทะลุแท่ง 5 นาที', level: 'ราคาถึงแนวรับ/แนวต้าน', reverse: 'กลับฝั่งจากไม้ก่อน' };
     const mine = kept.find((p) => p.marketId === marketId);
     // ความคิดของบอทเป็นข้อๆ ให้หน้าเทรดทั้งโปรแกรมและเว็บ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
     this.ledger.latestAnalyses[marketId].botThinking = botThinking({
@@ -6787,9 +6781,7 @@ class AutoTradingEngine {
     const confirmOn = this.ledger.confirmCloseEnabled === true;
     const lastM1 = candles[candles.length - 2];
     const hit = confirmOn && !waitActive && lastM1 && parseCandleTimeMs(lastM1.openTime || lastM1.time) >= levels.barTime ? confirmEntry(lastM1, price, levels) : null;
-    if (bearFlip) {
-      side = 'SELL';
-    } else if (waitActive) {
+    if (waitActive) {
       side = sr?.buyAt && price <= sr.buyAt ? 'BUY' : (sr?.sellAt && price >= sr.sellAt ? 'SELL' : null);
     } else if (confirmOn) {
       side = hit?.signal || null;
@@ -6797,22 +6789,22 @@ class AutoTradingEngine {
       side = reverseTo || (price >= levels.buyAbove ? 'BUY' : (price <= levels.sellBelow ? 'SELL' : null));
     }
     // ช่วงหยุดดูหลังปิดเก็บกำไร: ยังไม่เปิดไม้
-    if (!bearFlip && !peakHoldAllows(state, side, levels.barTime)) return say('ปิดเก็บกำไรแล้ว หยุดดูก่อน รอสัญญาณรอบใหม่');
+    if (!peakHoldAllows(state, side, levels.barTime)) return say('ปิดเก็บกำไรแล้ว หยุดดูก่อน รอสัญญาณรอบใหม่');
     if (!side) {
       return say(waitActive
         ? `รอ Buy ใกล้แนวรับ ${show(sr?.buyAt)} หรือ Sell ใกล้แนวต้าน ${show(sr?.sellAt)}`
         : `รอราคาเบรก: Buy เหนือ ${show(levels.buyAbove)} / Sell ใต้ ${show(levels.sellBelow)}`);
     }
     // รอบกำไรแล้วแต่มีเทรนด์: เข้าได้เฉพาะฝั่งเดียวกับเทรนด์
-    if (!bearFlip && state.wait && trendDir && side !== trendDir) return say(`มีเทรนด์ ${trendDir} ไม่เข้า ${side} สวนเทรนด์`);
-    if (!bearFlip && !waitActive && !reverseTo && state[side] === levels.barTime) return say(`แท่งนี้เข้า ${side} ไปแล้ว รอแท่งใหม่`);
+    if (state.wait && trendDir && side !== trendDir) return say(`มีเทรนด์ ${trendDir} ไม่เข้า ${side} สวนเทรนด์`);
+    if (!waitActive && !reverseTo && state[side] === levels.barTime) return say(`แท่งนี้เข้า ${side} ไปแล้ว รอแท่งใหม่`);
     // ทรงลิ่มที่ยังไม่หลุดเส้น: รอ ไม่เปิดไม้
-    if (!bearFlip && this.ledger.wedgeWaitEnabled === true && !wedgeAllows(side, price, wedge)) return say(`ถึงจุด ${side} แล้วแต่ยังไม่เข้า: อยู่ในทรงลิ่ม รอหลุดเส้น${wedge.type === 'RISING' ? 'ล่างแล้วค่อย Sell' : 'บนแล้วค่อย Buy'}`);
+    if (this.ledger.wedgeWaitEnabled === true && !wedgeAllows(side, price, wedge)) return say(`ถึงจุด ${side} แล้วแต่ยังไม่เข้า: อยู่ในทรงลิ่ม รอหลุดเส้น${wedge.type === 'RISING' ? 'ล่างแล้วค่อย Sell' : 'บนแล้วค่อย Buy'}`);
     // แตะเส้นแนวโน้มแล้ว: งด Buy
     // โหมดตรงข้าม (สวิตช์ ค่าเริ่มต้นปิด): ตัวกรองตัดสินสัญญาณเดิม แล้วเปิดฝั่งตรงข้าม กฎเส้นแนวโน้มกั้นฝั่งที่เปิดจริง
     // (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     const signalSide = side;
-    const inverted = !bearFlip && (confirmOn ? Boolean(hit?.fade) : this.ledger.inverseModeEnabled === true);
+    const inverted = confirmOn ? Boolean(hit?.fade) : this.ledger.inverseModeEnabled === true;
     if (inverted) side = side === 'BUY' ? 'SELL' : 'BUY';
     // กรองแรง Bear (สวิตช์): Bear ยังแรง ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     const toSell = !bearSellAllows(side, bears, marketId);
@@ -6823,8 +6815,7 @@ class AutoTradingEngine {
     if (!this.tradableMarkets().includes(marketId)) return say('คู่นี้ยังเทรดไม่ได้ตอนนี้');
 
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
-    // ไม้ Sell ที่มาจาก Bear ให้จุดกลับฝั่งห่างราคาอย่างน้อย 1 แท่ง M5 เหมือนไม้เข้าจากแนว
-    const fromLevel = bearFlip || waitActive;
+    const fromLevel = waitActive;
     // ไม้ตรงข้าม: จุดกลับฝั่งต้องห่างราคาอย่างน้อย 1 แท่ง M5 เพราะแนวเบรกอยู่ติดราคาเข้า
     const reverseLevel = fromLevel || inverted ? levelEntryReverse(side, price, levels) : nextReverseLevel(side, 0, levels);
     let entryPrice = Number(price.toFixed(spec.decimals));
@@ -6859,7 +6850,7 @@ class AutoTradingEngine {
       timeframe: M5_ONLY_TIMEFRAME,
       planUsed: BREAKOUT_PLAN_ID,
       side,
-      entryBy: bearFlip ? 'bear' : (fromLevel ? 'level' : (reverseTo ? 'reverse' : 'break')),
+      entryBy: fromLevel ? 'level' : (reverseTo ? 'reverse' : 'break'),
       lot,
       entryPrice,
       initialStopLoss: sl,
@@ -10467,12 +10458,6 @@ class AutoTradingEngine {
           let from = o;
           for (const to of (c >= o ? [o, l, h, c] : [o, h, l, c])) {
             let closedByPeak = false;
-            // RULE-28: แรง Bear ถึงค่า ปิด Buy แล้วเปิด Sell เหมือนเทรดจริง
-            if (pos && BREAKOUT_CONFIG.bearsExit && pos.side === 'BUY' && !bearSellAllows(pos.side, bears, mId)) {
-              close(to, 'BREAKOUT_BEARS_EXIT', idx, at);
-              pos = { side: 'SELL', entryPrice: to, reverseLevel: levelEntryReverse('SELL', to, levels), fromLevel: true, peakMove: 0, openBarIdx: idx, openedAt: at };
-              pos.initialStopLoss = pos.reverseLevel;
-            }
             if (pos) {
               pos.reverseLevel = followReverseLevel(pos, to, levels);
               const move = profitAt(to) / units;
