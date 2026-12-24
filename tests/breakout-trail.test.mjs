@@ -467,3 +467,47 @@ test('core rule switches: off keeps the trade open and skips the level wait', as
   assert.equal(engine.ledger.closedTrades[0].closeReason, 'BREAKOUT_BACKSTOP');
   assert.equal(engine.breakoutStateOf('BTCUSD').wait, false);
 });
+
+test('full candle mode: rules, entry after two seconds, exit on colour flip', async (t) => {
+  const { createRequire } = await import('node:module');
+  const { fullBarSide, fullBarExit, fullBarExitHit } = createRequire(import.meta.url)('../electron/fullBar.cjs');
+  assert.equal(fullBarSide({ open: 100, high: 110, low: 99, close: 109 }, 10), 'BUY');
+  assert.equal(fullBarSide({ open: 109, high: 110, low: 99, close: 100 }, 10), 'SELL');
+  assert.equal(fullBarSide({ open: 100, high: 110, low: 99, close: 104 }, 10), null);
+  const later = fullBarExit('SELL', { open: 100 }, [{ open: 110, close: 100 }, { open: 100, close: 101 }], false);
+  assert.equal(later.level, 103);
+  assert.deepEqual([fullBarExitHit('SELL', 102, later), fullBarExitHit('SELL', 103, later)], [false, true]);
+  let clock = 0;
+  const engine = await makeEngine(t);
+  engine.marketClockFn = () => clock;
+  const bucket = Math.floor(Date.now() / 300_000) * 300_000;
+  const bar = (at, open, high, low, close) => ({ openTime: new Date(at).toISOString(), open, high, low, close });
+  const candles = (current) => [...Array.from({ length: 17 }, (_, i) => bar(current - (18 - i) * 300_000, 100050, 100100, 100000, 100050)),
+    bar(current - 300_000, 100010, 100150, 100000, 100140), bar(current, 100140, 100145, 100135, 100140)];
+  const run = (current, price) => engine.runFullBarCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: candles(current), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  clock = 1e12 + 1000;
+  await run(bucket - 300_000, 100100);
+  clock = 1e12 + 2000;
+  await run(bucket, 100150);
+  assert.equal(mine().length, 0);
+  clock = 1e12 + 4100;
+  await run(bucket, 100150);
+  assert.equal(mine()[0].side, 'BUY');
+  await run(bucket, 100130);
+  assert.equal(mine().length, 0);
+  assert.equal(engine.ledger.closedTrades[0].closeReason, 'FULLBAR_COLOR_FLIP');
+});
+
+test('backtest replays the full candle mode', async (t) => {
+  const engine = await makeEngine(t);
+  await engine.setStrategyConfig({ fullBar: true });
+  const base = Date.UTC(2026, 11, 1);
+  const candles = Array.from({ length: 600 }, (_, i) => {
+    // ทุกแท่ง M5 เป็นขาขึ้นเต็มแท่ง
+    const open = 100000 + i * 20;
+    return { openTime: new Date(base + i * 60_000).toISOString(), open, close: open + 20, high: open + 20, low: open };
+  });
+  const report = await engine.runSevenDayBacktest({ days: 1, marketId: 'BTCUSD', backtestLot: 0.01, backtestBalance: 1000, candlesByMarket: { BTCUSD: candles } });
+  assert.ok(report.exportTrades.some((x) => x.planUsed === 'M5_FULL_BAR'), 'expected full candle trades');
+});

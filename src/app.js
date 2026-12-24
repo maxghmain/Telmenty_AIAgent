@@ -2763,6 +2763,14 @@ function renderTradingMonitor(state) {
       };
     }
 
+    // โหมดแท่งอิ่ม ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const fullBarOn = state.fullBarEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs fullbar-btn ${fullBarOn ? 'active' : ''}" data-tip="หลังแท่งอิ่ม แท่งใหม่เปิดสีเดิมให้ตาม กลับสีให้ปิด (แทนกฎ 5 นาที) • Full candle mode" style="opacity:${fullBarOn ? '1' : '0.45'};">${fullBarOn ? '✓' : '✕'} 🟩 แท่งอิ่ม</button>`);
+    guardsEl.querySelector('.fullbar-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ fullBar: latestTradingState?.fullBarEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const aiPlanOn = state.aiPlanEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs aiplan-btn ${aiPlanOn ? 'active' : ''}" data-tip="AI บอกราคา Buy/Sell พร้อม SL/TP แล้วเปิดไม้เมื่อราคาถึง (แทนกฎ 5 นาที) • AI Vision orders" style="opacity:${aiPlanOn ? '1' : '0.45'};">${aiPlanOn ? '✓' : '✕'} 👁️ AI สั่งเข้าไม้</button>`);

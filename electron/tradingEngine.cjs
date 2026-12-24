@@ -472,6 +472,7 @@ const {
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
 const { AI_PLAN_ID, AI_PLAN_CONFIG, parseAiPlan, aiPlanHit } = require('./aiPlan.cjs');
+const { FULL_BAR_PLAN_ID, FULL_BAR_CONFIG, fullBarSide, fullBarEntry, fullBarExit, fullBarExitHit } = require('./fullBar.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
 
@@ -6255,7 +6256,7 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, breakout } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6268,6 +6269,7 @@ class AutoTradingEngine {
     if (typeof confirmClose === 'boolean') this.ledger.confirmCloseEnabled = confirmClose;
     if (typeof slTrail === 'boolean') this.ledger.slTrailEnabled = slTrail;
     if (typeof aiPlan === 'boolean') this.ledger.aiPlanEnabled = aiPlan;
+    if (typeof fullBar === 'boolean') this.ledger.fullBarEnabled = fullBar;
     // กฎเดิมของแท่ง 5 นาที ปิดได้ทีละข้อ ไม่เคยตั้งค่า = เปิด (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     for (const [key, value] of Object.entries({ peakClose, reverseFlip, levelWait, closeGuard })) {
       if (typeof value === 'boolean') this.ledger[`${key}Enabled`] = value;
@@ -6607,6 +6609,154 @@ class AutoTradingEngine {
     }
     this.breakoutM15[marketId] = { at: Date.now(), bars: good ? good.bars : bars, good, failed: true };
     return this.breakoutM15[marketId].bars;
+  }
+
+  /**
+   * โหมดแท่งอิ่ม (สวิตช์ ค่าเริ่มต้นปิด): ใช้แทนกฎ 5 นาที เข้าต้นแท่งถัดจากแท่งอิ่ม ปิดเมื่อกลับสี
+   * (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+   */
+  async runFullBarCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
+    const nowMs = typeof this.marketClockFn === 'function' ? this.marketClockFn() : Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    if (isMt5 && feedSource !== 'MT5_REALTIME') return;
+    const m5Bars = aggregateM1ToM5Candles(candles);
+    const levels = breakoutLevels(m5Bars);
+    if (!levels || Date.now() - levels.barTime > 3 * BREAKOUT_CONFIG.barMs) return;
+    this.runtimeCandles[marketId] = candles.slice(-120);
+    const cur = m5Bars[m5Bars.length - 1];
+    const closedBars = m5Bars.slice(0, -1);
+    if (!this.fullBarState) this.fullBarState = {};
+    const state = this.fullBarState[marketId] || (this.fullBarState[marketId] = { bar: 0, seenAt: 0, done: true, errAt: 0 });
+    // แท่งแรกที่เห็นหลังเปิดบอทไม่เข้า เพราะไม่รู้ว่าเปิดมานานแค่ไหนแล้ว
+    if (state.bar !== levels.barTime) {
+      state.done = state.bar === 0;
+      state.bar = levels.barTime;
+      state.seenAt = nowMs;
+    }
+
+    // 1) ดูแลไม้: ซิงค์ผลปิดจากโบรกเกอร์ แล้วปิดเมื่อกลับสี
+    const kept = [];
+    let closedNow = false;
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId || pos.planUsed !== FULL_BAR_PLAN_ID) { kept.push(pos); continue; }
+      const live = isMt5 ? liveMt5Positions.find((p) => Number(p.ticket) === Number(pos.mt5Ticket)) : null;
+      if (isMt5 && pos.mt5Ticket && mt5PositionsSynced && !live) {
+        const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const confirmed = Boolean(deal?.ok) && deal.closed !== false && Number(deal.closePrice) > 0;
+        if (!confirmed) {
+          if (!pos.mt5MissingSince) pos.mt5MissingSince = nowMs;
+          if (nowMs - Number(pos.mt5MissingSince) < 120_000) { kept.push(pos); continue; }
+        }
+        const exact = confirmed && Number.isFinite(Number(deal.netProfit)) ? Number(deal.netProfit) : null;
+        this.closePositionRecord(pos, confirmed ? Number(deal.closePrice) : price, confirmed && deal.dealReason ? `MT5_${deal.dealReason}_HIT` : 'MT5_CLOSED_SYNC', { exactPnlUsd: exact });
+        closedNow = true;
+        continue;
+      }
+      if (isMt5 && !live) { kept.push(pos); continue; }
+      if (live && Number.isFinite(Number(live.profit))) pos.mt5Profit = Number(live.profit);
+      const flip = fullBarExitHit(pos.side, price, fullBarExit(pos.side, cur, closedBars, pos.entryBar === levels.barTime));
+      const dir = pos.side === 'BUY' ? 1 : -1;
+      // บัญชีจำลองไม่มีโบรกเกอร์ตัด SL/TP ให้
+      const stop = !isMt5 && (price - pos.stopLoss) * dir <= 0;
+      const target = !isMt5 && (price - pos.takeProfit) * dir >= 0;
+      if (!flip && !stop && !target) { kept.push(pos); continue; }
+      const reason = flip ? 'FULLBAR_COLOR_FLIP' : (stop ? 'FULLBAR_SL' : 'FULLBAR_TP');
+      if (isMt5 && pos.mt5Ticket) {
+        const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
+        if (!res?.ok) { kept.push(pos); continue; }
+      }
+      const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
+      this.closePositionRecord(pos, fill.exitPx, reason, { exactPnlUsd: fill.exactPnl });
+      this.pushActivity('FULLBAR_CLOSE', marketId, `ปิด ${pos.side} ${flip ? 'แท่งกลับสี' : reason} ที่ ${price}`);
+      closedNow = true;
+    }
+    this.ledger.openPositions = kept;
+
+    // 2) ข้อความบนหน้าเทรด
+    const show = (v) => Number(v).toFixed(spec.decimals);
+    const signal = fullBarSide(closedBars[closedBars.length - 1], levels.atr);
+    const mine = kept.find((p) => p.marketId === marketId);
+    const color = (side) => (side === 'BUY' ? 'เขียว' : 'แดง');
+    const exit = mine?.planUsed === FULL_BAR_PLAN_ID ? fullBarExit(mine.side, cur, closedBars, mine.entryBar === levels.barTime) : null;
+    const status = mine
+      ? (mine.planUsed === FULL_BAR_PLAN_ID ? `ถือ ${mine.side} โหมดแท่งอิ่ม${exit ? ` • ปิดเมื่อราคา${mine.side === 'BUY' ? 'ต่ำกว่า' : 'สูงกว่า'} ${show(exit.level)}` : ''}` : `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`)
+      : (!isMarketEnabled ? 'คู่นี้ปิดอยู่ ไม่เข้าไม้'
+        : (signal ? `แท่งก่อนเป็นแท่งอิ่ม${color(signal)} รอแท่งนี้เปิดมา${color(signal)}เพื่อ ${signal}` : 'รอแท่งอิ่ม M5'));
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      signal: 'HOLD',
+      confirmedSignal: 'HOLD',
+      zoneStatus: 'M5_FULL_BAR',
+      reasons: [status],
+      botStatus: status,
+      botThinking: [status],
+      chartLines: null,
+      recentCandles: this.runtimeCandles[marketId],
+      chartFrames: await this.chartFrames(marketId, candles, mt5Auth),
+      paused: false,
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+
+    // 3) เข้าไม้: ตัดสินครั้งเดียวต่อแท่ง ที่รอบแรกหลังครบ 2 วินาที
+    const elapsed = nowMs - state.seenAt;
+    if (state.done || elapsed < FULL_BAR_CONFIG.decideAfterMs) return;
+    state.done = true;
+    if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine || elapsed > FULL_BAR_CONFIG.decideWithinMs) return;
+    const side = fullBarEntry(signal, cur.open, price);
+    if (!side || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+    if (!this.tradableMarkets().includes(marketId)) return;
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+    const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const signalBar = closedBars[closedBars.length - 1];
+    let { sl, tp } = backstopStops({ side, price, reverseLevel: side === 'BUY' ? signalBar.low : signalBar.high, atr: levels.atr, digits: spec.decimals, minDist: Number(brokerCap?.minStopDist || 0) });
+    let entryPrice = Number(show(price));
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        state.errAt = nowMs;
+        this.pushActivity('MT5_ERROR', marketId, `เปิด ${side} (แท่งอิ่ม) ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:fullBarOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side, lot });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || tp);
+      brokerSymbol = res.symbol || marketId;
+    }
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_m5fb_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: M5_ONLY_TIMEFRAME,
+      planUsed: FULL_BAR_PLAN_ID,
+      side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      entryBar: levels.barTime,
+      units: computePositionUnits(marketId, lot, isCent),
+      srManaged: true,
+      spreadAtEntry: Number(brokerCap?.spread || 0),
+      slTrailCount: 0,
+      strategyPrinciple: `${FULL_BAR_PLAN_ID} • ${side} ตามแท่งอิ่ม`,
+      reasons: [status],
+      openedAt: new Date(nowMs).toISOString()
+    });
+    this.pushActivity('FULLBAR_OPEN', marketId, `เปิด ${side} ${lot} lot @ ${entryPrice} (แท่งอิ่ม)`);
   }
 
   /**
@@ -8875,7 +9025,20 @@ class AutoTradingEngine {
         // สวิตช์ AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
         // ยังถือไม้ AI อยู่ ต้องดูแลต่อจนปิดแม้สวิตช์ถูกปิดแล้ว
         const aiHeld = (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed === AI_PLAN_ID);
-        if (aiHeld || (this.isBreakoutOn(marketId) && this.ledger.aiPlanEnabled === true)) {
+        const heldPlan = (id) => (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed === id);
+        const fullHeld = heldPlan(FULL_BAR_PLAN_ID);
+        const otherMode = this.isBreakoutOn(marketId) && (this.ledger.aiPlanEnabled === true || this.ledger.fullBarEnabled === true);
+        // ไม้กฎ 5 นาทีที่ค้างตอนสลับโหมด: ดูแลต่อจนปิด แต่ไม่เปิดไม้ใหม่ของกฎเดิม
+        if (otherMode && heldPlan(BREAKOUT_PLAN_ID)) {
+          await this.runBreakoutCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: false, feedSource });
+          continue;
+        }
+        const useAi = this.isBreakoutOn(marketId) && this.ledger.aiPlanEnabled === true;
+        if (fullHeld || (!aiHeld && !useAi && this.isBreakoutOn(marketId) && this.ledger.fullBarEnabled === true)) {
+          await this.runFullBarCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: isMarketEnabled && this.ledger.fullBarEnabled === true && !useAi, feedSource });
+          continue;
+        }
+        if (aiHeld || useAi) {
           await this.runAiPlanCycle({
             marketId, spec, candles, livePrice, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
           });
@@ -10556,6 +10719,7 @@ class AutoTradingEngine {
         let wins = 0;
         let losses = 0;
         let pnl = 0;
+        const fullOn = this.ledger.fullBarEnabled === true;
         const profitAt = (p) => (pos.side === 'BUY' ? p - pos.entryPrice - spread : pos.entryPrice - p - spread) * units;
         const close = (exitPrice, closeReason, idx, at) => {
           const pnlUsd = Number(profitAt(exitPrice).toFixed(2));
@@ -10568,8 +10732,8 @@ class AutoTradingEngine {
           settleCycle(cycle, pnlUsd);
           if (this.ledger.levelWaitEnabled === false) cycle.wait = false;
           closedTrades.push({
-            marketId: mId, side: pos.side, planUsed: BREAKOUT_PLAN_ID, lot, entryPrice: pos.entryPrice,
-            initialStopLoss: pos.initialStopLoss, stopLoss: pos.reverseLevel, exitPrice: Number(exitPrice.toFixed(spec.decimals)), pnlUsd,
+            marketId: mId, side: pos.side, planUsed: fullOn ? FULL_BAR_PLAN_ID : BREAKOUT_PLAN_ID, lot, entryPrice: pos.entryPrice,
+            initialStopLoss: pos.initialStopLoss, stopLoss: fullOn ? pos.sl : pos.reverseLevel, exitPrice: Number(exitPrice.toFixed(spec.decimals)), pnlUsd,
             closeReason, slTrailCount: 0,
             openBarIdx: pos.openBarIdx >= replayOffset ? pos.openBarIdx - replayOffset : -1,
             closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
@@ -10621,6 +10785,34 @@ class AutoTradingEngine {
           const guard = marketCloseGuard(mId, ms);
           if (guard.active && this.ledger.closeGuardEnabled !== false) {
             if (pos) close(o, guard.kind === 'WEEKEND' ? 'WEEKEND_CLOSE_GUARD' : 'DAILY_CLOSE_GUARD', idx, at);
+            continue;
+          }
+          // RULE-28: โหมดแท่งอิ่ม ใช้กฎชุดเดียวกับเทรดจริง ข้อมูล 1 นาทีไม่มีราคาวินาทีที่ 2 จึงใช้ราคาปิดนาทีแรกของแท่งแทน
+          if (fullOn) {
+            if (pos) {
+              const dir = pos.side === 'BUY' ? 1 : -1;
+              const exit = fullBarExit(pos.side, cur, m5Closed, pos.entryBar === key);
+              let from = o;
+              for (const to of (c >= o ? [o, l, h, c] : [o, h, l, c])) {
+                const worse = (level) => (dir > 0 ? Math.min(from, level) : Math.max(from, level));
+                if ((to - pos.sl) * dir <= 0) { close(worse(pos.sl), 'FULLBAR_SL', idx, at); break; }
+                if (fullBarExitHit(pos.side, to, exit)) { close(worse(exit.level), 'FULLBAR_COLOR_FLIP', idx, at); break; }
+                if ((to - pos.tp) * dir >= 0) { close(pos.tp, 'FULLBAR_TP', idx, at); break; }
+                from = to;
+              }
+            }
+            const previous = valid[idx - 1];
+            const firstMinute = !previous || Math.floor(parseCandleTimeMs(String(previous.openTime || previous.time)) / BREAKOUT_CONFIG.barMs) * BREAKOUT_CONFIG.barMs !== key;
+            const signalBar = m5Closed[m5Closed.length - 1];
+            const side = !pos && firstMinute && entered.FULL !== key ? fullBarEntry(fullBarSide(signalBar, levels.atr), cur.open, c) : null;
+            if (side) {
+              const stops = backstopStops({ side, price: c, reverseLevel: side === 'BUY' ? signalBar.low : signalBar.high, atr: levels.atr, digits: spec.decimals });
+              entered.FULL = key;
+              pos = { side, entryPrice: c, entryBar: key, sl: stops.sl, tp: stops.tp, initialStopLoss: stops.sl, openBarIdx: idx, openedAt: at };
+            }
+            yield ms;
+            doneBars += 1;
+            if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
             continue;
           }
           // ลำดับราคาในแท่ง: แท่งเขียวลงก่อนขึ้น แท่งแดงขึ้นก่อนลง
