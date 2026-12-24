@@ -450,3 +450,20 @@ test('AI plan: rejects bad prices, waits for the entry and opens with its stop a
   assert.equal(engine.ledger.closedTrades[0].closeReason, 'AI_PLAN_TP');
   assert.equal(mine().length, 0);
 });
+
+test('core rule switches: off keeps the trade open and skips the level wait', async (t) => {
+  const engine = await makeEngine(t);
+  const run = (price) => engine.runBreakoutCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: m1WithBears('down'), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  await engine.setStrategyConfig({ reverseFlip: false, peakClose: false, levelWait: false });
+  await run(100120);
+  const sl = mine()[0].stopLoss;
+  await run(99960);
+  assert.equal(mine()[0].side, 'BUY');
+  await run(101500);
+  await run(100700);
+  assert.equal(mine().length, 1);
+  await run(sl - 50);
+  assert.equal(engine.ledger.closedTrades[0].closeReason, 'BREAKOUT_BACKSTOP');
+  assert.equal(engine.breakoutStateOf('BTCUSD').wait, false);
+});

@@ -91,7 +91,7 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
  * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
  */
-function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId, confirm, trailOn }) {
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId, confirm, trailOn, peakClose = true, reverseFlip = true }) {
   const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
   const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
   const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
@@ -106,10 +106,11 @@ function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wed
     if (trailOn) out.push(floor === null
       ? `กันทุน: รอกำไรวิ่งถึง ${show(BREAKOUT_CONFIG.trailStartAtr * levels.atr)} ก่อนเลื่อน SL`
       : `เลื่อน SL แล้ว: ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * floor)}`);
+    else if (!peakClose) out.push('ปิดกฎย่อ 30% อยู่');
     else out.push(peak >= startMove
       ? `เก็บกำไร: สูงสุด ${show(peak)} ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * peak * (1 - BREAKOUT_CONFIG.retrace))}`
       : `เก็บกำไร: รอกำไรวิ่งถึง ${show(startMove)} ก่อนเริ่มจับยอด`);
-    out.push(`ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)}`);
+    out.push(reverseFlip ? `ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)}` : `ฝั่งผิดทาง: ปิดกฎกลับฝั่งอยู่ ตัดที่ SL ${show(pos.stopLoss)}`);
   } else if (waiting) {
     out.push(`รอ: Buy ที่แนวรับ ${show(sr?.buyAt)} (ราคา ${show(price)}) หรือ Sell ที่แนวต้าน ${show(sr?.sellAt)}`);
   } else {

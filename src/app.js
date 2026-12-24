@@ -2748,6 +2748,21 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
+    // กฎเดิมของแท่ง 5 นาที เปิดปิดได้ทีละข้อ ค่าเริ่มต้นเปิด (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    for (const [key, icon, label, tip] of [
+      ['peakClose', '🏔', 'ย่อ 30% ปิด', 'กำไรย่อจากยอด 30% ปิดเก็บกำไร • Close on 30% pullback'],
+      ['reverseFlip', '🔄', 'กลับฝั่ง', 'ผิดทางแล้วปิดและเปิดฝั่งตรงข้าม • Stop and reverse'],
+      ['levelWait', '🧱', 'รอแนวหลังกำไร', 'ได้กำไรครบรอบแล้วรอแนวรับ/ต้าน • Wait for levels after a profit'],
+      ['closeGuard', '🌙', 'ปิดก่อนตลาดปิด', 'ปิดไม้และงดเข้าก่อนตลาดปิด • Close before market close']
+    ]) {
+      const on = state[`${key}Enabled`] !== false;
+      guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs ${key}-btn ${on ? 'active' : ''}" data-tip="${tip}" style="opacity:${on ? '1' : '0.45'};">${on ? '✓' : '✕'} ${icon} ${label}</button>`);
+      guardsEl.querySelector(`.${key}-btn`).onclick = async () => {
+        const st = await api.setTradingStrategyConfig?.({ [key]: latestTradingState?.[`${key}Enabled`] === false });
+        if (st) renderTradingStudio(st);
+      };
+    }
+
     // AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const aiPlanOn = state.aiPlanEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs aiplan-btn ${aiPlanOn ? 'active' : ''}" data-tip="AI บอกราคา Buy/Sell พร้อม SL/TP แล้วเปิดไม้เมื่อราคาถึง (แทนกฎ 5 นาที) • AI Vision orders" style="opacity:${aiPlanOn ? '1' : '0.45'};">${aiPlanOn ? '✓' : '✕'} 👁️ AI สั่งเข้าไม้</button>`);

@@ -39,7 +39,9 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard'];
+// กฎเดิมของแท่ง 5 นาที บัญชีที่ยังไม่เคยตั้งค่าถือว่าเปิด
+const HUB_DEFAULT_ON = new Set(['peakClose', 'reverseFlip', 'levelWait', 'closeGuard']);
 
 function normalizeMaxLot(value) {
   const n = Number(value);
@@ -960,7 +962,7 @@ function createHubTrader({ adminLogins = async () => [],
     const blocked = cfg.sessions[id]?.draining ? ALL_MARKETS : hubBlocked;
     if (blocked && [...blocked].sort().join() !== [...(st.blockedMarkets || [])].sort().join()) await eng.setBlockedMarkets(blocked);
     if (!hubOptions) return;
-    const changed = HUB_OPTIONS.filter((key) => typeof hubOptions[key] === 'boolean' && (st[`${key}Enabled`] === true) !== hubOptions[key]);
+    const changed = HUB_OPTIONS.filter((key) => typeof hubOptions[key] === 'boolean' && (st[`${key}Enabled`] ?? HUB_DEFAULT_ON.has(key)) !== hubOptions[key]);
     if (changed.length) await eng.setStrategyConfig(Object.fromEntries(changed.map((key) => [key, hubOptions[key]])));
   }
 
