@@ -6751,7 +6751,7 @@ class AutoTradingEngine {
     this.ledger.latestAnalyses[marketId].botThinking = botThinking({
       price, digits: spec.decimals, levels, sideways: isSideways(m5Closed), trendDir: trendDirection(m5Closed), trendMode: this.ledger.trendModeEnabled === true,
       wedge: this.ledger.wedgeWaitEnabled === true ? wedge : null, trend, pos: mine?.planUsed === BREAKOUT_PLAN_ID ? mine : null,
-      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears
+      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears, marketId
     });
     if (mine) {
       say(mine.planUsed !== BREAKOUT_PLAN_ID
@@ -6787,7 +6787,7 @@ class AutoTradingEngine {
     const inverted = this.ledger.inverseModeEnabled === true;
     if (inverted) side = side === 'BUY' ? 'SELL' : 'BUY';
     // กรองแรง Bear (สวิตช์): Bear ยังแรง ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
-    const toSell = !bearSellAllows(side, bears);
+    const toSell = !bearSellAllows(side, bears, marketId);
     if (toSell && reverseTo) return say(`ไม่กลับฝั่งเป็น BUY: แรง Bear ${bears.toFixed(2)} ยังแรง`);
     if (toSell) side = 'SELL';
     if (!trendAllows(side, trend)) return say('ถึงจุด BUY แล้วแต่ยังไม่เข้า: ราคาชนเส้นแนวโน้มด้านบน');
@@ -10452,7 +10452,7 @@ class AutoTradingEngine {
                 const exit = pos.side === 'BUY' ? Math.min(from, pos.reverseLevel) : Math.max(from, pos.reverseLevel);
                 const side = pos.side === 'BUY' ? 'SELL' : 'BUY';
                 close(exit, 'BREAKOUT_REVERSE', idx, at);
-                if (this.ledger.inverseModeEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears)) closedByPeak = true;
+                if (this.ledger.inverseModeEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears, mId)) closedByPeak = true;
                 else {
                   pos = { side, entryPrice: exit, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
                   pos.initialStopLoss = pos.reverseLevel;
@@ -10476,7 +10476,7 @@ class AutoTradingEngine {
               const inverted = this.ledger.inverseModeEnabled === true;
               let openSide = side && inverted ? (side === 'BUY' ? 'SELL' : 'BUY') : side;
               // RULE-28: แรง Bear ยังแรง ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell เหมือนเทรดจริง
-              const toSell = Boolean(side) && !bearSellAllows(openSide, bears);
+              const toSell = Boolean(side) && !bearSellAllows(openSide, bears, mId);
               if (toSell) openSide = 'SELL';
               if (side && !trendAllows(openSide, trend)) side = null;
               if (side) {

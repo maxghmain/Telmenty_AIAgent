@@ -2748,9 +2748,9 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
-    // กรองแรง Bear: Bear -1 ขึ้นไป เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    // กรองแรง Bear (ทองกับ BTC): เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const bearOn = state.bearSellEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="แรง Bear -1 ขึ้นไป ไม้ Buy เปลี่ยนเป็น Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="ทอง -2 / BTC -50 ไม้ Buy เปลี่ยนเป็น Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);
     guardsEl.querySelector('.bearsell-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ bearSell: latestTradingState?.bearSellEnabled !== true });
       if (st) renderTradingStudio(st);

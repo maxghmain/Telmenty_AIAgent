@@ -19,7 +19,9 @@ const BREAKOUT_CONFIG = {
   sideBars: 12, // ตลาดแคบ: ดูแท่ง 5 นาทีที่ปิดแล้ว 12 แท่ง
   sideEfficiency: 0.3, // ระยะสุทธิ / ระยะที่วิ่งรวม ต่ำกว่านี้คือกราฟไม่ไปไหน
   bearsPeriod: 13, // Bears Power M1 = Low แท่ง M1 ที่ปิดล่าสุด − EMA13 ของราคาปิด
-  bearsSellOnly: -1, // แรง Bear ถึงค่านี้ (ติดลบตั้งแต่ 1 ขึ้นไป) เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+  // แรง Bear ถึงค่านี้เปิดได้แค่ Sell แยกตามคู่ คู่ที่ไม่มีค่าไม่กรอง เลือกจากระดับที่เกิดบ่อยและราคาลงต่อเฉลี่ยมากสุด
+  // (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิม -1 ทุกคู่)
+  bearsSellOnly: { XAUUSD: -2, BTCUSD: -50 },
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
   pushAtr: 2, // ราคาเข้าใกล้ TP เท่านี้ให้เลื่อน TP ออก
@@ -86,12 +88,12 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
  * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
  */
-function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears }) {
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId }) {
   const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
   const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
   const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
   if (inverse) out.push('โหมดตรงข้ามเปิด: สัญญาณ BUY จะเปิด SELL และสัญญาณ SELL จะเปิด BUY');
-  if (!bearSellAllows('BUY', bears)) out.push(`แรง Bear ${Number(bears).toFixed(2)} ยังแรง: ตอนนี้เปิดได้แค่ SELL`);
+  if (!bearSellAllows('BUY', bears, marketId)) out.push(`แรง Bear ${Number(bears).toFixed(2)} ยังแรง: ตอนนี้เปิดได้แค่ SELL`);
   if (pos) {
     const dir = pos.side === 'BUY' ? 1 : -1;
     const entry = Number(pos.entryPrice);
@@ -193,11 +195,12 @@ function bearsPower(closedM1, period = BREAKOUT_CONFIG.bearsPeriod) {
 }
 
 /**
- * กรองแรง Bear (สวิตช์): แรง Bear ยัง -1 ขึ้นไป ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell ตัดสินจากฝั่งที่จะเปิดจริง
+ * กรองแรง Bear (สวิตช์): แรง Bear ยังแรงถึงค่าของคู่นั้น ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell ตัดสินจากฝั่งที่จะเปิดจริง
  * กันลิ่ม/เส้นแนวโน้มหลุดลงแล้วโหมดตรงข้ามกลับไป Buy สวน (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
  */
-function bearSellAllows(side, bears, config = BREAKOUT_CONFIG) {
-  return !(side === 'BUY' && bears !== null && bears !== undefined && bears <= config.bearsSellOnly);
+function bearSellAllows(side, bears, marketId, config = BREAKOUT_CONFIG) {
+  const limit = config.bearsSellOnly[String(marketId).toUpperCase()];
+  return !(side === 'BUY' && limit !== undefined && bears !== null && bears !== undefined && bears <= limit);
 }
 
 const WEDGE_CONFIG = { bars: 48, swing: 2, points: 3, narrow: 0.8 };

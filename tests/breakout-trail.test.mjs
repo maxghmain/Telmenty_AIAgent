@@ -391,12 +391,15 @@ test('โหมดตรงข้าม: สัญญาณ Buy เปิด Sel
   assert.equal(mine().length, 0, 'closed at the reverse level without opening the other side');
 });
 
-test('bears filter turns a buy into sell only when bears are -1 or lower', async () => {
+test('bears filter has its own limit for gold and BTC only', async () => {
   const { createRequire } = await import('node:module');
   const { bearSellAllows } = createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
   const assert = (await import('node:assert/strict')).default;
-  assert.equal(bearSellAllows('BUY', -1), false);
-  assert.equal(bearSellAllows('BUY', -0.9), true);
-  assert.equal(bearSellAllows('BUY', null), true);
-  assert.equal(bearSellAllows('SELL', -5), true);
+  assert.equal(bearSellAllows('BUY', -2, 'XAUUSD'), false);
+  assert.equal(bearSellAllows('BUY', -1.9, 'XAUUSD'), true);
+  assert.equal(bearSellAllows('BUY', -50, 'BTCUSD'), false);
+  assert.equal(bearSellAllows('BUY', -49, 'BTCUSD'), true);
+  assert.equal(bearSellAllows('BUY', -99, 'EURUSD'), true);
+  assert.equal(bearSellAllows('BUY', null, 'XAUUSD'), true);
+  assert.equal(bearSellAllows('SELL', -500, 'BTCUSD'), true);
 });
