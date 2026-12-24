@@ -2653,6 +2653,7 @@ test('Broker Stop/Freeze Cap, No-Popup MT5 Hide Fix & 7-Day M5 Backtest (v2.53.0
   });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-bt7d-'));
   const engine = new AutoTradingEngine({ dataDir: tmpDir });
+  engine.ledger.m1EngulfEnabled = true;
   engine.refreshMt5Health = async () => ({});
   engine.ledger.autoEnabled = false;
   await engine.init();
@@ -7972,6 +7973,7 @@ test('Tick-by-Tick Realistic Backtest (Zero-Order Fix, Capital/Leverage/Margin &
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-bt-v2194-'));
   try {
     const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    engine.ledger.m1EngulfEnabled = true;
     engine.ledger.chaseGuardEnabled = false; // แท่งจำลองเป็นคลื่นสังเคราะห์ ตัวกันไล่ราคามีเทสต์แยกใน chase-guard.test.mjs
     // 2A) ทดสอบทุนเพียงพอ ($500, Leverage 1:500, Lot 0.05) -> ต้องออก Order จริงและแนบ ticks สำหรับ Replay
     const repOk = await engine.runSevenDayBacktest({
@@ -8472,6 +8474,7 @@ test('Backtest v2.247.0: runs end to end, enabled pairs only, one shared timelin
   const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'telmenty-bt-v2247-'));
   try {
     const engine = new AutoTradingEngine({ dataDir: tmpDir });
+    engine.ledger.m1EngulfEnabled = true;
     engine.ledger.enabledMarkets = ['XAUUSD', 'BTCUSD'];
     const phases = [];
     engine.ledger.chaseGuardEnabled = false; // แท่งจำลองเป็นคลื่นสังเคราะห์ ตัวกันไล่ราคามีเทสต์แยกใน chase-guard.test.mjs

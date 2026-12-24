@@ -2763,33 +2763,41 @@ function renderTradingMonitor(state) {
       };
     }
 
-    // โหมดกวาดไส้ M1 ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    // กฎ M1 กินแท่ง (กฎเดิมก่อนแยกปุ่ม) ค่าเริ่มต้นปิด (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    const engulfOn = state.m1EngulfEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs m1engulf-btn ${engulfOn ? 'active' : ''}" data-tip="M1: แท่งกินเนื้อแล้วรอเด้ง สวนแท่งใหญ่ • M1 engulf bounce" style="opacity:${engulfOn ? '1' : '0.45'};">${engulfOn ? '✓' : '✕'} 🕯 M1 กินแท่ง</button>`);
+    guardsEl.querySelector('.m1engulf-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ m1Engulf: latestTradingState?.m1EngulfEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
+    // โหมดกวาดไส้ M1 เปิดผสมกับปุ่มอื่นได้ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const sweepOn = state.wickSweepEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sweep-btn ${sweepOn ? 'active' : ''}" data-tip="กวาดไส้แท่งก่อนแล้วย้อน: Sell/Buy บน M1 (แทนกฎ 5 นาที) • M1 wick sweep" style="opacity:${sweepOn ? '1' : '0.45'};">${sweepOn ? '✓' : '✕'} 🧹 กวาดไส้ M1</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sweep-btn ${sweepOn ? 'active' : ''}" data-tip="กวาดไส้แท่งก่อนแล้วย้อน: Sell/Buy บน M1 • M1 wick sweep" style="opacity:${sweepOn ? '1' : '0.45'};">${sweepOn ? '✓' : '✕'} 🧹 กวาดไส้ M1</button>`);
     guardsEl.querySelector('.sweep-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ wickSweep: latestTradingState?.wickSweepEnabled !== true });
       if (st) renderTradingStudio(st);
     };
 
-    // โหมดแนวย่อย M1 ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    // โหมดแนวย่อย M1 เปิดผสมกับปุ่มอื่นได้ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const microOn = state.microSrEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs microsr-btn ${microOn ? 'active' : ''}" data-tip="ชนแนวรับ Buy ชนแนวต้าน Sell ปิดที่แนวฝั่งตรงข้าม (แทนกฎ 5 นาที) • M1 micro levels" style="opacity:${microOn ? '1' : '0.45'};">${microOn ? '✓' : '✕'} 📶 แนวย่อย M1</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs microsr-btn ${microOn ? 'active' : ''}" data-tip="ชนแนวรับ Buy ชนแนวต้าน Sell ปิดที่แนวฝั่งตรงข้าม • M1 micro levels" style="opacity:${microOn ? '1' : '0.45'};">${microOn ? '✓' : '✕'} 📶 แนวย่อย M1</button>`);
     guardsEl.querySelector('.microsr-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ microSr: latestTradingState?.microSrEnabled !== true });
       if (st) renderTradingStudio(st);
     };
 
-    // โหมดแท่งอิ่ม ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    // โหมดแท่งอิ่ม เปิดผสมกับปุ่มอื่นได้ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const fullBarOn = state.fullBarEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs fullbar-btn ${fullBarOn ? 'active' : ''}" data-tip="หลังแท่งอิ่ม แท่งใหม่เปิดสีเดิมให้ตาม กลับสีให้ปิด (แทนกฎ 5 นาที) • Full candle mode" style="opacity:${fullBarOn ? '1' : '0.45'};">${fullBarOn ? '✓' : '✕'} 🟩 แท่งอิ่ม</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs fullbar-btn ${fullBarOn ? 'active' : ''}" data-tip="หลังแท่งอิ่ม แท่งใหม่เปิดสีเดิมให้ตาม กลับสีให้ปิด • Full candle mode" style="opacity:${fullBarOn ? '1' : '0.45'};">${fullBarOn ? '✓' : '✕'} 🟩 แท่งอิ่ม</button>`);
     guardsEl.querySelector('.fullbar-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ fullBar: latestTradingState?.fullBarEnabled !== true });
       if (st) renderTradingStudio(st);
     };
 
-    // AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    // AI Vision สั่งเข้าไม้ เปิดผสมกับปุ่มอื่นได้ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const aiPlanOn = state.aiPlanEnabled === true;
-    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs aiplan-btn ${aiPlanOn ? 'active' : ''}" data-tip="AI บอกราคา Buy/Sell พร้อม SL/TP แล้วเปิดไม้เมื่อราคาถึง (แทนกฎ 5 นาที) • AI Vision orders" style="opacity:${aiPlanOn ? '1' : '0.45'};">${aiPlanOn ? '✓' : '✕'} 👁️ AI สั่งเข้าไม้</button>`);
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs aiplan-btn ${aiPlanOn ? 'active' : ''}" data-tip="AI บอกราคา Buy/Sell พร้อม SL/TP แล้วเปิดไม้เมื่อราคาถึง • AI Vision orders" style="opacity:${aiPlanOn ? '1' : '0.45'};">${aiPlanOn ? '✓' : '✕'} 👁️ AI สั่งเข้าไม้</button>`);
     guardsEl.querySelector('.aiplan-btn').onclick = async () => {
       const st = await api.setTradingStrategyConfig?.({ aiPlan: latestTradingState?.aiPlanEnabled !== true });
       if (st) renderTradingStudio(st);

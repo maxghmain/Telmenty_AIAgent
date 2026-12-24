@@ -832,3 +832,25 @@ test('the server running the chosen admin uploads the source positions (bot trad
   await step({ sessions: [await adminRemote('READY')], options, signalSource: '' });
   assert.equal(calls.sync.at(-1).signal, undefined, 'automatic mode relays nothing');
 });
+
+test('an unreadable server key is replaced so Hub mode can turn on again', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-key-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.telmenty', 'hub-trading');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'key.json'), 'not-readable');
+  const hub = createHubTrader({
+    home,
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: (v) => Buffer.from(v), decryptString: (b) => b.toString() },
+    fetchSync: async () => ({ ok: true, sessions: [], commands: [] }),
+    isAdmin: () => true,
+    getDeviceId: async () => 'device-test',
+    listBrokers: () => [],
+    os: { freemem: () => 8e9, cpus: () => [], hostname: () => 'test-pc' }
+  });
+  const res = await hub.setEnabled(true);
+  assert.equal(res.ok, true);
+  await hub.setEnabled(false);
+  assert.equal(typeof JSON.parse(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).privateKeyEnc, 'string');
+  assert.equal(fs.readdirSync(dir).some((f) => f.startsWith('key.json.broken-')), true);
+});

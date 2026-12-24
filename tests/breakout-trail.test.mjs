@@ -152,12 +152,21 @@ test('live cycle: recovers the loss step by step, then waits for support', async
 
 test('the switch covers every pair and is off by default', async (t) => {
   const engine = await makeEngine(t);
-  assert.equal(engine.isBreakoutOn('BTCUSD'), true);
-  assert.equal(engine.isBreakoutOn('XAUUSD'), true);
-  assert.equal(engine.isBreakoutOn('EURUSD'), true);
-  assert.equal(engine.isBreakoutOn('ABCUSD'), false);
+  assert.equal(engine.strategiesOn('BTCUSD').breakout, true);
+  assert.equal(engine.strategiesOn('EURUSD').breakout, true);
+  assert.equal(engine.strategiesOn('ABCUSD').breakout, false);
   await engine.setStrategyConfig({ breakout: false });
-  assert.equal(engine.isBreakoutOn('BTCUSD'), false);
+  assert.equal(engine.strategiesOn('BTCUSD').breakout, false);
+});
+
+test('strategies are separate buttons: they mix, and none means hold', async (t) => {
+  const engine = await makeEngine(t);
+  await engine.setStrategyConfig({ breakout: false });
+  assert.equal(Object.values(engine.strategiesOn('BTCUSD')).some(Boolean), false);
+  await engine.setStrategyConfig({ wickSweep: true });
+  assert.deepEqual([engine.strategiesOn('BTCUSD').wickSweep, engine.strategiesOn('BTCUSD').breakout], [true, false]);
+  await engine.setStrategyConfig({ m1Engulf: true, breakout: true });
+  assert.deepEqual(Object.entries(engine.strategiesOn('BTCUSD')).filter(([, on]) => on).map(([k]) => k).sort(), ['breakout', 'm1Engulf', 'wickSweep']);
 });
 
 test('a paused desktop bot reads the market but never trades', async (t) => {

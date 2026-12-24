@@ -1575,6 +1575,8 @@ function combineAiVisionAndAnalyst({ vision = null, analyst = null, price = 0, d
  */
 const STRATEGY_MODE_M1_ENGULF_BOUNCE = 'M1_ENGULF_BOUNCE';
 const M1_ENGULF_BOUNCE_PLAN_ID = 'M1_ENGULF_BOUNCE';
+// ค่าถูกประกาศด้านบนแล้ว (import) ใช้บอกว่าไม้ไหนมีกลยุทธ์เจ้าของดูแล
+const OTHER_STRATEGY_PLANS = new Set([BREAKOUT_PLAN_ID, AI_PLAN_ID, FULL_BAR_PLAN_ID, MICRO_PLAN_ID, SWEEP_PLAN_ID]);
 const M1_ENGULF_BOUNCE_CONFIG = Object.freeze({
   candleMs: 60_000,
   // ขยายอายุ Setup จาก 3 เป็น 5 แท่ง M1 เพื่อไม่ให้ Setup หมดอายุก่อนราคาเด้งถึงจุดเข้า (14 ธ.ค. 2026 max-nakorn)
@@ -6258,7 +6260,7 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout, m1Engulf } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6274,6 +6276,7 @@ class AutoTradingEngine {
     if (typeof fullBar === 'boolean') this.ledger.fullBarEnabled = fullBar;
     if (typeof microSr === 'boolean') this.ledger.microSrEnabled = microSr;
     if (typeof wickSweep === 'boolean') this.ledger.wickSweepEnabled = wickSweep;
+    if (typeof m1Engulf === 'boolean') this.ledger.m1EngulfEnabled = m1Engulf;
     // กฎเดิมของแท่ง 5 นาที ปิดได้ทีละข้อ ไม่เคยตั้งค่า = เปิด (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     for (const [key, value] of Object.entries({ peakClose, reverseFlip, levelWait, closeGuard })) {
       if (typeof value === 'boolean') this.ledger[`${key}Enabled`] = value;
@@ -6472,8 +6475,17 @@ class AutoTradingEngine {
     return true;
   }
 
-  isBreakoutOn(marketId) {
-    return this.ledger?.breakoutEnabled === true && BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
+  /**
+   * กลยุทธ์ที่เปิดอยู่ของคู่นี้ แต่ละปุ่มแยกกัน เปิดผสมได้ ไม่เปิดเลย = Hold (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+   * M1 กินแท่งใช้ได้ทุกคู่ กลยุทธ์อื่นใช้ได้เฉพาะคู่ในกฎแท่ง 5 นาที
+   */
+  strategiesOn(marketId) {
+    const m5 = BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
+    const on = (key) => this.ledger?.[key] === true;
+    return {
+      aiPlan: m5 && on('aiPlanEnabled'), fullBar: m5 && on('fullBarEnabled'), microSr: m5 && on('microSrEnabled'),
+      wickSweep: m5 && on('wickSweepEnabled'), breakout: m5 && on('breakoutEnabled'), m1Engulf: on('m1EngulfEnabled')
+    };
   }
 
   isPeakRetraceOn(marketId) {
@@ -7213,7 +7225,7 @@ class AutoTradingEngine {
     let closedNow = false;
     const kept = [];
     for (const pos of (this.ledger.openPositions || [])) {
-      if (pos.marketId !== marketId || this.scanAbortRequested) { kept.push(pos); continue; }
+      if (pos.marketId !== marketId || pos.planUsed !== BREAKOUT_PLAN_ID || this.scanAbortRequested) { kept.push(pos); continue; }
       const live = pos.mt5Ticket ? liveMt5Positions.find((p) => Number(p.ticket) === Number(pos.mt5Ticket)) : null;
       // ไม้ที่ผู้ใช้เปิดเองบน MT5: ไม่แตะ
       if (live && live.magic !== undefined && Number(live.magic) !== 20261130) { kept.push(pos); continue; }
@@ -7486,7 +7498,8 @@ class AutoTradingEngine {
     // 1) ดูแลไม้ที่เปิดอยู่: Sync ปิดไม้จาก MT5 + เลื่อน SL อัตโนมัติทุก Scan ตามสูตร Order Manager อิงเส้นราคา
     const kept = [];
     for (const pos of (this.ledger.openPositions || [])) {
-      if (pos.marketId !== marketId || this.scanAbortRequested) { kept.push(pos); continue; }
+      // ไม้ของกลยุทธ์อื่นให้เจ้าของดูแล ที่เหลือ (รวมไม้เก่า) ดูแลตามสูตร Order Manager
+      if (pos.marketId !== marketId || OTHER_STRATEGY_PLANS.has(pos.planUsed) || this.scanAbortRequested) { kept.push(pos); continue; }
       const liveMt5 = pos.mt5Ticket ? liveMt5Positions.find((mp) => Number(mp.ticket) === Number(pos.mt5Ticket)) : null;
 
       // กรณีไม้ถูกปิดบน MT5 แล้ว (ชน SL กันทุน / SL Trailing / ปิดมือ)
@@ -9294,59 +9307,40 @@ class AutoTradingEngine {
           marketId, price: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
           mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, candles
         })) continue;
-        // สวิตช์ AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-        // ยังถือไม้ AI อยู่ ต้องดูแลต่อจนปิดแม้สวิตช์ถูกปิดแล้ว
-        const aiHeld = (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed === AI_PLAN_ID);
-        const heldPlan = (id) => (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed === id);
-        const fullHeld = heldPlan(FULL_BAR_PLAN_ID);
-        const otherMode = this.isBreakoutOn(marketId) && (this.ledger.aiPlanEnabled === true || this.ledger.fullBarEnabled === true || this.ledger.microSrEnabled === true || this.ledger.wickSweepEnabled === true);
-        // ไม้กฎ 5 นาทีที่ค้างตอนสลับโหมด: ดูแลต่อจนปิด แต่ไม่เปิดไม้ใหม่ของกฎเดิม
-        if (otherMode && heldPlan(BREAKOUT_PLAN_ID)) {
-          await this.runBreakoutCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: false, feedSource });
-          continue;
+        // ทุกกลยุทธ์ที่เปิดอยู่ทำงานร่วมกัน ใครมีสัญญาณก่อนได้เปิดไม้ (คู่ละ 1 ไม้) และดูแลเฉพาะไม้ของตัวเอง
+        // ปิดสวิตช์แล้วแต่ยังถือไม้อยู่ ดูแลต่อจนปิดโดยไม่เปิดใหม่ ไม่เปิดสักปุ่ม = Hold (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+        const strategies = this.strategiesOn(marketId);
+        const held = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId);
+        const args = { marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, feedSource };
+        const runs = [
+          ['aiPlan', AI_PLAN_ID, (a) => this.runAiPlanCycle(a)],
+          ['fullBar', FULL_BAR_PLAN_ID, (a) => this.runFullBarCycle(a)],
+          ['microSr', MICRO_PLAN_ID, (a) => this.runMicroSrCycle(a)],
+          ['wickSweep', SWEEP_PLAN_ID, (a) => this.runWickSweepCycle(a)],
+          ['breakout', BREAKOUT_PLAN_ID, (a) => this.runBreakoutCycle(a)]
+        ].map(([key, plan, run]) => ({ on: strategies[key], holds: held.some((p) => p.planUsed === plan), run }))
+          .concat({
+            on: strategies.m1Engulf,
+            holds: held.some((p) => !OTHER_STRATEGY_PLANS.has(p.planUsed)),
+            run: (a) => this.runM1EngulfBounceCycle({ ...a, liveMt5PendingOrders })
+          })
+          .filter((r) => r.on || r.holds)
+          .sort((x, y) => Number(x.holds) - Number(y.holds));
+        const shown = this.ledger.latestAnalyses?.[marketId];
+        if (shown) { delete shown.botStatus; delete shown.botThinking; }
+        for (const r of runs) await r.run({ ...args, isMarketEnabled: isMarketEnabled && r.on });
+        if (runs.length === 0) {
+          // ยังวาดกราฟและราคาตามปกติ แต่ไม่เปิดไม้
+          await this.runM1EngulfBounceCycle({ ...args, liveMt5PendingOrders, isMarketEnabled: false });
         }
-        const useAi = this.isBreakoutOn(marketId) && this.ledger.aiPlanEnabled === true;
-        if (fullHeld || (!aiHeld && !useAi && this.isBreakoutOn(marketId) && this.ledger.fullBarEnabled === true)) {
-          await this.runFullBarCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: isMarketEnabled && this.ledger.fullBarEnabled === true && !useAi, feedSource });
-          continue;
-        }
-        const microHeld = heldPlan(MICRO_PLAN_ID);
-        if (microHeld || (!aiHeld && !useAi && this.isBreakoutOn(marketId) && this.ledger.microSrEnabled === true)) {
-          await this.runMicroSrCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: isMarketEnabled && this.ledger.microSrEnabled === true && !useAi, feedSource });
-          continue;
-        }
-        const sweepHeld = heldPlan(SWEEP_PLAN_ID);
-        if (sweepHeld || (!aiHeld && !useAi && this.isBreakoutOn(marketId) && this.ledger.wickSweepEnabled === true)) {
-          await this.runWickSweepCycle({ marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled: isMarketEnabled && this.ledger.wickSweepEnabled === true && !useAi, feedSource });
-          continue;
-        }
-        if (aiHeld || useAi) {
-          await this.runAiPlanCycle({
-            marketId, spec, candles, livePrice, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
+        if (!Object.values(strategies).some(Boolean) && this.ledger.latestAnalyses?.[marketId]) {
+          Object.assign(this.ledger.latestAnalyses[marketId], {
+            signal: 'HOLD', confirmedSignal: 'HOLD', zoneStatus: 'NO_STRATEGY',
+            botStatus: 'Hold: ยังไม่ได้เปิดกลยุทธ์ใดเลย',
+            reasons: ['Hold: เปิดกลยุทธ์อย่างน้อย 1 ปุ่มจึงจะเปิดไม้']
           });
-          continue;
         }
-        if (this.isBreakoutOn(marketId)) {
-          await this.runBreakoutCycle({
-            marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
-          });
-          continue;
-        }
-        if (m1EngulfOnly) {
-          await this.runM1EngulfBounceCycle({
-            marketId,
-            spec,
-            candles,
-            livePrice,
-            brokerCap,
-            mt5Auth,
-            liveMt5Positions,
-            liveMt5PendingOrders,
-            mt5PositionsSynced,
-            isMarketEnabled
-          });
-          continue;
-        }
+        if (m1EngulfOnly) continue;
         // รันเฉพาะ Logic 4Hr + 1D Follow (+ 1Hr ยืนยันหลังแพ้) เท่านั้น (10 ธ.ค. 2026 ผู้ใช้สั่งตัด Logic อื่นออกหมด) [RULE-17]
         if (mtfOnly) {
           await this.runMtf4h1dFollowCycle({
@@ -10988,7 +10982,11 @@ class AutoTradingEngine {
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
 
       // กฎ BTC แท่ง 5 นาที ใช้ฟังก์ชันเดียวกับตอนเทรดจริง (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
-      if (this.isBreakoutOn(mId)) {
+      const btStrategies = this.strategiesOn(mId);
+      const btM5 = btStrategies.breakout || btStrategies.fullBar || btStrategies.microSr || btStrategies.wickSweep;
+      // ไม่ได้เปิดกลยุทธ์ที่จำลองได้ = ไม่มีไม้ เหมือนตอนเทรดจริง (AI ไม่มี Backtest) [RULE-28]
+      if (!btM5 && !btStrategies.m1Engulf) return;
+      if (btM5) {
         const lot = Math.max(0.01, Number(backtestLot || this.ledger.minLot || 0.01));
         const units = computePositionUnits(mId, lot, false);
         const spread = Number(brokerCap.spread || 0);

@@ -39,7 +39,7 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar', 'microSr', 'wickSweep'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar', 'microSr', 'wickSweep', 'm1Engulf'];
 // กฎเดิมของแท่ง 5 นาที บัญชีที่ยังไม่เคยตั้งค่าถือว่าเปิด
 const HUB_DEFAULT_ON = new Set(['peakClose', 'reverseFlip', 'levelWait', 'closeGuard']);
 
@@ -373,9 +373,16 @@ function createHubTrader({ adminLogins = async () => [],
     if (keys) return keys;
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows ไม่พร้อมเข้ารหัสข้อมูล (safeStorage) จึงเปิดโหมด Hub ไม่ได้');
     if (nodeFs.existsSync(keyFile)) {
-      const raw = JSON.parse(nodeFs.readFileSync(keyFile, 'utf8'));
-      keys = { publicKey: raw.publicKey, privateKey: safeStorage.decryptString(Buffer.from(raw.privateKeyEnc, 'base64')) };
-      return keys;
+      try {
+        const raw = JSON.parse(nodeFs.readFileSync(keyFile, 'utf8'));
+        keys = { publicKey: raw.publicKey, privateKey: safeStorage.decryptString(Buffer.from(raw.privateKeyEnc, 'base64')) };
+        return keys;
+      } catch (err) {
+        // กุญแจเดิมถอดรหัสไม่ได้ (Windows เปลี่ยนกุญแจเข้ารหัส/ย้ายเครื่อง) เคยทำให้เปิดโหมด Hub ไม่ได้
+        // เก็บไฟล์เดิมไว้แล้วสร้างคู่ใหม่ เว็บรับ publicKey ใหม่รอบ sync ถัดไป (24 ธ.ค. 2026 Thanaphon Phetsuwan แจ้ง) [RULE-17]
+        logError('hubTrader:keyReset', err);
+        nodeFs.copyFileSync(keyFile, `${keyFile}.broken-${now()}`);
+      }
     }
     const pair = nodeCrypto.generateKeyPairSync('rsa', {
       modulusLength: 2048,
