@@ -2748,6 +2748,14 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
+    // รอแท่ง 1 นาทีปิด: บอทเลือกตามหรือสวนเอง (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const confirmOn = state.confirmCloseEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs confirm-btn ${confirmOn ? 'active' : ''}" data-tip="ปิดเลยแนว = ตาม / แตะแล้วปิดกลับ = สวน (แทนโหมดตรงข้าม) • Wait for the M1 close" style="opacity:${confirmOn ? '1' : '0.45'};">${confirmOn ? '✓' : '✕'} ⏱ รอแท่งปิด</button>`);
+    guardsEl.querySelector('.confirm-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ confirmClose: latestTradingState?.confirmCloseEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // กรองแรง Bear (ทองกับ BTC): เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const bearOn = state.bearSellEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="ทอง -1.4 / BTC -50 ไม้ Buy เปลี่ยนเป็น Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);

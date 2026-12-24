@@ -88,11 +88,12 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
  * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
  */
-function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId }) {
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId, confirm }) {
   const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
   const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
   const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
-  if (inverse) out.push('โหมดตรงข้ามเปิด: สัญญาณ BUY จะเปิด SELL และสัญญาณ SELL จะเปิด BUY');
+  if (confirm) out.push('รอแท่ง 1 นาทีปิด: ปิดเลยแนวเข้าตาม แตะแล้วปิดกลับเข้าสวน');
+  else if (inverse) out.push('โหมดตรงข้ามเปิด: สัญญาณ BUY จะเปิด SELL และสัญญาณ SELL จะเปิด BUY');
   if (!bearSellAllows('BUY', bears, marketId)) out.push(`แรง Bear ${Number(bears).toFixed(2)} ยังแรง: ตอนนี้เปิดได้แค่ SELL`);
   if (pos) {
     const dir = pos.side === 'BUY' ? 1 : -1;
@@ -201,6 +202,23 @@ function bearsPower(closedM1, period = BREAKOUT_CONFIG.bearsPeriod) {
 function bearSellAllows(side, bears, marketId, config = BREAKOUT_CONFIG) {
   const limit = config.bearsSellOnly[String(marketId).toUpperCase()];
   return !(side === 'BUY' && limit !== undefined && bears !== null && bears !== undefined && bears <= limit);
+}
+
+/**
+ * รอแท่ง 1 นาทีปิด (สวิตช์): แตะแนวแล้วปิดเลยแนว = ทะลุจริง เข้าตามทิศ / ปิดกลับเข้ามา = ชนแนว เข้าสวน
+ * bar = แท่ง M1 ที่ปิดล่าสุดในแท่ง M5 ปัจจุบัน, price = ราคาตอนจะส่งคำสั่ง ต้องยังอยู่ฝั่งเดียวกับที่แท่งปิด
+ * คืน { signal: ฝั่งของแนวที่ถูกแตะ, fade: true ถ้าต้องสวน } (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+ */
+function confirmEntry(bar, price, levels) {
+  if (!bar) return null;
+  const up = Number(bar.high) >= levels.buyAbove;
+  const down = Number(bar.low) <= levels.sellBelow;
+  if (up === down) return null;
+  const line = up ? levels.buyAbove : levels.sellBelow;
+  const broke = up ? Number(bar.close) > line : Number(bar.close) < line;
+  const beyond = up ? price > line : price < line;
+  if (broke !== beyond) return null;
+  return { signal: up ? 'BUY' : 'SELL', fade: !broke };
 }
 
 const WEDGE_CONFIG = { bars: 48, swing: 2, points: 3, narrow: 0.8 };
@@ -372,4 +390,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { confirmEntry, bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

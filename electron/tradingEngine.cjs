@@ -468,7 +468,7 @@ const M1_TIMEFRAME = 'M1';
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 const {
-  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows
+  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
@@ -6250,7 +6250,7 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, breakout } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6260,6 +6260,7 @@ class AutoTradingEngine {
     if (typeof trendMode === 'boolean') this.ledger.trendModeEnabled = trendMode;
     if (typeof inverseMode === 'boolean') this.ledger.inverseModeEnabled = inverseMode;
     if (typeof bearSell === 'boolean') this.ledger.bearSellEnabled = bearSell;
+    if (typeof confirmClose === 'boolean') this.ledger.confirmCloseEnabled = confirmClose;
     if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
@@ -6692,7 +6693,7 @@ class AutoTradingEngine {
         // โหมดเทรนด์: หลังรอบกำไรยังกลับฝั่งได้ถ้าฝั่งใหม่ตรงกับเทรนด์
         const nextSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
         // โหมดตรงข้าม: ปิดแล้วไม่กลับฝั่งต่อ รอสัญญาณใหม่
-        if (reverse && !pos.inverted && this.ledger.inverseModeEnabled !== true && (!state.wait || nextSide === trendDir)) reverseTo = nextSide;
+        if (reverse && !pos.inverted && this.ledger.inverseModeEnabled !== true && this.ledger.confirmCloseEnabled !== true && (!state.wait || nextSide === trendDir)) reverseTo = nextSide;
         else closedNow = true;
         continue;
       }
@@ -6751,7 +6752,7 @@ class AutoTradingEngine {
     this.ledger.latestAnalyses[marketId].botThinking = botThinking({
       price, digits: spec.decimals, levels, sideways: isSideways(m5Closed), trendDir: trendDirection(m5Closed), trendMode: this.ledger.trendModeEnabled === true,
       wedge: this.ledger.wedgeWaitEnabled === true ? wedge : null, trend, pos: mine?.planUsed === BREAKOUT_PLAN_ID ? mine : null,
-      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears, marketId
+      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears, marketId, confirm: this.ledger.confirmCloseEnabled === true
     });
     if (mine) {
       say(mine.planUsed !== BREAKOUT_PLAN_ID
@@ -6763,8 +6764,14 @@ class AutoTradingEngine {
     // เข้าไม้: ไม้เดียวต่อคู่ และฝั่งเดิมไม่เข้าซ้ำในแท่งเดิม
     if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine) return;
     let side;
+    // รอแท่ง 1 นาทีปิด (สวิตช์ ค่าเริ่มต้นปิด): บอทเลือกเองว่าตามหรือสวน แทนโหมดตรงข้าม (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+    const confirmOn = this.ledger.confirmCloseEnabled === true;
+    const lastM1 = candles[candles.length - 2];
+    const hit = confirmOn && !waitActive && lastM1 && parseCandleTimeMs(lastM1.openTime || lastM1.time) >= levels.barTime ? confirmEntry(lastM1, price, levels) : null;
     if (waitActive) {
       side = sr?.buyAt && price <= sr.buyAt ? 'BUY' : (sr?.sellAt && price >= sr.sellAt ? 'SELL' : null);
+    } else if (confirmOn) {
+      side = hit?.signal || null;
     } else {
       side = reverseTo || (price >= levels.buyAbove ? 'BUY' : (price <= levels.sellBelow ? 'SELL' : null));
     }
@@ -6784,7 +6791,7 @@ class AutoTradingEngine {
     // โหมดตรงข้าม (สวิตช์ ค่าเริ่มต้นปิด): ตัวกรองตัดสินสัญญาณเดิม แล้วเปิดฝั่งตรงข้าม กฎเส้นแนวโน้มกั้นฝั่งที่เปิดจริง
     // (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     const signalSide = side;
-    const inverted = this.ledger.inverseModeEnabled === true;
+    const inverted = confirmOn ? Boolean(hit?.fade) : this.ledger.inverseModeEnabled === true;
     if (inverted) side = side === 'BUY' ? 'SELL' : 'BUY';
     // กรองแรง Bear (สวิตช์): Bear ยังแรง ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
     const toSell = !bearSellAllows(side, bears, marketId);
@@ -10452,7 +10459,7 @@ class AutoTradingEngine {
                 const exit = pos.side === 'BUY' ? Math.min(from, pos.reverseLevel) : Math.max(from, pos.reverseLevel);
                 const side = pos.side === 'BUY' ? 'SELL' : 'BUY';
                 close(exit, 'BREAKOUT_REVERSE', idx, at);
-                if (this.ledger.inverseModeEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears, mId)) closedByPeak = true;
+                if (this.ledger.inverseModeEnabled === true || this.ledger.confirmCloseEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears, mId)) closedByPeak = true;
                 else {
                   pos = { side, entryPrice: exit, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
                   pos.initialStopLoss = pos.reverseLevel;
@@ -10461,10 +10468,16 @@ class AutoTradingEngine {
             }
             if (!pos && !closedByPeak) {
               const fromLevel = cycle.wait && !trendDir;
+              // RULE-28: รอแท่ง 1 นาทีปิด ใช้แท่งก่อนหน้าที่ปิดแล้วในแท่ง M5 เดียวกัน เหมือนเทรดจริง
+              const confirmOn = this.ledger.confirmCloseEnabled === true;
+              const prev = valid[idx - 1];
+              const hit = confirmOn && !fromLevel && prev && parseCandleTimeMs(String(prev.openTime || prev.time)) >= key ? confirmEntry(prev, to, levels) : null;
               let side;
               if (fromLevel) {
                 side = sr?.buyAt && Math.min(from, to) <= sr.buyAt ? 'BUY'
                   : (sr?.sellAt && Math.max(from, to) >= sr.sellAt ? 'SELL' : null);
+              } else if (confirmOn) {
+                side = hit && entered[hit.signal] !== key ? hit.signal : null;
               } else {
                 side = Math.max(from, to) >= levels.buyAbove && entered.BUY !== key ? 'BUY'
                   : (Math.min(from, to) <= levels.sellBelow && entered.SELL !== key ? 'SELL' : null);
@@ -10473,7 +10486,7 @@ class AutoTradingEngine {
               if (!peakHoldAllows(cycle, side, key)) side = null;
               if (cycle.wait && trendDir && side !== trendDir) side = null;
               // RULE-28: โหมดตรงข้ามเหมือนเทรดจริง เส้นแนวโน้มกั้นฝั่งที่เปิดจริง
-              const inverted = this.ledger.inverseModeEnabled === true;
+              const inverted = confirmOn ? Boolean(hit?.fade) : this.ledger.inverseModeEnabled === true;
               let openSide = side && inverted ? (side === 'BUY' ? 'SELL' : 'BUY') : side;
               // RULE-28: แรง Bear ยังแรง ไม้ที่จะเป็น Buy เปลี่ยนเป็น Sell เหมือนเทรดจริง
               const toSell = Boolean(side) && !bearSellAllows(openSide, bears, mId);
@@ -10483,7 +10496,7 @@ class AutoTradingEngine {
                 const buy = side === 'BUY';
                 const line = fromLevel ? (buy ? sr.buyAt : sr.sellAt) : (buy ? levels.buyAbove : levels.sellBelow);
                 // เข้าจากแนวเป็นการรับสวน: Buy ตอนราคาลงมาถึง, Sell ตอนราคาขึ้นไปถึง
-                const entryPrice = buy === !fromLevel ? Math.max(from, line) : Math.min(from, line);
+                const entryPrice = hit ? to : (buy === !fromLevel ? Math.max(from, line) : Math.min(from, line));
                 // ลิ่มยังไม่หลุดเส้น: ข้ามไม้นี้ (เหมือนเทรดจริง)
                 if (!wedgeAllows(side, entryPrice, wedge)) { from = to; continue; }
                 entered[side] = key;

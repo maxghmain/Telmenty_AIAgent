@@ -403,3 +403,16 @@ test('bears filter has its own limit for gold and BTC only', async () => {
   assert.equal(bearSellAllows('BUY', null, 'XAUUSD'), true);
   assert.equal(bearSellAllows('SELL', -500, 'BTCUSD'), true);
 });
+
+test('wait for the M1 close: follow a real break, fade a wick', async () => {
+  const { createRequire } = await import('node:module');
+  const { confirmEntry } = createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+  const assert = (await import('node:assert/strict')).default;
+  const levels = { buyAbove: 100, sellBelow: 90 };
+  assert.deepEqual(confirmEntry({ high: 102, low: 95, close: 101 }, 101, levels), { signal: 'BUY', fade: false });
+  assert.deepEqual(confirmEntry({ high: 102, low: 95, close: 99 }, 99, levels), { signal: 'BUY', fade: true });
+  assert.deepEqual(confirmEntry({ high: 95, low: 88, close: 89 }, 89, levels), { signal: 'SELL', fade: false });
+  assert.deepEqual(confirmEntry({ high: 95, low: 88, close: 92 }, 92, levels), { signal: 'SELL', fade: true });
+  assert.equal(confirmEntry({ high: 101, low: 89, close: 95 }, 95, levels), null);
+  assert.equal(confirmEntry({ high: 102, low: 95, close: 101 }, 99, levels), null);
+});
