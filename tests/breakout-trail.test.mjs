@@ -395,8 +395,8 @@ test('bears filter has its own limit for gold and BTC only', async () => {
   const { createRequire } = await import('node:module');
   const { bearSellAllows } = createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
   const assert = (await import('node:assert/strict')).default;
-  assert.equal(bearSellAllows('BUY', -2, 'XAUUSD'), false);
-  assert.equal(bearSellAllows('BUY', -1.9, 'XAUUSD'), true);
+  assert.equal(bearSellAllows('BUY', -1.4, 'XAUUSD'), false);
+  assert.equal(bearSellAllows('BUY', -1.3, 'XAUUSD'), true);
   assert.equal(bearSellAllows('BUY', -50, 'BTCUSD'), false);
   assert.equal(bearSellAllows('BUY', -49, 'BTCUSD'), true);
   assert.equal(bearSellAllows('BUY', -99, 'EURUSD'), true);

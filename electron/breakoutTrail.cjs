@@ -20,8 +20,8 @@ const BREAKOUT_CONFIG = {
   sideEfficiency: 0.3, // ระยะสุทธิ / ระยะที่วิ่งรวม ต่ำกว่านี้คือกราฟไม่ไปไหน
   bearsPeriod: 13, // Bears Power M1 = Low แท่ง M1 ที่ปิดล่าสุด − EMA13 ของราคาปิด
   // แรง Bear ถึงค่านี้เปิดได้แค่ Sell แยกตามคู่ คู่ที่ไม่มีค่าไม่กรอง เลือกจากระดับที่เกิดบ่อยและราคาลงต่อเฉลี่ยมากสุด
-  // (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิม -1 ทุกคู่)
-  bearsSellOnly: { XAUUSD: -2, BTCUSD: -50 },
+  // (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิม -1 ทุกคู่ แล้วทอง -2 ก่อนลดเป็น -1.4)
+  bearsSellOnly: { XAUUSD: -1.4, BTCUSD: -50 },
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
   pushAtr: 2, // ราคาเข้าใกล้ TP เท่านี้ให้เลื่อน TP ออก
