@@ -527,3 +527,22 @@ test('micro levels: finds M1 pivots, buys support and targets resistance', async
   bars[50].close = 85;
   assert.deepEqual(microLevels(bars).supports, []);
 });
+
+test('wick sweep: sells after sweeping the previous wick and takes profit past the next one', async (t) => {
+  const engine = await makeEngine(t);
+  const at = Math.floor(Date.now() / 60_000) * 60_000;
+  const bar = (ago, open, high, low, close) => ({ openTime: new Date(at - ago * 60_000).toISOString(), open, high, low, close });
+  const flat = (from) => Array.from({ length: 30 }, (_, i) => bar(from + 30 - i, 100050, 100100, 100000, 100050));
+  const run = (candles, price) => engine.runWickSweepCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles, livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  const green = bar(2, 100050, 100150, 100040, 100140);
+  await run([...flat(2), green, bar(1, 100140, 100200, 100100, 100110)], 100110);
+  assert.equal(mine()[0].side, 'SELL');
+  assert.equal(mine()[0].stopLoss > 100200, true);
+  const later = [...flat(2), green, bar(1, 100140, 100200, 100060, 100070), bar(0, 100070, 100080, 100040, 100045)];
+  mine()[0].entryBar = at - 60_000;
+  await run(later, 100065);
+  assert.equal(mine().length, 1);
+  await run(later, 100040);
+  assert.equal(engine.ledger.closedTrades[0].closeReason, 'SWEEP_TARGET');
+});

@@ -2763,6 +2763,14 @@ function renderTradingMonitor(state) {
       };
     }
 
+    // โหมดกวาดไส้ M1 ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const sweepOn = state.wickSweepEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sweep-btn ${sweepOn ? 'active' : ''}" data-tip="กวาดไส้แท่งก่อนแล้วย้อน: Sell/Buy บน M1 (แทนกฎ 5 นาที) • M1 wick sweep" style="opacity:${sweepOn ? '1' : '0.45'};">${sweepOn ? '✓' : '✕'} 🧹 กวาดไส้ M1</button>`);
+    guardsEl.querySelector('.sweep-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ wickSweep: latestTradingState?.wickSweepEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // โหมดแนวย่อย M1 ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const microOn = state.microSrEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs microsr-btn ${microOn ? 'active' : ''}" data-tip="ชนแนวรับ Buy ชนแนวต้าน Sell ปิดที่แนวฝั่งตรงข้าม (แทนกฎ 5 นาที) • M1 micro levels" style="opacity:${microOn ? '1' : '0.45'};">${microOn ? '✓' : '✕'} 📶 แนวย่อย M1</button>`);
