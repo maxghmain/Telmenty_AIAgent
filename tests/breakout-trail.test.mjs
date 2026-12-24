@@ -390,3 +390,13 @@ test('โหมดตรงข้าม: สัญญาณ Buy เปิด Sel
   await run(101500);
   assert.equal(mine().length, 0, 'closed at the reverse level without opening the other side');
 });
+
+test('bears filter turns a buy into sell only when bears are -1 or lower', async () => {
+  const { createRequire } = await import('node:module');
+  const { bearSellAllows } = createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
+  const assert = (await import('node:assert/strict')).default;
+  assert.equal(bearSellAllows('BUY', -1), false);
+  assert.equal(bearSellAllows('BUY', -0.9), true);
+  assert.equal(bearSellAllows('BUY', null), true);
+  assert.equal(bearSellAllows('SELL', -5), true);
+});

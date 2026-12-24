@@ -2748,6 +2748,14 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
+    // กรองแรง Bear: Bear -1 ขึ้นไป เปิดได้แค่ Sell (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const bearOn = state.bearSellEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs bearsell-btn ${bearOn ? 'active' : ''}" data-tip="แรง Bear -1 ขึ้นไป ไม้ Buy เปลี่ยนเป็น Sell • Strong Bears: sell only" style="opacity:${bearOn ? '1' : '0.45'};">${bearOn ? '✓' : '✕'} 🐻 แรง Bear</button>`);
+    guardsEl.querySelector('.bearsell-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ bearSell: latestTradingState?.bearSellEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // โหมดเทรนด์: บอทเลือกเองว่าตลาดแคบหรือมีเทรนด์ (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const modeOn = state.trendModeEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs trendmode-btn ${modeOn ? 'active' : ''}" data-tip="มีเทรนด์: เข้าตามเทรนด์ต่อ ไม่รอแนวรับ/ต้าน • Trend mode: keep following the trend" style="opacity:${modeOn ? '1' : '0.45'};">${modeOn ? '✓' : '✕'} 🧭 โหมดเทรนด์</button>`);
