@@ -20,6 +20,7 @@ const crypto = require('node:crypto');
 const { exec, execFile, spawn } = require('node:child_process');
 const { runPythonScript } = require('./pythonRunner.cjs');
 const { AutoTradingEngine, fetchYahooCandles, formatBacktestToCsv, formatBacktestToHtml } = require('./tradingEngine.cjs');
+const { buildAiPlanPrompt } = require('./aiPlan.cjs');
 const { BROKER_MT5_CATALOG, findBrokerMt5TerminalPath, downloadAndInstallBrokerMt5, listAvailableMt5Brokers, findMt5TerminalPath, installMt5Package, ensureMt5PythonReady, checkMt5Prerequisites, downloadAndInstallExnessMt5, stopMt5Daemon, setMt5BridgeLogger } = require('./mt5Bridge.cjs');
 const mt5BridgeApi = require('./mt5Bridge.cjs');
 const { createHubTrader } = require('./hubTrader.cjs');
@@ -3943,6 +3944,51 @@ async function askAiChartVision({ marketId, analysis, candles = [] }) {
   }
 }
 
+/**
+ * ถามแผนราคา Buy/Sell จาก AI (สวิตช์ AI Vision สั่งเข้าไม้) แนบภาพกราฟที่วาดจากแท่งของโบรกเกอร์เอง
+ * ไม่ใช้ภาพจาก TradingView เพราะราคาคนละแหล่งกับที่ส่งคำสั่ง (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+ */
+async function askAiPlan({ marketId, price, atr, bars = [] }) {
+  const cloudState = cloudClient.getPublicState();
+  const entries = await readKeyVault().catch(() => []);
+  const keys = entries.filter((e) => isKeyPoolEligible(e, Date.now()) && VISION_PROVIDERS.has(String(e.provider || '').toLowerCase()));
+  if (!cloudState.loggedIn && keys.length === 0) return { ok: false, error: 'ไม่มี AI ให้เรียก (ต้องล็อกอิน Cloud หรือใส่ API Key)' };
+  const images = [];
+  const svg = buildLocalChartSvgDataUrl(marketId, bars);
+  if (svg) {
+    try {
+      const win = ensureChartVisionWindow();
+      await win.loadURL(`data:${svg.mimeType};base64,${svg.base64}`);
+      const jpeg = (await win.webContents.capturePage()).toJPEG(78);
+      if (jpeg && jpeg.length > 4096) images.push({ mimeType: 'image/jpeg', base64: jpeg.toString('base64') });
+    } catch (err) {
+      logAppError('trading:aiPlanChart', err, { marketId });
+    }
+  }
+  const messages = [{ role: 'user', content: buildAiPlanPrompt({ marketId, price, atr, bars }), images }];
+  const system = 'คุณคือ AI Chart Vision Trader ตอบเป็น JSON เท่านั้น';
+  if (cloudState.loggedIn) {
+    const res = await cloudClient.callAiProxy({ messages, systemPrompt: system, purpose: 'TRADING_VISION', marketId, cacheKey: `TRADING_PLAN::${marketId}`, cacheTtlMs: 20_000 });
+    if (res?.ok && res.content) return { ok: true, text: String(res.content) };
+  }
+  for (const cand of keys) {
+    const key = decryptSecret(cand);
+    if (!key) continue;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const raw = await callProviderApi(cand, key, messages, system, null, controller.signal);
+      const text = String(raw?.text || raw || '').trim();
+      if (text) return { ok: true, text };
+    } catch {
+      // ลองคีย์ถัดไป
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { ok: false, error: 'AI ไม่ตอบ' };
+}
+
 function ensureTradingEngine(profileId = activeTradingProfileId) {
   const pid = normalizeProfileId(profileId);
   let eng = tradingEngines.get(pid);
@@ -3958,6 +4004,7 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,
+      askAiPlan,
       isAuthorizedFn: () => cloudClient.getPublicState().tradingUnlocked,
       onAuthPaused: async () => {
         if (!cloudClient.getPublicState().hasToken) return;
@@ -4029,6 +4076,7 @@ function ensureHubTrader() {
       askAiAnalyst: askTradingAiAnalyst,
       askAiTrailingSl,
       askAiChartVision,
+      askAiPlan,
       isAuthorizedFn: () => hubTraderService.isEnabled() && cloudClient.getPublicState().tradingUnlocked,
       // อ่าน Brain ส่วนกลางได้ แต่ไม่ส่งผลเทรดของ User ขึ้นไปปนกับประวัติของ Admin
       fetchCloudBrain: () => cloudClient.fetchBrain(),

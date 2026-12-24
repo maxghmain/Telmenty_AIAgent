@@ -2748,6 +2748,14 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
+    // AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const aiPlanOn = state.aiPlanEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs aiplan-btn ${aiPlanOn ? 'active' : ''}" data-tip="AI บอกราคา Buy/Sell พร้อม SL/TP แล้วเปิดไม้เมื่อราคาถึง (แทนกฎ 5 นาที) • AI Vision orders" style="opacity:${aiPlanOn ? '1' : '0.45'};">${aiPlanOn ? '✓' : '✕'} 👁️ AI สั่งเข้าไม้</button>`);
+    guardsEl.querySelector('.aiplan-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ aiPlan: latestTradingState?.aiPlanEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // กันหน้าทุนแล้วเลื่อน SL ตามกำไร ใช้แทนการย่อ 30% (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const trailOn = state.slTrailEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sltrail-btn ${trailOn ? 'active' : ''}" data-tip="กำไรถึง 2 แท่ง M5 กันหน้าทุน แล้วเลื่อน SL ตามห่าง 2 แท่ง (แทนย่อ 30%) • Break-even and trailing stop" style="opacity:${trailOn ? '1' : '0.45'};">${trailOn ? '✓' : '✕'} 🔒 เลื่อน SL</button>`);

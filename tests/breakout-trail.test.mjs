@@ -425,3 +425,28 @@ test('trailing stop starts at two ranges, locks break-even and follows the peak'
   assert.equal(trailFloor(20, 10), 0.5);
   assert.equal(trailFloor(35, 10), 15);
 });
+
+test('AI plan: rejects bad prices, waits for the entry and opens with its stop and target', async (t) => {
+  const { createRequire } = await import('node:module');
+  const { parseAiPlan, aiPlanHit } = createRequire(import.meta.url)('../electron/aiPlan.cjs');
+  const reply = JSON.stringify({ buyAt: 99950, buySl: 99800, buyTp: 100250, sellAt: 100300, sellSl: 100200, sellTp: 100000, confidence: 80 });
+  const plan = parseAiPlan(reply, 100050, 100);
+  assert.deepEqual(plan.sides.map((s) => [s.side, s.when]), [['BUY', 'below']]);
+  assert.equal(aiPlanHit(plan, 100000), null);
+  assert.equal(aiPlanHit(plan, 99940).side, 'BUY');
+  assert.equal(parseAiPlan(reply.replace('80', '40'), 100050, 100), null);
+  assert.equal(parseAiPlan('not json', 100050, 100), null);
+  const engine = await makeEngine(t, { askAiPlan: async () => ({ ok: true, text: reply }) });
+  await engine.setStrategyConfig({ aiPlan: true });
+  const run = (price) => engine.runAiPlanCycle({ marketId: 'BTCUSD', spec: TRADING_MARKETS.BTCUSD, candles: flatM1(120), livePrice: price });
+  const mine = () => engine.ledger.openPositions.filter((p) => p.marketId === 'BTCUSD');
+  await run(100050);
+  await new Promise((resolve) => setImmediate(resolve));
+  await run(100000);
+  assert.equal(mine().length, 0);
+  await run(99940);
+  assert.deepEqual([mine()[0].side, mine()[0].stopLoss, mine()[0].takeProfit], ['BUY', 99800, 100250]);
+  await run(100260);
+  assert.equal(engine.ledger.closedTrades[0].closeReason, 'AI_PLAN_TP');
+  assert.equal(mine().length, 0);
+});

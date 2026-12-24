@@ -471,6 +471,7 @@ const {
   startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry, trailFloor
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
+const { AI_PLAN_ID, AI_PLAN_CONFIG, parseAiPlan, aiPlanHit } = require('./aiPlan.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
 
@@ -4971,7 +4972,7 @@ class AutoTradingEngine {
     }
   }
 
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, minScanIntervalMs = 0 }) {
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, askAiPlan, minScanIntervalMs = 0 }) {
     this.dataDir = dataDir;
     this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
@@ -4985,6 +4986,7 @@ class AutoTradingEngine {
     this.askAiAnalyst = typeof askAiAnalyst === 'function' ? askAiAnalyst : null;
     this.askAiTrailingSl = typeof askAiTrailingSl === 'function' ? askAiTrailingSl : null;
     this.askAiChartVision = typeof askAiChartVision === 'function' ? askAiChartVision : null;
+    this.askAiPlan = typeof askAiPlan === 'function' ? askAiPlan : null;
     this.isAuthorizedFn = typeof isAuthorizedFn === 'function' ? isAuthorizedFn : () => true;
     this.onAuthPausedFn = typeof onAuthPaused === 'function' ? onAuthPaused : null;
     this.lastAuthPauseNoticeAt = 0;
@@ -6250,7 +6252,7 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, breakout } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6262,6 +6264,7 @@ class AutoTradingEngine {
     if (typeof bearSell === 'boolean') this.ledger.bearSellEnabled = bearSell;
     if (typeof confirmClose === 'boolean') this.ledger.confirmCloseEnabled = confirmClose;
     if (typeof slTrail === 'boolean') this.ledger.slTrailEnabled = slTrail;
+    if (typeof aiPlan === 'boolean') this.ledger.aiPlanEnabled = aiPlan;
     if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
@@ -6597,6 +6600,143 @@ class AutoTradingEngine {
     }
     this.breakoutM15[marketId] = { at: Date.now(), bars: good ? good.bars : bars, good, failed: true };
     return this.breakoutM15[marketId].bars;
+  }
+
+  /**
+   * AI Vision สั่งเข้าไม้ (สวิตช์ ค่าเริ่มต้นปิด): ใช้แทนกฎ 5 นาที ถามแผนราคาจาก AI แล้วเปิดไม้เมื่อราคาถึง
+   * ปิดไม้ด้วย SL/TP ที่โบรกเกอร์ตามแผน ไม่เลื่อนและไม่กลับฝั่ง (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+   */
+  async runAiPlanCycle({ marketId, spec, candles = [], livePrice = 0, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
+    const nowMs = Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec) return;
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    if (isMt5 && feedSource !== 'MT5_REALTIME') return;
+    const m5Bars = aggregateM1ToM5Candles(candles);
+    const levels = breakoutLevels(m5Bars);
+    if (!levels || nowMs - levels.barTime > 3 * BREAKOUT_CONFIG.barMs) return;
+    this.runtimeCandles[marketId] = candles.slice(-120);
+    if (!this.aiPlans) this.aiPlans = {};
+    const state = this.aiPlans[marketId] || (this.aiPlans[marketId] = { askedAt: 0, plan: null, busy: false, note: '' });
+
+    // 1) ซิงค์ไม้ที่โบรกเกอร์ปิดแล้ว (SL/TP ตามแผน)
+    const kept = [];
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId || pos.planUsed !== AI_PLAN_ID) { kept.push(pos); continue; }
+      if (isMt5) {
+        const live = liveMt5Positions.find((p) => Number(p.ticket) === Number(pos.mt5Ticket));
+        if (live) { pos.mt5Profit = Number(live.profit) || 0; kept.push(pos); continue; }
+        if (!mt5PositionsSynced || !pos.mt5Ticket) { kept.push(pos); continue; }
+        const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+        const confirmed = Boolean(deal?.ok) && deal.closed !== false && Number(deal.closePrice) > 0;
+        if (!confirmed) {
+          if (!pos.mt5MissingSince) pos.mt5MissingSince = nowMs;
+          if (nowMs - Number(pos.mt5MissingSince) < 120_000) { kept.push(pos); continue; }
+        }
+        const exact = confirmed && Number.isFinite(Number(deal.netProfit)) ? Number(deal.netProfit) : null;
+        this.closePositionRecord(pos, confirmed ? Number(deal.closePrice) : price, confirmed && deal.dealReason ? `MT5_${deal.dealReason}_HIT` : 'MT5_CLOSED_SYNC', { exactPnlUsd: exact });
+        continue;
+      }
+      const dir = pos.side === 'BUY' ? 1 : -1;
+      if ((price - pos.stopLoss) * dir <= 0) { this.closePositionRecord(pos, price, 'AI_PLAN_SL'); continue; }
+      if ((price - pos.takeProfit) * dir >= 0) { this.closePositionRecord(pos, price, 'AI_PLAN_TP'); continue; }
+      kept.push(pos);
+    }
+    this.ledger.openPositions = kept;
+    const mine = kept.find((p) => p.marketId === marketId);
+
+    // 2) ถามแผนใหม่เมื่อไม่มีไม้ ไม่บล็อกรอบสแกน
+    if (isMarketEnabled && !mine && !state.busy && this.askAiPlan && nowMs - state.askedAt >= AI_PLAN_CONFIG.refreshMs) {
+      state.askedAt = nowMs;
+      state.busy = true;
+      this.askAiPlan({ marketId, price, atr: Number(levels.atr.toFixed(spec.decimals)), bars: m5Bars.slice(0, -1) })
+        .then((res) => {
+          state.plan = res?.ok ? parseAiPlan(res.text, price, levels.atr) : null;
+          if (state.plan) state.plan.at = Date.now();
+          state.note = state.plan ? '' : (res?.ok ? 'AI ยังไม่เห็นจุดเข้าที่ผ่านเกณฑ์' : `เรียก AI ไม่สำเร็จ: ${res?.error || 'ไม่ทราบสาเหตุ'}`);
+        })
+        .catch((err) => { state.plan = null; state.note = `เรียก AI ไม่สำเร็จ: ${err?.message || err}`; })
+        .finally(() => { state.busy = false; });
+    }
+    if (state.plan && nowMs - state.plan.at > AI_PLAN_CONFIG.expireMs) state.plan = null;
+
+    // 3) ข้อความและเส้นบนหน้าเทรด
+    const show = (v) => Number(v).toFixed(spec.decimals);
+    const sides = state.plan?.sides || [];
+    const lines = sides.map((s) => `${s.side} ที่ ${show(s.entry)} (SL ${show(s.sl)} / TP ${show(s.tp)})`);
+    const status = mine
+      ? (mine.planUsed === AI_PLAN_ID ? `ถือ ${mine.side} ตามแผน AI • ปิดเมื่อชน SL ${show(mine.stopLoss)} หรือ TP ${show(mine.takeProfit)}` : `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`)
+      : (!isMarketEnabled ? 'คู่นี้ปิดอยู่ ไม่เข้าไม้'
+        : (!this.askAiPlan ? 'ยังไม่มี AI ให้ถาม ต้องล็อกอิน Cloud หรือใส่ API Key'
+          : (sides.length ? `รอราคาตามแผน AI: ${lines.join(' หรือ ')}` : (state.note || 'กำลังถามแผนจาก AI'))));
+    const reasons = [status, ...(state.plan?.reasonTh ? [`👁️ AI ${state.plan.confidence}%: ${state.plan.reasonTh}`] : [])];
+    if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+    this.ledger.latestAnalyses[marketId] = {
+      ...(this.ledger.latestAnalyses[marketId] || {}),
+      marketId,
+      price,
+      signal: 'HOLD',
+      confirmedSignal: 'HOLD',
+      zoneStatus: 'AI_PLAN',
+      reasons,
+      botStatus: status,
+      botThinking: reasons,
+      chartLines: { supports: sides.filter((s) => s.side === 'BUY').map((s) => Number(show(s.entry))), resistances: sides.filter((s) => s.side === 'SELL').map((s) => Number(show(s.entry))), wedge: null },
+      recentCandles: this.runtimeCandles[marketId],
+      chartFrames: await this.chartFrames(marketId, candles, mt5Auth),
+      paused: false,
+      disabledByUser: !isMarketEnabled,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+
+    // 4) ราคาถึงแผน: ส่งคำสั่งพร้อม SL/TP ไม้เดียวต่อคู่
+    if (this.scanAbortRequested || !isMarketEnabled || mine || !state.plan) return;
+    const hit = aiPlanHit(state.plan, price);
+    if (!hit || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+    if (!this.tradableMarkets().includes(marketId)) return;
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+    const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    const sl = Number(show(hit.sl));
+    const tp = Number(show(hit.tp));
+    let entryPrice = Number(show(price));
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await this.sendBotOrder({ symbol: marketId, side: hit.side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        state.errAt = nowMs;
+        this.pushActivity('MT5_ERROR', marketId, `AI Vision เปิด ${hit.side} ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:aiPlanOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side: hit.side, lot });
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      brokerSymbol = res.symbol || marketId;
+    }
+    state.plan = null; // แผนหนึ่งใช้ได้ไม้เดียว ปิดแล้วถามใหม่
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_aip_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: M5_ONLY_TIMEFRAME,
+      planUsed: AI_PLAN_ID,
+      side: hit.side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      units: computePositionUnits(marketId, lot, isCent),
+      srManaged: true,
+      slTrailCount: 0,
+      strategyPrinciple: `${AI_PLAN_ID} • ${hit.side} ที่ ${show(hit.entry)} ตามแผน AI`,
+      reasons,
+      openedAt: new Date(nowMs).toISOString()
+    });
+    this.pushActivity('AI_PLAN_OPEN', marketId, `AI Vision เปิด ${hit.side} ${lot} lot @ ${entryPrice} | SL ${sl} | TP ${tp}`);
   }
 
   async runBreakoutCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
@@ -8713,6 +8853,15 @@ class AutoTradingEngine {
           marketId, price: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
           mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, candles
         })) continue;
+        // สวิตช์ AI Vision สั่งเข้าไม้ ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+        // ยังถือไม้ AI อยู่ ต้องดูแลต่อจนปิดแม้สวิตช์ถูกปิดแล้ว
+        const aiHeld = (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed === AI_PLAN_ID);
+        if (aiHeld || (this.isBreakoutOn(marketId) && this.ledger.aiPlanEnabled === true)) {
+          await this.runAiPlanCycle({
+            marketId, spec, candles, livePrice, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
+          });
+          continue;
+        }
         if (this.isBreakoutOn(marketId)) {
           await this.runBreakoutCycle({
             marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, isMarketEnabled, feedSource
