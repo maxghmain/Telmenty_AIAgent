@@ -417,11 +417,11 @@ test('wait for the M1 close: follow a real break, fade a wick', async () => {
   assert.equal(confirmEntry({ high: 102, low: 95, close: 101 }, 99, levels), null);
 });
 
-test('trailing stop starts at two ranges, locks break-even and follows the peak', async () => {
+test('trailing stop starts at one range, locks break-even and follows the peak', async () => {
   const { createRequire } = await import('node:module');
   const { trailFloor } = createRequire(import.meta.url)('../electron/breakoutTrail.cjs');
   const assert = (await import('node:assert/strict')).default;
-  assert.equal(trailFloor(19, 10), null);
-  assert.equal(trailFloor(20, 10), 0.5);
+  assert.equal(trailFloor(9, 10), null);
+  assert.equal(trailFloor(10, 10), 0.5);
   assert.equal(trailFloor(35, 10), 15);
 });
