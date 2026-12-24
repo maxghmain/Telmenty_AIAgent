@@ -22,6 +22,9 @@ const BREAKOUT_CONFIG = {
   // แรง Bear ถึงค่านี้เปิดได้แค่ Sell แยกตามคู่ คู่ที่ไม่มีค่าไม่กรอง เลือกจากระดับที่เกิดบ่อยและราคาลงต่อเฉลี่ยมากสุด
   // (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง เดิม -1 ทุกคู่ แล้วทอง -2 ก่อนลดเป็น -1.4)
   bearsSellOnly: { XAUUSD: -1.4, BTCUSD: -50 },
+  trailStartAtr: 2, // เลื่อน SL (สวิตช์): กำไรวิ่งถึง 2 แท่ง M5 จึงเริ่ม
+  trailGapAtr: 2, // ตามห่างยอดกำไรเท่านี้
+  trailLockAtr: 0.05, // กันหน้าทุน: ล็อกกำไรอย่างน้อยเท่านี้
   stopAtr: 1, // SL กันเหนียวอยู่เลยจุดกลับฝั่งออกไปเท่านี้
   targetAtr: 5, // TP กันเหนียวห่างจากราคา
   pushAtr: 2, // ราคาเข้าใกล้ TP เท่านี้ให้เลื่อน TP ออก
@@ -88,7 +91,7 @@ function trendDirection(closedM5, config = BREAKOUT_CONFIG) {
  * แสดงอย่างเดียว ไม่มีผลต่อการตัดสินใจเทรด (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  * pos = ไม้ของคู่นี้ที่บอทถืออยู่ (ไม่มีส่งว่าง), sr = แนวที่รอหลังรอบกำไร (ไม่ได้รอส่งว่าง)
  */
-function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId, confirm }) {
+function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wedge, trend, pos, sr, waiting, debt, startMove = 0, hold, inverse, bears, marketId, confirm, trailOn }) {
   const show = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? Number(v).toFixed(digits) : '-');
   const market = sideways ? 'แคบ (ไซด์เวย์)' : (trendDir ? `มีเทรนด์${trendDir === 'BUY' ? 'ขึ้น' : 'ลง'}` : 'ข้อมูลยังไม่พอ');
   const out = [`ตลาด: ${market} • โหมดเทรนด์${trendMode ? 'เปิด' : 'ปิด'}`];
@@ -99,7 +102,11 @@ function botThinking({ price, digits, levels, sideways, trendDir, trendMode, wed
     const dir = pos.side === 'BUY' ? 1 : -1;
     const entry = Number(pos.entryPrice);
     const peak = Number(pos.peakMove || 0);
-    out.push(peak >= startMove
+    const floor = trailOn ? trailFloor(peak, levels.atr) : null;
+    if (trailOn) out.push(floor === null
+      ? `กันทุน: รอกำไรวิ่งถึง ${show(BREAKOUT_CONFIG.trailStartAtr * levels.atr)} ก่อนเลื่อน SL`
+      : `เลื่อน SL แล้ว: ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * floor)}`);
+    else out.push(peak >= startMove
       ? `เก็บกำไร: สูงสุด ${show(peak)} ปิดเมื่อราคา${dir > 0 ? 'ลง' : 'ขึ้น'}ถึง ${show(entry + dir * peak * (1 - BREAKOUT_CONFIG.retrace))}`
       : `เก็บกำไร: รอกำไรวิ่งถึง ${show(startMove)} ก่อนเริ่มจับยอด`);
     out.push(`ฝั่งผิดทาง: ปิดเมื่อราคาถึง ${show(pos.reverseLevel)}`);
@@ -219,6 +226,15 @@ function confirmEntry(bar, price, levels) {
   const beyond = up ? price > line : price < line;
   if (broke !== beyond) return null;
   return { signal: up ? 'BUY' : 'SELL', fade: !broke };
+}
+
+/**
+ * กันหน้าทุนแล้วเลื่อน SL ตามยอดกำไร (สวิตช์ ใช้แทนการย่อ 30%) คืนระยะกำไรที่ล็อกไว้ หรือ null เมื่อยังไม่ถึงจุดเริ่ม
+ * (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
+ */
+function trailFloor(peakMove, atr, config = BREAKOUT_CONFIG) {
+  if (!(atr > 0) || !(peakMove >= config.trailStartAtr * atr)) return null;
+  return Math.max(config.trailLockAtr * atr, peakMove - config.trailGapAtr * atr);
 }
 
 const WEDGE_CONFIG = { bars: 48, swing: 2, points: 3, narrow: 0.8 };
@@ -390,4 +406,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { confirmEntry, bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { trailFloor, confirmEntry, bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

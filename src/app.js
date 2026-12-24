@@ -2748,6 +2748,14 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
+    // กันหน้าทุนแล้วเลื่อน SL ตามกำไร ใช้แทนการย่อ 30% (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const trailOn = state.slTrailEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs sltrail-btn ${trailOn ? 'active' : ''}" data-tip="กำไรถึง 2 แท่ง M5 กันหน้าทุน แล้วเลื่อน SL ตามห่าง 2 แท่ง (แทนย่อ 30%) • Break-even and trailing stop" style="opacity:${trailOn ? '1' : '0.45'};">${trailOn ? '✓' : '✕'} 🔒 เลื่อน SL</button>`);
+    guardsEl.querySelector('.sltrail-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ slTrail: latestTradingState?.slTrailEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // รอแท่ง 1 นาทีปิด: บอทเลือกตามหรือสวนเอง (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const confirmOn = state.confirmCloseEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs confirm-btn ${confirmOn ? 'active' : ''}" data-tip="ปิดเลยแนว = ตาม / แตะแล้วปิดกลับ = สวน (แทนโหมดตรงข้าม) • Wait for the M1 close" style="opacity:${confirmOn ? '1' : '0.45'};">${confirmOn ? '✓' : '✕'} ⏱ รอแท่งปิด</button>`);

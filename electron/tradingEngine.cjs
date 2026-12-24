@@ -468,7 +468,7 @@ const M1_TIMEFRAME = 'M1';
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 const {
-  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry
+  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry, trailFloor
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
@@ -6250,7 +6250,7 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, breakout } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, breakout } = {}) {
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6261,6 +6261,7 @@ class AutoTradingEngine {
     if (typeof inverseMode === 'boolean') this.ledger.inverseModeEnabled = inverseMode;
     if (typeof bearSell === 'boolean') this.ledger.bearSellEnabled = bearSell;
     if (typeof confirmClose === 'boolean') this.ledger.confirmCloseEnabled = confirmClose;
+    if (typeof slTrail === 'boolean') this.ledger.slTrailEnabled = slTrail;
     if (typeof srStop === 'boolean') this.ledger.srStopEnabled = srStop;
     if (typeof cloudGuard === 'boolean') this.ledger.cloudGuardEnabled = cloudGuard;
     if (typeof chaseGuard === 'boolean') this.ledger.chaseGuardEnabled = chaseGuard;
@@ -6673,7 +6674,10 @@ class AutoTradingEngine {
 
       // ขาดทุนสะสมทยอยคืนทีละไม้ ไม่ต้องรอไม้เดียวคืนครบ (20 ธ.ค. 2026 ผู้ใช้สั่ง)
       // ตัดกำไรแบบเดิม ย่อ 30% หลังถึงเกณฑ์จับยอด และกลับฝั่งตามราคาอย่างเดียว ไม่ใช้ Bears (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
-      const peakExit = isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
+      // สวิตช์กันทุน + เลื่อน SL ใช้แทนการย่อ 30% (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+      const trailOn = this.ledger.slTrailEnabled === true;
+      const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
+      const peakExit = trailOn ? floor !== null && move <= floor : isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
       const reverse = !peakExit && isReverseHit(pos.side, price, pos.reverseLevel);
       if (peakExit || reverse) {
         let ok = true;
@@ -6685,7 +6689,7 @@ class AutoTradingEngine {
         const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
         // ปิดเก็บกำไรแล้วหยุดดูท่าที รอเข้าสูตรรอบใหม่
         if (peakExit) startPeakHold(state, levels.barTime);
-        this.closePositionRecord(pos, fill.exitPx, peakExit ? 'BREAKOUT_PEAK_RETRACE' : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
+        this.closePositionRecord(pos, fill.exitPx, peakExit ? (trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE') : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
         this.pushActivity('BREAKOUT_CLOSE', marketId, peakExit
           ? `ปิดเก็บกำไร ${pos.side}: ราคาวิ่งเข้าทางสุด ${pos.peakMove.toFixed(spec.decimals)} ย่อเหลือ ${move.toFixed(spec.decimals)}`
           : `ปิด ${pos.side} กลับฝั่ง: ราคา ${price} ทะลุ ${pos.reverseLevel.toFixed(spec.decimals)}`);
@@ -6699,6 +6703,15 @@ class AutoTradingEngine {
       }
 
       const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals, minDist });
+      // เลื่อน SL ที่โบรกเกอร์มาที่ระดับล็อกด้วย เผื่อโปรแกรมล่ม เลื่อนเข้าหากำไรเท่านั้น
+      if (floor !== null) {
+        const dir = pos.side === 'BUY' ? 1 : -1;
+        const lock = Number((Number(pos.entryPrice) + dir * floor).toFixed(spec.decimals));
+        if ((price - lock) * dir > minDist && (!(stops.sl > 0) || (lock - stops.sl) * dir > 0)) {
+          stops.sl = lock;
+          stops.changed = stops.changed || lock !== Number(pos.stopLoss || 0);
+        }
+      }
       if (stops.changed && nowMs - Number(pos.stopsTriedAt || 0) >= M1_ENGULF_BOUNCE_CONFIG.slModifyCooldownMs) {
         pos.stopsTriedAt = nowMs;
         let ok = true;
@@ -6752,12 +6765,12 @@ class AutoTradingEngine {
     this.ledger.latestAnalyses[marketId].botThinking = botThinking({
       price, digits: spec.decimals, levels, sideways: isSideways(m5Closed), trendDir: trendDirection(m5Closed), trendMode: this.ledger.trendModeEnabled === true,
       wedge: this.ledger.wedgeWaitEnabled === true ? wedge : null, trend, pos: mine?.planUsed === BREAKOUT_PLAN_ID ? mine : null,
-      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears, marketId, confirm: this.ledger.confirmCloseEnabled === true
+      sr, waiting, debt, startMove: startMoveFor(marketId, levels.atr), hold: Boolean(state.hold), inverse: this.ledger.inverseModeEnabled === true, bears, marketId, confirm: this.ledger.confirmCloseEnabled === true, trailOn: this.ledger.slTrailEnabled === true
     });
     if (mine) {
       say(mine.planUsed !== BREAKOUT_PLAN_ID
         ? `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`
-        : `ถือ ${mine.side}${mine.inverted ? ' (โหมดตรงข้าม)' : ''} (เข้าเพราะ${ENTRY_TEXT[mine.entryBy] || 'กฎ 5 นาที'}) • ${Number(mine.peakMove || 0) >= startMoveFor(marketId, levels.atr) ? 'กำลังจับยอด ปิดเมื่อกำไรย่อ 30%' : 'รอกำไรถึงเกณฑ์จับยอด'} • กลับฝั่งถ้าราคาทะลุอีกด้าน`);
+        : `ถือ ${mine.side}${mine.inverted ? ' (โหมดตรงข้าม)' : ''} (เข้าเพราะ${ENTRY_TEXT[mine.entryBy] || 'กฎ 5 นาที'}) • ${this.ledger.slTrailEnabled === true ? (trailFloor(Number(mine.peakMove || 0), levels.atr) === null ? 'รอกำไรถึงจุดเลื่อน SL' : 'เลื่อน SL ตามกำไรแล้ว') : (Number(mine.peakMove || 0) >= startMoveFor(marketId, levels.atr) ? 'กำลังจับยอด ปิดเมื่อกำไรย่อ 30%' : 'รอกำไรถึงเกณฑ์จับยอด')} • กลับฝั่งถ้าราคาทะลุอีกด้าน`);
     } else if (!isMarketEnabled) say('คู่นี้ปิดอยู่ ไม่เข้าไม้');
     else if (closedNow) say(state.hold ? 'ปิดเก็บกำไรแล้ว หยุดดูก่อน รอสัญญาณรอบใหม่' : 'เพิ่งปิดไม้ รอรอบถัดไป');
 
@@ -10450,9 +10463,11 @@ class AutoTradingEngine {
               const move = profitAt(to) / units;
               pos.peakMove = Math.max(pos.peakMove, move);
               // RULE-28: ย่อ 30% หลังถึงเกณฑ์จับยอด และกลับฝั่งตามราคาอย่างเดียว เหมือนเทรดจริง
-              if (isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) {
-                const keep = pos.peakMove * (1 - BREAKOUT_CONFIG.retrace) + spread;
-                close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, 'BREAKOUT_PEAK_RETRACE', idx, at);
+              const trailOn = this.ledger.slTrailEnabled === true;
+              const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
+              if (trailOn ? floor !== null && move <= floor : isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) {
+                const keep = (trailOn ? floor : pos.peakMove * (1 - BREAKOUT_CONFIG.retrace)) + spread;
+                close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE', idx, at);
                 closedByPeak = true;
                 startPeakHold(cycle, key);
               } else if (isReverseHit(pos.side, to, pos.reverseLevel)) {
