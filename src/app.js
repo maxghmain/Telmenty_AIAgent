@@ -2763,6 +2763,14 @@ function renderTradingMonitor(state) {
       };
     }
 
+    // โหมดแนวย่อย M1 ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
+    const microOn = state.microSrEnabled === true;
+    guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs microsr-btn ${microOn ? 'active' : ''}" data-tip="ชนแนวรับ Buy ชนแนวต้าน Sell ปิดที่แนวฝั่งตรงข้าม (แทนกฎ 5 นาที) • M1 micro levels" style="opacity:${microOn ? '1' : '0.45'};">${microOn ? '✓' : '✕'} 📶 แนวย่อย M1</button>`);
+    guardsEl.querySelector('.microsr-btn').onclick = async () => {
+      const st = await api.setTradingStrategyConfig?.({ microSr: latestTradingState?.microSrEnabled !== true });
+      if (st) renderTradingStudio(st);
+    };
+
     // โหมดแท่งอิ่ม ใช้แทนกฎ 5 นาที (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) ค่าเริ่มต้นปิด
     const fullBarOn = state.fullBarEnabled === true;
     guardsEl.insertAdjacentHTML('beforeend', `<button type="button" class="icon-btn btn-xs fullbar-btn ${fullBarOn ? 'active' : ''}" data-tip="หลังแท่งอิ่ม แท่งใหม่เปิดสีเดิมให้ตาม กลับสีให้ปิด (แทนกฎ 5 นาที) • Full candle mode" style="opacity:${fullBarOn ? '1' : '0.45'};">${fullBarOn ? '✓' : '✕'} 🟩 แท่งอิ่ม</button>`);

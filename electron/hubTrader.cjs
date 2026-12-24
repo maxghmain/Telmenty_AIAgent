@@ -39,7 +39,7 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar', 'microSr'];
 // กฎเดิมของแท่ง 5 นาที บัญชีที่ยังไม่เคยตั้งค่าถือว่าเปิด
 const HUB_DEFAULT_ON = new Set(['peakClose', 'reverseFlip', 'levelWait', 'closeGuard']);
 

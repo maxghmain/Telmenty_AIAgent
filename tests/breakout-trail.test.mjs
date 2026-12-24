@@ -511,3 +511,19 @@ test('backtest replays the full candle mode', async (t) => {
   const report = await engine.runSevenDayBacktest({ days: 1, marketId: 'BTCUSD', backtestLot: 0.01, backtestBalance: 1000, candlesByMarket: { BTCUSD: candles } });
   assert.ok(report.exportTrades.some((x) => x.planUsed === 'M5_FULL_BAR'), 'expected full candle trades');
 });
+
+test('micro levels: finds M1 pivots, buys support and targets resistance', async () => {
+  const { createRequire } = await import('node:module');
+  const { microLevels, microSignal, microPlan } = createRequire(import.meta.url)('../electron/microSr.cjs');
+  const bars = Array.from({ length: 60 }, () => ({ high: 105, low: 100, close: 102 }));
+  bars[20].low = 90;
+  bars[35].high = 120;
+  const levels = microLevels(bars);
+  assert.deepEqual([levels.supports, levels.resistances], [[90], [120]]);
+  const hit = microSignal(levels, 100, 90);
+  assert.deepEqual([hit.side, hit.level, hit.entry], ['BUY', 90, 90.5]);
+  assert.equal(microSignal(levels, 100, 100), null);
+  assert.deepEqual(microPlan(levels, hit), { sl: 75, tp: 119.5 });
+  bars[50].close = 85;
+  assert.deepEqual(microLevels(bars).supports, []);
+});
