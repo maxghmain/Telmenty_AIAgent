@@ -474,7 +474,7 @@ const {
 const { AI_PLAN_ID, AI_PLAN_CONFIG, parseAiPlan, aiPlanHit } = require('./aiPlan.cjs');
 const { FULL_BAR_PLAN_ID, FULL_BAR_CONFIG, fullBarSide, fullBarEntry, fullBarExit, fullBarExitHit } = require('./fullBar.cjs');
 const { MICRO_PLAN_ID, microLevels, microSignal, microPlan } = require('./microSr.cjs');
-const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal, sweepTarget } = require('./wickSweep.cjs');
+const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal } = require('./wickSweep.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
 
@@ -6616,7 +6616,7 @@ class AutoTradingEngine {
   }
 
   /**
-   * โหมดกวาดไส้ M1 (สวิตช์ ค่าเริ่มต้นปิด): เข้าระหว่างแท่งเมื่อกวาดไส้แล้วย้อน ปิดเมื่อทิ่มเลยไส้แท่งฝั่งถูก
+   * โหมดกวาดไส้ M1 (สวิตช์ ค่าเริ่มต้นปิด): เปิดและปิดด้วยรูป 2 แท่งเท่านั้น เจอคู่ตรงข้ามจึงปิดแล้วกลับฝั่ง
    * (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
    */
   async runWickSweepCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
@@ -6635,7 +6635,9 @@ class AutoTradingEngine {
     if (!this.sweepState) this.sweepState = {};
     const state = this.sweepState[marketId] || (this.sweepState[marketId] = { bar: 0, errAt: 0 });
 
-    // 1) ดูแลไม้: ซิงค์ผลปิดจากโบรกเกอร์ แล้วปิดกำไรเมื่อถึงเป้า
+    // 1) ดูแลไม้: ซิงค์ผลปิดจากโบรกเกอร์ แล้วปิดเมื่อเจอรูป 2 แท่งฝั่งตรงข้าม
+    const prev = closed[closed.length - 1];
+    const hit = sweepSignal(prev, cur, price);
     const kept = [];
     let closedNow = false;
     for (const pos of (this.ledger.openPositions || [])) {
@@ -6656,29 +6658,28 @@ class AutoTradingEngine {
       if (isMt5 && !live) { kept.push(pos); continue; }
       if (live && Number.isFinite(Number(live.profit))) pos.mt5Profit = Number(live.profit);
       const dir = pos.side === 'BUY' ? 1 : -1;
-      pos.target = sweepTarget(pos.side, closed.filter((b) => barMsOf(b) >= pos.entryBar), atr) ?? pos.target ?? null;
-      const take = pos.target !== null && (price - pos.target) * dir >= 0;
-      // บัญชีจำลองไม่มีโบรกเกอร์ตัด SL ให้
+      const flip = Boolean(hit) && hit.side !== pos.side;
+      // บัญชีจำลองไม่มีโบรกเกอร์ตัด SL ฉุกเฉินให้
       const stop = !isMt5 && (price - pos.stopLoss) * dir <= 0;
-      if (!take && !stop) { kept.push(pos); continue; }
+      if (!flip && !stop) { kept.push(pos); continue; }
       if (isMt5 && pos.mt5Ticket) {
         const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
         if (!res?.ok) { kept.push(pos); continue; }
       }
       const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
-      this.closePositionRecord(pos, fill.exitPx, take ? 'SWEEP_TARGET' : 'SWEEP_SL', { exactPnlUsd: fill.exactPnl });
-      this.pushActivity('SWEEP_CLOSE', marketId, `ปิด ${pos.side} ${take ? 'ถึงเป้า' : 'ชน SL'} ที่ ${price}`);
-      closedNow = true;
+      this.closePositionRecord(pos, fill.exitPx, flip ? 'SWEEP_OPPOSITE' : 'SWEEP_SL', { exactPnlUsd: fill.exactPnl });
+      this.pushActivity('SWEEP_CLOSE', marketId, `ปิด ${pos.side} ${flip ? 'เจอรูปฝั่งตรงข้าม' : 'ชน SL ฉุกเฉิน'} ที่ ${price}`);
+      // ปิดเพราะรูปตรงข้าม เปิดฝั่งใหม่ต่อได้เลย
+      if (!flip) closedNow = true;
     }
     this.ledger.openPositions = kept;
 
     // 2) เส้นและข้อความบนหน้าเทรด
     const show = (v) => Number(v).toFixed(spec.decimals);
-    const prev = closed[closed.length - 1];
     const green = Number(prev.close) > Number(prev.open);
     const mine = kept.find((p) => p.marketId === marketId);
     const status = mine
-      ? (mine.planUsed === SWEEP_PLAN_ID ? `ถือ ${mine.side} กวาดไส้ • SL ${show(mine.stopLoss)}${mine.target ? ` • ปิดกำไรที่ ${show(mine.target)}` : ' • รอแท่งฝั่งถูกปิดเพื่อกำหนดเป้า'}` : `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`)
+      ? (mine.planUsed === SWEEP_PLAN_ID ? `ถือ ${mine.side} กวาดไส้ • ปิดเมื่อเจอรูป ${mine.side === 'BUY' ? 'Sell' : 'Buy'} • SL ฉุกเฉิน ${show(mine.stopLoss)}` : `มีไม้ ${mine.side} ของคู่นี้เปิดอยู่ ไม่เปิดซ้อน`)
       : (!isMarketEnabled ? 'คู่นี้ปิดอยู่ ไม่เข้าไม้' : (green ? `รอขึ้นเลย ${show(prev.high)} แล้วย้อนลงเป็นแดงเพื่อ Sell` : `รอลงต่ำกว่า ${show(prev.low)} แล้วย้อนขึ้นเป็นเขียวเพื่อ Buy`));
     if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
     this.ledger.latestAnalyses[marketId] = {
@@ -6701,13 +6702,12 @@ class AutoTradingEngine {
 
     // 3) เข้าไม้: ไม้เดียวต่อคู่ แท่งละครั้ง
     if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine || state.bar === curMs) return;
-    const hit = sweepSignal(prev, cur, price);
     if (!hit || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
     if (!this.tradableMarkets().includes(marketId)) return;
     const dir = hit.side === 'BUY' ? 1 : -1;
     const minDist = Number(brokerCap?.minStopDist || 0);
-    let sl = Number(show(hit.extreme - dir * SWEEP_CONFIG.stopAtr * atr));
-    let tp = Number(show(price + dir * SWEEP_CONFIG.backstopTargetAtr * atr));
+    let sl = Number(show(price - dir * SWEEP_CONFIG.emergencyAtr * atr));
+    let tp = Number(show(price + dir * 2 * SWEEP_CONFIG.emergencyAtr * atr));
     if (Math.abs(price - sl) < minDist) return;
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
@@ -6744,7 +6744,6 @@ class AutoTradingEngine {
       initialStopLoss: sl,
       stopLoss: sl,
       takeProfit: tp,
-      target: null,
       entryBar: curMs,
       units: computePositionUnits(marketId, lot, isCent),
       srManaged: true,
@@ -11079,17 +11078,15 @@ class AutoTradingEngine {
             const signalBar = valid[idx - 1];
             const prior = valid[idx - 2];
             const atr = sweepAtr(valid.slice(Math.max(0, idx - 14), idx));
-            if (!pos && prior && atr > 0) {
-              const hit = sweepSignal(prior, signalBar, Number(signalBar.close));
-              const dir = hit?.side === 'BUY' ? 1 : -1;
-              const sl = hit ? hit.extreme - dir * SWEEP_CONFIG.stopAtr * atr : 0;
-              if (hit && (o - sl) * dir > 0) pos = { side: hit.side, entryPrice: o, sl, initialStopLoss: sl, target: sweepTarget(hit.side, [signalBar], atr), openBarIdx: idx, openedAt: at };
+            const hit = prior && atr > 0 ? sweepSignal(prior, signalBar, Number(signalBar.close)) : null;
+            if (pos && hit && hit.side !== pos.side) close(o, 'SWEEP_OPPOSITE', idx, at);
+            if (!pos && hit) {
+              const sl = o - (hit.side === 'BUY' ? 1 : -1) * SWEEP_CONFIG.emergencyAtr * atr;
+              pos = { side: hit.side, entryPrice: o, sl, initialStopLoss: sl, openBarIdx: idx, openedAt: at };
             }
             if (pos) {
               const dir = pos.side === 'BUY' ? 1 : -1;
               if ((dir > 0 ? l : -h) <= dir * pos.sl) close(dir > 0 ? Math.min(o, pos.sl) : Math.max(o, pos.sl), 'SWEEP_SL', idx, at);
-              else if (pos.target !== null && (dir > 0 ? h : -l) >= dir * pos.target) close(dir > 0 ? Math.max(o, pos.target) : Math.min(o, pos.target), 'SWEEP_TARGET', idx, at);
-              else pos.target = sweepTarget(pos.side, [bar], atr) ?? pos.target;
             }
             yield ms;
             doneBars += 1;

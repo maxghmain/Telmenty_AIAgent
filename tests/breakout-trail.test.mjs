@@ -528,7 +528,7 @@ test('micro levels: finds M1 pivots, buys support and targets resistance', async
   assert.deepEqual(microLevels(bars).supports, []);
 });
 
-test('wick sweep: sells after sweeping the previous wick and takes profit past the next one', async (t) => {
+test('wick sweep: opens and closes only on the two-candle pattern', async (t) => {
   const engine = await makeEngine(t);
   const at = Math.floor(Date.now() / 60_000) * 60_000;
   const bar = (ago, open, high, low, close) => ({ openTime: new Date(at - ago * 60_000).toISOString(), open, high, low, close });
@@ -538,11 +538,12 @@ test('wick sweep: sells after sweeping the previous wick and takes profit past t
   const green = bar(2, 100050, 100150, 100040, 100140);
   await run([...flat(2), green, bar(1, 100140, 100200, 100100, 100110)], 100110);
   assert.equal(mine()[0].side, 'SELL');
-  assert.equal(mine()[0].stopLoss > 100200, true);
-  const later = [...flat(2), green, bar(1, 100140, 100200, 100060, 100070), bar(0, 100070, 100080, 100040, 100045)];
-  mine()[0].entryBar = at - 60_000;
-  await run(later, 100065);
-  assert.equal(mine().length, 1);
-  await run(later, 100040);
-  assert.equal(engine.ledger.closedTrades[0].closeReason, 'SWEEP_TARGET');
+  // ราคาลงไปไกลก็ยังถือ จนกว่าจะเจอรูป Buy
+  const later = [...flat(2), green, bar(1, 100140, 100200, 100060, 100070), bar(0, 100070, 100080, 100000, 100010)];
+  await run(later, 100010);
+  assert.equal(mine()[0].side, 'SELL');
+  const buy = [...flat(2), bar(1, 100070, 100080, 100000, 100010), bar(0, 100010, 100040, 99980, 100030)];
+  await run(buy, 100030);
+  assert.deepEqual([mine().length, mine()[0].side], [1, 'BUY']);
+  assert.equal(engine.ledger.closedTrades[0].closeReason, 'SWEEP_OPPOSITE');
 });

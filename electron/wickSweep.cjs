@@ -1,6 +1,6 @@
 /**
  * โหมดกวาดไส้ M1: แท่งก่อนเขียว แท่งใหม่ขึ้นเลยไส้บนแล้วย้อนลงเป็นแดง -> Sell (Buy กลับกัน)
- * ปิดกำไรเมื่อแท่งถัดไปทิ่มเลยไส้ของแท่งฝั่งถูกก่อนหน้านิดหนึ่ง (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
+ * เปิดและปิดด้วยรูป 2 แท่งนี้เท่านั้น: เจอคู่ฝั่งตรงข้ามจึงปิดแล้วเปิดฝั่งใหม่ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
  */
 'use strict';
 
@@ -8,9 +8,8 @@ const SWEEP_PLAN_ID = 'M1_WICK_SWEEP';
 
 const SWEEP_CONFIG = {
   atrBars: 14,
-  targetAtr: 0.05, // ทิ่มเลยไส้ก่อนหน้า "นิดนึง"
-  stopAtr: 1, // SL เลยยอดไส้ที่กวาด
-  backstopTargetAtr: 10 // TP กันเหนียวที่โบรกเกอร์ การเก็บกำไรจริงโปรแกรมเป็นคนปิด
+  // SL/TP ฉุกเฉินที่โบรกเกอร์ ไกลมาก ไว้กันเฉพาะตอนโปรแกรมปิดหรือเน็ตหลุด ไม่ใช่จุดปิดปกติ
+  emergencyAtr: 20
 };
 
 /** ความกว้างแท่ง M1 เฉลี่ยจากแท่งที่ปิดแล้ว */
@@ -31,14 +30,4 @@ function sweepSignal(prev, cur, price) {
   return null;
 }
 
-/** เป้ากำไร: เลยไส้ของแท่งฝั่งถูกล่าสุดที่ปิดแล้ว คืน null เมื่อยังไม่มีแท่งแบบนั้น */
-function sweepTarget(side, closedSinceEntry, atr, config = SWEEP_CONFIG) {
-  const dir = side === 'BUY' ? 1 : -1;
-  for (let i = closedSinceEntry.length - 1; i >= 0; i -= 1) {
-    const b = closedSinceEntry[i];
-    if ((Number(b.close) - Number(b.open)) * dir > 0) return Number(dir > 0 ? b.high : b.low) + dir * config.targetAtr * atr;
-  }
-  return null;
-}
-
-module.exports = { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal, sweepTarget };
+module.exports = { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal };
