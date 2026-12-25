@@ -2030,7 +2030,7 @@ test('Local Candlestick Chart, MT5 Auto-Launcher & Encrypted Login Vault (v2.34.
   assert.match(htmlSrc, /id="trading-chart-canvas"/);
   assert.match(htmlSrc, /id="mt5-login-panel"/);
   assert.match(htmlSrc, /id="btn-mt5-save-connect"/);
-  assert.match(htmlSrc, /id="btn-mt5-install-pkg"/);
+  assert.match(htmlSrc, /id="btn-mt5-auto-setup"/);
 });
 
 
@@ -2041,7 +2041,7 @@ test('USC / Cent Account Support & Exness MT5 Auto-Installer (v2.35.0)', async (
   const { EXNESS_MT5_INSTALLER_URL, downloadAndInstallExnessMt5 } = req(path.join(ROOT, 'electron/mt5Bridge.cjs'));
   const { AutoTradingEngine } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
 
-  assert.match(EXNESS_MT5_INSTALLER_URL, /^https:\/\/download\.mql5\.com\/.*exness5setup\.exe$/);
+  assert.match(EXNESS_MT5_INSTALLER_URL, /^https:\/\/download\.mql5\.com\/.*mt5setup\.exe$/);
   assert.equal(typeof downloadAndInstallExnessMt5, 'function');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-usc-'));
@@ -3597,7 +3597,7 @@ test('Clean-Machine MT5 Installer Hardening: 64-bit Check, Timeouts, Daemon Stde
   assert.match(bridgeSrc, /25_000/);
   assert.match(bridgeSrc, /120_000/);
   assert.match(bridgeSrc, /mt5DaemonStderr/);
-  assert.match(bridgeSrc, /MT5 Daemon closed \(code/);
+  assert.match(bridgeSrc, /MT5 Daemon \[\$\{slot\.key\}\] closed \(code/);
 
   const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
   assert.match(appSrc, /setMt5InstallUiBusy/);
@@ -4839,7 +4839,7 @@ test('MT5 Cross-Machine Connection Fix, Stale Daemon Guard & AI Analyst Fallback
 
   // 1) Stale Daemon close handler must not wipe new daemon queue + checkMt5Status passes allowLaunch & 45s timeout
   assert.match(bridgeCjs, /if \(!isCurrentChild && child\._retired\) return;/);
-  assert.match(bridgeCjs, /if \(inFlight \|\| mt5DaemonActive \|\| mt5DaemonQueue\.length > 0\) return;/);
+  assert.match(bridgeCjs, /if \(inFlight \|\| anyDaemonBusy\) return;/);
   assert.match(bridgeCjs, /allowLaunch:\s*Boolean\(allowLaunch\)/);
   assert.match(bridgeCjs, /hasCredentials \? 45_000 : (18_000|35_000)/);
 
@@ -5001,7 +5001,7 @@ test('6-Pair Selection (enabledMarkets + AUDUSD) & Chromium Visual Chart Scanner
     // 1) All 6 markets including AUDUSD are enabled by default
     const st0 = engine.getState();
     assert.deepEqual(st0.availableMarkets, ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'AUDUSD']);
-    assert.deepEqual(st0.enabledMarkets, ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD']);
+    assert.deepEqual(st0.enabledMarkets, ['XAUUSD', 'BTCUSD']);
 
     // 2) setEnabledMarkets persists selective pairs and allows empty array cleanly
     const st1 = await engine.setEnabledMarkets(['XAUUSD', 'AUDUSD', 'INVALID_PAIR']);
@@ -5569,7 +5569,7 @@ test('M5_CANDLE_PULLBACK Blocks BUY on Red Reversal Candle & Companion Pending 1
 test('Full Exit Process Cleanup, Multi-Device Admin & Per-Market Order DB Journal (v2.130.0)', async () => {
   const os = await import('node:os');
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
-  assert.match(mainSrc, /tradingEngine\.stopLoop\(\)/);
+  assert.match(mainSrc, /for \(const eng of tradingEngines\.values\(\)\)[\s\S]{0,120}eng\.stopLoop\(\)/);
   assert.match(mainSrc, /stopMt5Daemon\('APP_QUIT'\)/);
   assert.match(mainSrc, /app\.exit\(0\)/);
   assert.match(mainSrc, /trading:getTradeJournal/);
@@ -6400,11 +6400,11 @@ test('Startup Race Guard (MT5_LOCAL & 6-Pair Preservation) & High-Confidence >=7
     TRADING_MARKETS
   } = req(path.join(ROOT, 'electron/tradingEngine.cjs'));
 
-  // 1) normalizeEnabledMarkets(null/undefined) ต้อง fallback เป็นครบทั้ง 6 คู่เงินเสมอ
+  // 1) normalizeEnabledMarkets(null/undefined) ต้อง fallback เป็นคู่เริ่มต้น XAUUSD/BTCUSD (16 ธ.ค. 2026 v2.209.0)
   const allKeys = Object.keys(TRADING_MARKETS);
   assert.equal(allKeys.length, 8);
   assert.deepEqual(normalizeEnabledMarkets([]), []);
-  assert.deepEqual(normalizeEnabledMarkets(null), allKeys);
+  assert.deepEqual(normalizeEnabledMarkets(null), ['XAUUSD', 'BTCUSD']);
 
   // 2) saveLedger() ก่อน init() ห้ามเขียนทับ ledger.json (ป้องกัน PAPER ทับ MT5_LOCAL ตอนเปิดโปรแกรม)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-startup-race-'));
@@ -6435,7 +6435,7 @@ test('Startup Race Guard (MT5_LOCAL & 6-Pair Preservation) & High-Confidence >=7
   assert.match(engineSrc, /const isHighConfidence = Number\(analysis\.winProbability \|\| 0\) >= 72;/);
   const mainSrc = fs.readFileSync(path.join(ROOT, 'electron/main.cjs'), 'utf8');
   assert.match(mainSrc, /ipcMain\.handle\('trading:getState',[\s\S]*?ensureInitialized\(\)/);
-  assert.match(mainSrc, /app\.whenReady\(\)\.then\(async \(\) => \{\s*\/\/[^\n]*\n\s*ensureTradingEngine\(\)\.init\(\)/);
+  assert.match(mainSrc, /app\.whenReady\(\)\.then\(async \(\) => \{[\s\S]{0,800}?ensureTradingEngine\('default'\)\.ensureInitialized\(\)[\s\S]{0,200}?await cloudClient\.load\(\)/);
   const appSrc = fs.readFileSync(path.join(ROOT, 'src/app.js'), 'utf8');
   assert.match(appSrc, /SYNCING\.\.\./);
 });
@@ -8356,7 +8356,7 @@ test('Concurrent Multi-Profile Engine Pool & Isolated MT5 Daemons (v2.212.0)', (
   // 3) UI shows green + total profit or stopped badge
   assert.match(appSrc, /prof\.isRunning/);
   assert.match(appSrc, /prof\.totalProfitUsd/);
-  assert.match(appSrc, /⏸ หยุด/);
+  assert.match(appSrc, /pickMb3\('หยุด', 'Stopped', '停止中'\)/);
 });
 
 test('Multi-Broker Switch ReferenceError Fix & Topbar 3-Language Switcher (v2.213.0)', () => {
@@ -8399,8 +8399,8 @@ test('Auto-Isolated MT5 Profile Folder & Unconfigured Profile Offline Guard (v2.
   const mainCjs = fs.readFileSync(path.join(ROOT, 'electron', 'main.cjs'), 'utf8');
   const engineCjs = fs.readFileSync(path.join(ROOT, 'electron', 'tradingEngine.cjs'), 'utf8');
 
-  assert.match(mainCjs, /async function ensureIsolatedProfileMt5Path\(profileId\)/, 'main.cjs must auto-provision isolated MT5 folder per profile');
-  assert.match(mainCjs, /const isolatedMt5Path = await ensureIsolatedProfileMt5Path\(id\)/, 'trading:addProfile must save isolated MT5 path automatically');
+  assert.match(mainCjs, /async function ensureIsolatedProfileMt5Path\(profileId, brokerId = ''\)/, 'main.cjs must auto-provision isolated MT5 folder per profile');
+  assert.match(mainCjs, /const isolatedMt5Path = await ensureIsolatedProfileMt5Path\(id, cleanBrokerId\)/, 'trading:addProfile must save isolated MT5 path automatically');
   assert.match(engineCjs, /auth\?\.profileId && auth\.profileId !== 'default' && !String\(auth\.login \|\| ''\)\.trim\(\)/, 'Unconfigured extra profile must remain Offline until login is set');
 });
 
@@ -8454,7 +8454,7 @@ test('Broker MT5 Catalog & 1-Click Auto-Installer per Broker (v2.226.0)', () => 
   assert.match(bridgeCjs, /const BROKER_MT5_CATALOG = \{/, 'mt5Bridge.cjs must define BROKER_MT5_CATALOG');
   assert.match(bridgeCjs, /async function downloadAndInstallBrokerMt5\(/, 'mt5Bridge.cjs must define downloadAndInstallBrokerMt5');
   assert.match(mainCjs, /ensureIsolatedProfileMt5Path\(id, cleanBrokerId\)/, 'trading:addProfile must pass brokerId to ensureIsolatedProfileMt5Path');
-  assert.match(indexHtml, /id="select-multi-broker-preset"/, 'Multi-Broker modal must include Broker preset selector');
+  assert.match(indexHtml, /id="input-multi-broker-search" list="datalist-mt5-brokers"/, 'Multi-Broker modal must include Broker preset selector');
   assert.match(appJs, /addTradingProfile\?\.\(\{ name, brokerLabel, brokerId \}\)/, 'Renderer must send brokerId when adding profile');
 });
 
