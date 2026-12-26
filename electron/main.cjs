@@ -618,6 +618,14 @@ function cleanupAllWindowsAndTimers() {
   for (const id of backgroundServices.keys()) {
     stopBackgroundService(id);
   }
+  backgroundServices.clear();
+  // ปิด HubTrader & EaTrader timers/processes ให้เรียบร้อยตอนออกจากระบบ ป้องกัน Process ค้างจนต้องรีสตาร์ทเครื่อง (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — Round 5) [RULE-17]
+  try { hubTrader?.stop?.(); } catch { /* ignore */ }
+  try { eaTrader?.stop?.(); } catch { /* ignore */ }
+  if (webTesterLogs) {
+    webTesterLogs.consoleErrors.length = 0;
+    webTesterLogs.networkErrors.length = 0;
+  }
   if (webTesterWin && !webTesterWin.isDestroyed()) {
     webTesterWin.destroy();
     webTesterWin = null;
@@ -1484,8 +1492,20 @@ app.on('will-quit', () => {
   logTrace('app:will-quit', { pid: process.pid });
   try { stopMt5Daemon('APP_QUIT'); } catch { /* ignore */ }
   if (process.platform === 'win32') {
-    setTimeout(() => app.exit(0), 150).unref();
+    // หน่วง 400ms ให้ taskkill /PID /T /F ปิด child process tree ให้เสร็จก่อนบังคับออก (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — Round 5) [RULE-17]
+    setTimeout(() => app.exit(0), 400).unref();
   }
+});
+
+// ช่องทาง Force Exit สำหรับกรณีฉุกเฉิน (หยุด Hub/EA Server + Child Processes ทั้งหมดแล้วออกทันที ไม่ค้าง) (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — Round 5) [RULE-17]
+ipcMain.handle('app:forceQuit', async () => {
+  logTrace('app:forceQuit', { pid: process.pid });
+  allowAppQuit = true;
+  try { await hubTrader?.setEnabled?.(false); } catch { /* ignore */ }
+  try { await eaTrader?.setEnabled?.(false); } catch { /* ignore */ }
+  cleanupAllWindowsAndTimers();
+  setTimeout(() => app.exit(0), 250).unref();
+  return { ok: true };
 });
 
 // ============================================================================
@@ -5288,4 +5308,29 @@ app.whenReady().then(async () => {
   }, 10 * 60 * 1000);
   hubTimer.unref?.();
   appTimers.push(hubTimer);
+
+  // Memory Watchdog: ตรวจการใช้ RAM ทุก 60 วินาที หาก RSS > 1.2GB หรือ Heap > 650MB ให้เคลียร์ log buffers และบันทึกเตือน (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — Round 5) [RULE-17, RULE-19]
+  const memWatchdog = setInterval(() => {
+    try {
+      const mem = process.memoryUsage();
+      const rssMb = Math.round(mem.rss / (1024 * 1024));
+      const heapMb = Math.round(mem.heapUsed / (1024 * 1024));
+      if (rssMb > 1200 || heapMb > 650) {
+        if (webTesterLogs) {
+          webTesterLogs.consoleErrors.splice(0, Math.max(0, webTesterLogs.consoleErrors.length - 20));
+          webTesterLogs.networkErrors.splice(0, Math.max(0, webTesterLogs.networkErrors.length - 20));
+        }
+        for (const svc of backgroundServices.values()) {
+          if (Array.isArray(svc.logs) && svc.logs.length > 50) {
+            svc.logs.splice(0, svc.logs.length - 50);
+          }
+        }
+        if (typeof global.gc === 'function') global.gc();
+        logTrace('memory:watchdog', { rssMb, heapMb, action: 'trimmed_buffers' });
+        logAppError('memory:watchdog', `High memory usage detected (RSS=${rssMb}MB, Heap=${heapMb}MB) — buffers trimmed`);
+      }
+    } catch { /* ignore */ }
+  }, 60 * 1000);
+  memWatchdog.unref?.();
+  appTimers.push(memWatchdog);
 });
