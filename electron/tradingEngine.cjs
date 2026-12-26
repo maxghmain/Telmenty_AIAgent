@@ -6631,6 +6631,39 @@ class AutoTradingEngine {
    * โหมดกวาดไส้ M1 (สวิตช์ ค่าเริ่มต้นปิด): เปิดและปิดด้วยรูป 2 แท่งเท่านั้น เจอคู่ตรงข้ามจึงปิดแล้วกลับฝั่ง
    * (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17]
    */
+  /**
+   * ตัวกรองกลางแบบอิสระสำหรับทุกกลยุทธ์: กดปุ่มไหน เงื่อนไขนั้นทำงานทันทีทุกกลยุทธ์
+   * ครอบคลุม: cloudGuard, inverseMode, bearSell, chaseGuard, trendLine
+   * (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-25, RULE-28]
+   * ตารางที่เกี่ยวข้อง: agent_hub_settings, agent_trade_orders
+   */
+  applyIndependentEntryGuards({ marketId, side, price, closedCandles = [], bears = null, trend = null } = {}) {
+    if (this.ledger.cloudGuardEnabled === true) {
+      const cloudRes = evaluateCloudGuard({ marketId, price, closedCandles });
+      if (cloudRes?.blocked) return { blocked: true, reason: cloudRes.reason || 'ข้าม: ราคาอยู่ในเมฆ Ichimoku', side, guardTags: [] };
+    }
+    let finalSide = side;
+    const guardTags = [];
+    if (this.ledger.inverseModeEnabled === true) {
+      finalSide = finalSide === 'BUY' ? 'SELL' : 'BUY';
+      guardTags.push('INVERSE');
+    }
+    const bearsVal = bears !== null ? bears : (this.ledger.bearSellEnabled === true ? bearsPower(closedCandles) : null);
+    if (this.ledger.bearSellEnabled === true && !bearSellAllows(finalSide, bearsVal, marketId)) {
+      finalSide = 'SELL';
+      guardTags.push('BEAR_SELL');
+    }
+    if (this.ledger.chaseGuardEnabled === true) {
+      const chaseRes = evaluateChaseGuard({ marketId, side: finalSide, price, closedCandles });
+      if (chaseRes?.blocked) return { blocked: true, reason: chaseRes.reason || `ข้าม ${finalSide}: กันไล่ราคา`, side: finalSide, guardTags };
+    }
+    const trendVal = trend !== null ? trend : (this.ledger.trendLineEnabled === true && TREND_CONFIG.markets.includes(marketId) ? trendState(closedCandles) : null);
+    if (this.ledger.trendLineEnabled === true && !trendAllows(finalSide, trendVal)) {
+      return { blocked: true, reason: `ถึงจุด ${finalSide} แล้วแต่ยังไม่เข้า: ราคาชนเส้นแนวโน้มด้านบน`, side: finalSide, guardTags };
+    }
+    return { blocked: false, reason: '', side: finalSide, guardTags };
+  }
+
   async runWickSweepCycle({ marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
     const nowMs = Date.now();
     const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
@@ -6712,11 +6745,19 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
-    // 3) เข้าไม้: ไม้เดียวต่อคู่ แท่งละครั้ง
+    // 3) เข้าไม้: ไม้เดียวต่อคู่ แท่งละครั้ง + ผสานปุ่มตัวกรองกลางแบบอิสระ (26 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
     if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine || state.bar === curMs) return;
+    if (await this.enforceMarketCloseGuard({ marketId, price, mt5Auth, liveMt5Positions, mt5PositionsSynced, nowMs })) return;
     if (!hit || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
     if (!this.tradableMarkets().includes(marketId)) return;
-    const dir = hit.side === 'BUY' ? 1 : -1;
+    const guard = this.applyIndependentEntryGuards({ marketId, side: hit.side, price, closedCandles: candles.slice(0, -1) });
+    if (guard.blocked) {
+      this.ledger.latestAnalyses[marketId].botStatus = guard.reason;
+      this.ledger.latestAnalyses[marketId].botThinking = [guard.reason];
+      return;
+    }
+    const finalSide = guard.side;
+    const dir = finalSide === 'BUY' ? 1 : -1;
     const minDist = Number(brokerCap?.minStopDist || 0);
     let sl = Number(show(price - dir * SWEEP_CONFIG.emergencyAtr * atr));
     let tp = Number(show(price + dir * 2 * SWEEP_CONFIG.emergencyAtr * atr));
@@ -6727,12 +6768,12 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await this.sendBotOrder({ symbol: marketId, side: hit.side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side: finalSide, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         state.errAt = nowMs;
-        this.pushActivity('MT5_ERROR', marketId, `เปิด ${hit.side} (กวาดไส้) ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
-        this.logError('trading:wickSweepOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side: hit.side, lot });
+        this.pushActivity('MT5_ERROR', marketId, `เปิด ${finalSide} (กวาดไส้) ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:wickSweepOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side: finalSide, lot });
         return;
       }
       mt5Ticket = res.ticket || null;
@@ -6750,7 +6791,7 @@ class AutoTradingEngine {
       executionMode: this.ledger.executionMode,
       timeframe: 'M1',
       planUsed: SWEEP_PLAN_ID,
-      side: hit.side,
+      side: finalSide,
       lot,
       entryPrice,
       initialStopLoss: sl,
@@ -7059,14 +7100,22 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
-    // 3) เข้าไม้: ตัดสินครั้งเดียวต่อแท่ง ที่รอบแรกหลังครบ 2 วินาที
+    // 3) เข้าไม้: ตัดสินครั้งเดียวต่อแท่ง ที่รอบแรกหลังครบ 2 วินาที + ผสานปุ่มตัวกรองกลางแบบอิสระ (26 ธ.ค. 2026 ผู้ใช้สั่ง)
     const elapsed = nowMs - state.seenAt;
     if (state.done || elapsed < FULL_BAR_CONFIG.decideAfterMs) return;
     state.done = true;
     if (this.scanAbortRequested || !isMarketEnabled || closedNow || mine || elapsed > FULL_BAR_CONFIG.decideWithinMs) return;
-    const side = fullBarEntry(signal, cur.open, price);
-    if (!side || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
+    if (await this.enforceMarketCloseGuard({ marketId, price, mt5Auth, liveMt5Positions, mt5PositionsSynced, nowMs })) return;
+    const rawSide = fullBarEntry(signal, cur.open, price);
+    if (!rawSide || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
     if (!this.tradableMarkets().includes(marketId)) return;
+    const guard = this.applyIndependentEntryGuards({ marketId, side: rawSide, price, closedCandles: candles.slice(0, -1) });
+    if (guard.blocked) {
+      this.ledger.latestAnalyses[marketId].botStatus = guard.reason;
+      this.ledger.latestAnalyses[marketId].botThinking = [guard.reason];
+      return;
+    }
+    const side = guard.side;
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
     const signalBar = closedBars[closedBars.length - 1];
@@ -7202,25 +7251,36 @@ class AutoTradingEngine {
       updatedAt: new Date(nowMs).toISOString()
     };
 
-    // 4) ราคาถึงแผน: ส่งคำสั่งพร้อม SL/TP ไม้เดียวต่อคู่
+    // 4) ราคาถึงแผน: ส่งคำสั่งพร้อม SL/TP ไม้เดียวต่อคู่ + ผสานปุ่มตัวกรองกลางแบบอิสระ (26 ธ.ค. 2026 ผู้ใช้สั่ง)
     if (this.scanAbortRequested || !isMarketEnabled || mine || !state.plan) return;
+    if (await this.enforceMarketCloseGuard({ marketId, price, mt5Auth, liveMt5Positions, mt5PositionsSynced, nowMs })) return;
     const hit = aiPlanHit(state.plan, price);
     if (!hit || nowMs - Number(state.errAt || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return;
     if (!this.tradableMarkets().includes(marketId)) return;
+    const guard = this.applyIndependentEntryGuards({ marketId, side: hit.side, price, closedCandles: candles.slice(0, -1) });
+    if (guard.blocked) {
+      this.ledger.latestAnalyses[marketId].botStatus = guard.reason;
+      this.ledger.latestAnalyses[marketId].botThinking = [guard.reason];
+      return;
+    }
+    const finalSide = guard.side;
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
-    const sl = Number(show(hit.sl));
-    const tp = Number(show(hit.tp));
+    const flipped = finalSide !== hit.side;
+    const slDist = Math.abs(price - Number(hit.sl));
+    const tpDist = Math.abs(Number(hit.tp) - price);
+    const sl = Number(show(flipped ? (finalSide === 'BUY' ? price - slDist : price + slDist) : hit.sl));
+    const tp = Number(show(flipped ? (finalSide === 'BUY' ? price + tpDist : price - tpDist) : hit.tp));
     let entryPrice = Number(show(price));
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await this.sendBotOrder({ symbol: marketId, side: hit.side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side: finalSide, lot, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         state.errAt = nowMs;
-        this.pushActivity('MT5_ERROR', marketId, `AI Vision เปิด ${hit.side} ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
-        this.logError('trading:aiPlanOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side: hit.side, lot });
+        this.pushActivity('MT5_ERROR', marketId, `AI Vision เปิด ${finalSide} ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        this.logError('trading:aiPlanOrder', new Error(res?.error || 'MT5 order failed'), { marketId, side: finalSide, lot });
         return;
       }
       mt5Ticket = res.ticket || null;
@@ -7236,7 +7296,7 @@ class AutoTradingEngine {
       executionMode: this.ledger.executionMode,
       timeframe: M5_ONLY_TIMEFRAME,
       planUsed: AI_PLAN_ID,
-      side: hit.side,
+      side: finalSide,
       lot,
       entryPrice,
       initialStopLoss: sl,
@@ -7476,6 +7536,15 @@ class AutoTradingEngine {
     if (toSell && reverseTo) return say(`ไม่กลับฝั่งเป็น BUY: แรง Bear ${bears.toFixed(2)} ยังแรง`);
     if (toSell) side = 'SELL';
     if (!trendAllows(side, trend)) return say('ถึงจุด BUY แล้วแต่ยังไม่เข้า: ราคาชนเส้นแนวโน้มด้านบน');
+    // ปุ่มกันเมฆและกันไล่ราคาทำงานอิสระในกฎ 5 นาทีด้วย (26 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
+    if (this.ledger.cloudGuardEnabled === true) {
+      const cloudRes = evaluateCloudGuard({ marketId, price, closedCandles: candles.slice(0, -1) });
+      if (cloudRes?.blocked) return say(cloudRes.reason || 'ข้าม: ราคาอยู่ในเมฆ Ichimoku');
+    }
+    if (this.ledger.chaseGuardEnabled === true) {
+      const chaseRes = evaluateChaseGuard({ marketId, side, price, closedCandles: candles.slice(0, -1) });
+      if (chaseRes?.blocked) return say(chaseRes.reason || `ข้าม ${side}: กันไล่ราคา`);
+    }
     if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return say('ส่งคำสั่งไม่สำเร็จเมื่อครู่ รอลองใหม่');
     if (!this.tradableMarkets().includes(marketId)) return say('คู่นี้ยังเทรดไม่ได้ตอนนี้');
 
@@ -10947,8 +11016,12 @@ class AutoTradingEngine {
             const hit = prior && atr > 0 ? sweepSignal(prior, signalBar, Number(signalBar.close)) : null;
             if (pos && hit && hit.side !== pos.side) close(o, 'SWEEP_OPPOSITE', idx, at);
             if (!pos && hit) {
-              const sl = o - (hit.side === 'BUY' ? 1 : -1) * SWEEP_CONFIG.emergencyAtr * atr;
-              pos = { side: hit.side, entryPrice: o, sl, initialStopLoss: sl, openBarIdx: idx, openedAt: at };
+              const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
+              const g = this.applyIndependentEntryGuards({ marketId: mId, side: hit.side, price: o, closedCandles: m1Closed, bears, trend });
+              if (!g.blocked) {
+                const sl = o - (g.side === 'BUY' ? 1 : -1) * SWEEP_CONFIG.emergencyAtr * atr;
+                pos = { side: g.side, entryPrice: o, sl, initialStopLoss: sl, openBarIdx: idx, openedAt: at };
+              }
             }
             if (pos) {
               const dir = pos.side === 'BUY' ? 1 : -1;
