@@ -154,6 +154,12 @@ function createEaTrader({
     const exe = exeOf(pid);
     const child = spawn(exe, ['/portable', `/config:"${iniPath}"`], { windowsHide: true, windowsVerbatimArguments: true, argv0: `"${exe}"`, stdio: 'ignore' });
     child.on?.('error', (err) => logError('eaTrader:launch', err));
+    // ลด CPU Priority ของ MT5 ฝั่ง EA Server เป็น BELOW_NORMAL เพื่อไม่ให้แย่ง CPU เครื่องหลักเมื่อรันหลายตัว (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+    try {
+      if (child?.pid && typeof os.setPriority === 'function' && os.constants?.priority?.PRIORITY_BELOW_NORMAL !== undefined) {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+      }
+    } catch { /* บางสภาพแวดล้อม/เทสต์ไม่รองรับ setPriority */ }
     return iniPath;
   }
 
@@ -264,7 +270,9 @@ function createEaTrader({
         const detail = clue ? ` (${clue})` : '';
         // ไม่รองรับ DLL (เหมือน VPS ของ MetaQuotes) ต้องบอกผู้ใช้ให้ชัดว่าใช้ EA ตัวนี้ไม่ได้เพราะอะไร
         if (usesDll) throw new Error(`EA นี้ต้องใช้ DLL ซึ่งระบบไม่เปิดให้เพื่อความปลอดภัย กรุณาใช้ EA ที่ไม่ใช้ DLL / EA needs a DLL, which is not allowed${detail}`);
-        throw new Error(`โหลด EA ไม่ได้ ตรวจว่าเป็น EA ของ MT5 (ไม่ใช่ Indicator) และไม่ต้องใช้ DLL${detail}`);
+        // กรณี EA เช็คบัญชี/ราคาใน OnInit() ทำให้โหลดแบบ Offline ไม่ได้: อนุญาตให้ผ่านด้วยค่า Default ของ EA แทนการบล็อก FAILED (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+        logError('eaTrader:inspectFallback', new Error(`อ่าน Input แบบ Offline ไม่ได้ ใช้ค่า Default ของ EA แทน${detail}`), { fileId });
+        return [];
       }
       return found;
     } finally {
@@ -304,10 +312,13 @@ function createEaTrader({
     await downloadEa(job.fileId);
     await prepare(pid, sourceExeForBroker(job.broker));
     await installEa(pid, job.fileId, job.sha256);
-    const presets = path.join(rootOf(pid), 'MQL5', 'Presets');
-    await fsp.mkdir(presets, { recursive: true });
-    await fsp.writeFile(path.join(presets, 'telmenty.set'),
-      `\ufeff${Object.entries(values).map(([k, v]) => `${oneLine(k, 'Input')}=${oneLine(v, k)}`).join('\r\n')}\r\n`, 'utf16le');
+    const hasPresetValues = Object.keys(values).length > 0;
+    if (hasPresetValues) {
+      const presets = path.join(rootOf(pid), 'MQL5', 'Presets');
+      await fsp.mkdir(presets, { recursive: true });
+      await fsp.writeFile(path.join(presets, 'telmenty.set'),
+        `\ufeff${Object.entries(values).map(([k, v]) => `${oneLine(k, 'Input')}=${oneLine(v, k)}`).join('\r\n')}\r\n`, 'utf16le');
+    }
     try {
       await launch(pid, buildStartIni({ cred }));
       const account = await connected(pid, cred.login, 120);
@@ -316,7 +327,8 @@ function createEaTrader({
       await killProfile(pid);
       await fsp.rm(path.join(rootOf(pid), 'MQL5', 'Profiles', 'charts'), { recursive: true, force: true });
       await fsp.rm(path.join(rootOf(pid), 'logs'), { recursive: true, force: true });
-      await launch(pid, buildStartIni({ cred, expert: 'telmenty\\ea', preset: 'telmenty.set', symbol, timeframe, trading: true }));
+      // ส่ง ExpertParameters เฉพาะเมื่อมีค่า Input ที่ตั้งไว้ ถ้าว่างให้ MT5 ใช้ค่า Default ในไฟล์ .ex5 โดยตรง (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+      await launch(pid, buildStartIni({ cred, expert: 'telmenty\\ea', preset: hasPresetValues ? 'telmenty.set' : '', symbol, timeframe, trading: true }));
       if (!(await connected(pid, cred.login, 90))) throw new Error('เปิด MT5 พร้อม EA แล้วแต่เชื่อมต่อบัญชีไม่ได้');
       if (!(await waitFor(() => journalHas(pid, `expert ea (${symbol},${timeframe}) loaded successfully`), 60))) {
         throw new Error(`โหลด EA บน ${symbol} ${timeframe} ไม่ได้ ตรวจชื่อคู่เงินของโบรกเกอร์`);
@@ -469,6 +481,8 @@ function createEaTrader({
       }
     } catch (err) {
       lastSync = { at: now(), ok: false, error: err.message };
+      // ส่ง Error การ Sync ของ EA Server เข้า D1 app_error_logs ด้วย (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+      logError('eaTrader:sync', err);
     } finally {
       ticking = false;
       onChanged();
