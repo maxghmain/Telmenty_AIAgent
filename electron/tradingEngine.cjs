@@ -11096,11 +11096,16 @@ class AutoTradingEngine {
             const previous = valid[idx - 1];
             const firstMinute = !previous || Math.floor(parseCandleTimeMs(String(previous.openTime || previous.time)) / BREAKOUT_CONFIG.barMs) * BREAKOUT_CONFIG.barMs !== key;
             const signalBar = m5Closed[m5Closed.length - 1];
-            const side = !pos && firstMinute && entered.FULL !== key ? fullBarEntry(fullBarSide(signalBar, levels.atr), cur.open, c) : null;
-            if (side) {
-              const stops = backstopStops({ side, price: c, reverseLevel: side === 'BUY' ? signalBar.low : signalBar.high, atr: levels.atr, digits: spec.decimals });
-              entered.FULL = key;
-              pos = { side, entryPrice: c, entryBar: key, sl: stops.sl, tp: stops.tp, initialStopLoss: stops.sl, openBarIdx: idx, openedAt: at };
+            const rawSide = !pos && firstMinute && entered.FULL !== key ? fullBarEntry(fullBarSide(signalBar, levels.atr), cur.open, c) : null;
+            if (rawSide) {
+              const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
+              const g = this.applyIndependentEntryGuards({ marketId: mId, side: rawSide, price: c, closedCandles: m1Closed, bears, trend });
+              if (!g.blocked) {
+                const side = g.side;
+                const stops = backstopStops({ side, price: c, reverseLevel: side === 'BUY' ? signalBar.low : signalBar.high, atr: levels.atr, digits: spec.decimals });
+                entered.FULL = key;
+                pos = { side, entryPrice: c, entryBar: key, sl: stops.sl, tp: stops.tp, initialStopLoss: stops.sl, openBarIdx: idx, openedAt: at };
+              }
             }
             yield ms;
             doneBars += 1;
@@ -11173,6 +11178,10 @@ class AutoTradingEngine {
                 const entryPrice = hit ? to : (buy === !fromLevel ? Math.max(from, line) : Math.min(from, line));
                 // ลิ่มยังไม่หลุดเส้น: ข้ามไม้นี้ (เหมือนเทรดจริง)
                 if (!wedgeAllows(side, entryPrice, wedge)) { from = to; continue; }
+                // RULE-28: ปุ่มกันเมฆและกันไล่ราคาใน Backtest กฎ 5 นาทีตรงกับเทรดจริง (26 ธ.ค. 2026 ผู้ใช้สั่ง)
+                const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
+                if (this.ledger.cloudGuardEnabled === true && evaluateCloudGuard({ marketId: mId, price: entryPrice, closedCandles: m1Closed })?.blocked) { from = to; continue; }
+                if (this.ledger.chaseGuardEnabled === true && evaluateChaseGuard({ marketId: mId, side: openSide, price: entryPrice, closedCandles: m1Closed })?.blocked) { from = to; continue; }
                 entered[side] = key;
                 cycle.wait = false;
                 cycle.hold = null;
