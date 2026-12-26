@@ -177,6 +177,8 @@ async function provisionProfileMt5({ home, profileId, sourceExe = '', replace = 
       await fsp.mkdir(path.join(dstDir, 'Config'), { recursive: true });
       await fsp.copyFile(serversDat, path.join(dstDir, 'Config', 'servers.dat'));
     }
+    // โหมดประหยัดทรัพยากรสำหรับ MT5 /portable: จำกัด MaxBars=5000 และปิด NewsEnable=0 ลด RAM/CPU เมื่อรันหลายตัว (26 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-19]
+    await ensureLightweightMt5Config(dstDir);
     // copy ตัว .exe เป็นไฟล์สุดท้าย: ถ้าล้มกลางทาง รอบหน้าจะยังเห็นว่า "ยังไม่ได้ติดตั้ง" และทำใหม่
     await fsp.copyFile(sourceExe, target);
   } catch (err) {
@@ -220,6 +222,20 @@ async function resolvePathForSave({ home, profileId, requestedPath = '', fallbac
   return provisionProfileMt5({ home, profileId, sourceExe: requested, replace: true });
 }
 
+/**
+ * สร้าง/อัปเดตไฟล์ Config/common.ini แบบประหยัดทรัพยากรให้ MT5 /portable (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19]
+ * ลดการโหลดแท่งเทียนย้อนหลัง (MaxBars=5000) และปิดข่าว (NewsEnable=0) เพื่อลด RAM/CPU เวลารัน MT5 หลายโปรไฟล์พร้อมกัน
+ */
+async function ensureLightweightMt5Config(mt5Dir) {
+  const cfgDir = path.join(mt5Dir, 'Config');
+  const iniPath = path.join(cfgDir, 'common.ini');
+  await fsp.mkdir(cfgDir, { recursive: true });
+  if (fs.existsSync(iniPath)) return false;
+  const content = ['[Common]', 'NewsEnable=0', '', '[Charts]', 'MaxBars=5000', 'PrintColor=0', ''].join('\r\n');
+  await fsp.writeFile(iniPath, content, 'utf8');
+  return true;
+}
+
 /** เขียนไฟล์ vault โดยเก็บสำเนาก่อนหน้าไว้เป็น .bak เผื่อต้องกู้ Login/Password */
 async function writeVaultFile(file, data) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -239,6 +255,7 @@ module.exports = {
   catalogKeyForName,
   findSourceForServer,
   provisionProfileMt5,
+  ensureLightweightMt5Config,
   resolvePathForSave,
   writeVaultFile
 };
