@@ -619,9 +619,10 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
   async function recordTradeOrder(order) {
     if (!state.token || !order || !order.marketId) return { ok: false };
     const dev = await getDeviceIdentity().catch(() => ({ deviceId: '' }));
+    const serverId = String(order.serverId || dev.deviceId || 'hub-main').trim().slice(0, 64) || 'hub-main';
     return apiFetch('/api/agent/trades', {
       method: 'POST',
-      body: { ...order, deviceId: dev.deviceId || '', appVersion: String(order.appVersion || '') }
+      body: { ...order, deviceId: dev.deviceId || '', serverId, appVersion: String(order.appVersion || '') }
     });
   }
 
