@@ -32,6 +32,41 @@ export function evaluateRepetition(toolCall, turnToolLogs = []) {
   };
 }
 
+// โค้ดค้างจริงต้องอยู่ในคอมเมนต์ คำว่า placeholder ของช่องกรอกหรือคลาส CSS ไม่ใช่โค้ดค้าง
+// (เดิมจับผิด ทำให้สั่ง AI เขียนใหม่ซ้ำ 4 รอบและหน้าตาเปลี่ยนทุกรอบ 28 ธ.ค. 2026 ผู้ใช้แจ้ง)
+const STUB_RE = /(?:(?:^|\s)(?:\/\/|#)|\/\*|<!--)[^\n]*?(?:\b(?:TODO|FIXME)\b|[Cc]oming [Ss]oon|[Pp]laceholder for|[Ii]mplement (?:here|later)|[Rr]est of (?:the )?(?:code|file)|\.\.\.\s*(?:implement|โค้ด))/m;
+const normalizePath = (value) => String(value || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+
+/** ไฟล์ที่เนื้อหาล่าสุดยังมีโค้ดค้าง (เขียนทับแล้วถือว่าของเก่าหมดไป) */
+export function findStubFiles(turnToolLogs = []) {
+  const latest = new Map();
+  for (const l of turnToolLogs) {
+    if (!l?.ok || (l.tool !== 'write_file' && l.tool !== 'edit_file')) continue;
+    const file = normalizePath(l.args?.filePath);
+    if (l.tool === 'write_file') latest.set(file, String(l.args?.content || ''));
+    else latest.set(file, String(latest.get(file) || '').replace(String(l.args?.target || ''), () => '') + '\n' + String(l.args?.replacement || ''));
+  }
+  return [...latest].filter(([, text]) => STUB_RE.test(text)).map(([file]) => file);
+}
+
+/**
+ * กันการเขียนทับทั้งไฟล์ซ้ำในงานเดียว ซึ่งทำให้ดีไซน์เปลี่ยนไปมาและงานไม่จบ
+ * ไฟล์สไตล์เขียนทั้งไฟล์ได้ครั้งเดียว (โครงจาก scaffold_web นับเป็นครั้งแรก) ไฟล์อื่นได้ 2 ครั้ง
+ */
+export function evaluateRewrite(toolCall, turnToolLogs = []) {
+  const none = { blocked: false, reason: '' };
+  if (toolCall?.tool !== 'write_file') return none;
+  const file = normalizePath(toolCall.args?.filePath);
+  const isStyle = /\.(?:css|scss|less)$/.test(file);
+  let writes = turnToolLogs.filter((l) => l?.ok && l.tool === 'write_file' && normalizePath(l.args?.filePath) === file).length;
+  if (file === 'src/styles.css' && turnToolLogs.some((l) => l?.ok && l.tool === 'scaffold_web')) writes += 1;
+  if (writes < (isStyle ? 1 : 2)) return none;
+  return {
+    blocked: true,
+    reason: `[TOOL_GUARD: REWRITE] ${toolCall.args?.filePath} มีอยู่แล้วในงานนี้ ห้ามเขียนทับทั้งไฟล์ ให้คงดีไซน์และโครงเดิม แล้วแก้เฉพาะจุดด้วย edit_file (อ่านด้วย read_file ก่อนถ้าจำเนื้อหาไม่ได้)`
+  };
+}
+
 const CONTEXT_RE = /context[_ ]?(?:length|window)|maximum context|too many tokens|request (?:entity )?too large|payload too large|\b413\b/i;
 
 /**

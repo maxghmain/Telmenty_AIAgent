@@ -26,7 +26,7 @@ import {
   formatTaskBoardPrompt
 } from '../services/taskBoard.js';
 import { evaluateToolCallGuard } from '../services/toolGuard.js';
-import { evaluateRepetition, classifyModelError, toolErrorHint, reviewCompletion } from '../services/agentGuards.js';
+import { evaluateRepetition, evaluateRewrite, findStubFiles, classifyModelError, toolErrorHint, reviewCompletion } from '../services/agentGuards.js';
 import { classifyTaskComplexity } from '../services/modelRouter.js';
 import { evaluateToolSafetyPolicy } from '../services/safetyPolicy.js';
 import { buildToolDetailPayload } from '../services/activityFormatter.js';
@@ -76,7 +76,7 @@ const AGENT_TOOL_PROTOCOL = `
 - {"tool": "python_exec", "args": {"purpose": "สรุปสิ่งที่ทำ", "script": "import pathlib\n..."}} -> รันสคริปต์ Python 3 (ใช้ Type Hints, UTF-8) เพื่อจัดการงานปริมาณมากใน 1 รอบ เช่น แก้/สร้างโค้ดหลายร้อย-พันบรรทัด, Refactor ข้ามหลายไฟล์, สร้าง Seed/Mock Data, แปลง JSON/CSV/SQL หรือสแกนทั้งโปรเจกต์แทนการทำทีละไฟล์ที่ช้า
 - {"tool": "query_trade_orders", "args": {"marketId": "", "limit": 50}} -> ค้นหาประวัติการเทรดจากตาราง Cloud D1 (agent_trade_orders) แยกตามคู่เงินและสรุป Win/Loss/PnL
 - {"tool": "query_brain_buckets", "args": {"marketId": ""}} -> ค้นหาประวัติสมองและสถานะ Quarantine ของ AI Agent จากตาราง agent_brain_buckets
-- {"tool": "scaffold_web", "args": {"kind": "landing", "name": "ชื่อเว็บ", "lang": "th"}} -> สร้างโครงเว็บสวยพร้อมใช้ (kind: landing | dashboard | store) สำหรับโปรเจกต์ใหม่เท่านั้น เสร็จแล้วต้องแก้เนื้อหาให้ตรงโจทย์
+- {"tool": "scaffold_web", "args": {"kind": "landing", "name": "ชื่อเว็บ", "lang": "th"}} -> สร้างโครงเว็บสวยพร้อมใช้ (kind: landing | dashboard | store) สำหรับโปรเจกต์ใหม่ที่ไม่ได้กำหนด framework เท่านั้น เสร็จแล้วต้องแก้เนื้อหาให้ตรงโจทย์
 - {"tool": "remember", "args": {"text": "ข้อเท็จจริงสั้นๆ", "scope": "project"}} -> จำถาวรข้ามเซสชัน (scope: user = ความชอบของผู้ใช้, project = ของ Workspace นี้) ใช้เมื่อผู้ใช้สั่งให้จำหรือแก้ความเข้าใจผิด ห้ามจำรหัสผ่านหรือ API Key
 - {"tool": "forget", "args": {"id": "mem_xxxxxxxx"}} -> ลบความจำที่ผิดหรือเลิกใช้
 - {"tool": "search_sessions", "args": {"query": "คำค้น"}} -> ค้นบทสนทนาเซสชันเก่า ใช้เมื่อผู้ใช้อ้างถึงงานที่เคยทำ
@@ -627,14 +627,12 @@ export class AgentSessionViewModel {
       const argLines = String(l.args?.content || l.args?.replacement || '').split(/\r?\n/).filter((ln) => ln.trim().length > 0).length;
       return sum + Math.max(added, argLines);
     }, 0);
-    const hasPlaceholderStub = successfulWrites.some((l) =>
-      /(?:\bTODO\b|\bFIXME\b|coming soon|placeholder|\.\.\.\s*implement)/i.test(String(l.args?.content || l.args?.replacement || ''))
-    );
+    const stubFiles = findStubFiles(turnToolLogs);
     const expectsSubstantialBuild = webInfo.isWebBuild || /(?:โปรเจกต์|ทั้งระบบ|หน้าเว็บ|แอป|application|project|full\s*stack|เว็บ)/i.test(String(userText || ''));
-    if (hasWrite && expectsSubstantialBuild && (totalWrittenLines < 45 || hasPlaceholderStub)) {
+    if (hasWrite && expectsSubstantialBuild && (totalWrittenLines < 45 || stubFiles.length > 0)) {
       return {
         shouldContinue: true,
-        reason: `[ANTI_STUB_CONTINUATION]: คุณเพิ่งเขียนโค้ดไปเพียง ${totalWrittenLines} บรรทัด (หรือยังมี TODO/Placeholder) ซึ่งยังไม่เพียงพอสำหรับโปรเจกต์ที่ใช้งานได้จริง! จงเขียนโค้ดให้ครบทุกไฟล์และทุกฟีเจอร์หลัก (UI, Styles, Logic, Mock/Seed Data, Security Headers) โดยห้ามย่อหรือใส่ Placeholder แล้วรันทดสอบจริงต่อทันที`
+        reason: `[ANTI_STUB_CONTINUATION]: ${stubFiles.length ? `ยังมีโค้ดค้าง (TODO) ใน ${stubFiles.join(', ')}` : `เพิ่งเขียนโค้ดเพียง ${totalWrittenLines} บรรทัด`} ให้เติมเฉพาะส่วนที่ขาดด้วย edit_file ห้ามเขียนไฟล์เดิมใหม่ทั้งไฟล์ ห้ามเปลี่ยนชุดสีหรือโครงหน้า แล้วรันทดสอบ`
       };
     }
 
@@ -968,6 +966,7 @@ export class AgentSessionViewModel {
     this.turnStartLogIndex = turnStartLogIdx;
     const turnEvalStart = Date.now();
     let continuationNudges = 0;
+    let stubNudged = false;
     let languageRetries = 0;
     let lastToolSignature = '';
     let duplicateCount = 0;
@@ -1125,8 +1124,10 @@ export class AgentSessionViewModel {
         }
         const turnLogs = this.toolLogs.slice(turnStartLogIdx);
         const continuity = this.assessGoalContinuity(effectiveGoalText, response.text, turnLogs, workspaceRoot);
-        if (!forceTextOnlyPlan && continuity.shouldContinue && continuationNudges < MAX_CONTINUATION_NUDGES) {
+        const repeatedStub = stubNudged && continuity.reason.startsWith('[ANTI_STUB');
+        if (!forceTextOnlyPlan && continuity.shouldContinue && !repeatedStub && continuationNudges < MAX_CONTINUATION_NUDGES) {
           continuationNudges++;
+          stubNudged = stubNudged || continuity.reason.startsWith('[ANTI_STUB');
           this.messages.push({ role: 'assistant', content: response.text, isToolRequest: true, meta: response });
           this.messages.push({
             role: 'user',
@@ -1366,6 +1367,8 @@ export class AgentSessionViewModel {
           };
         } else if (evaluateRepetition(toolCall, currentTurnLogs).blocked) {
           toolResult = { error: evaluateRepetition(toolCall, currentTurnLogs).reason, blockedByToolGuard: true };
+        } else if (evaluateRewrite(toolCall, currentTurnLogs).blocked) {
+          toolResult = { error: evaluateRewrite(toolCall, currentTurnLogs).reason, blockedByToolGuard: true };
         } else if (duplicateCount >= 2) {
           toolResult = {
             error: 'LOOP_GUARD: คุณเรียกเครื่องมือเดิมด้วยพารามิเตอร์เดิมซ้ำหลายครั้งแล้ว กรุณาใช้ข้อมูลที่มีอยู่ดำเนินการขั้นถัดไปหรือสรุปผล'

@@ -154,6 +154,18 @@ ${cards((n) => `          <article class="card"><h3>${t.features} ${n}</h3><p>${
 ${contact}`;
 }
 
+// สเปกที่ระบุ framework ต้องมาก่อนโครงตั้งต้น เคยเกิดเคสสั่ง React Router แต่ได้ Vite ธรรมดา
+const FRAMEWORK_RE = /React Router|Next\.js|Nuxt|SvelteKit|Angular|Vue(?:\.js)?\b|Laravel|\bReact\b|Tailwind/i;
+
+/** คืนชื่อ framework ที่เอกสารสเปกระบุไว้ หรือค่าว่าง */
+function findRequiredFramework(texts = []) {
+  for (const text of texts) {
+    const hit = String(text || '').match(FRAMEWORK_RE);
+    if (hit) return hit[0];
+  }
+  return '';
+}
+
 /** คืนรายการไฟล์ของโครงตั้งต้น ยังไม่เขียนลงดิสก์ */
 function buildStarterFiles({ kind = 'landing', name = 'My Website', lang = 'th' } = {}) {
   const type = KINDS.includes(kind) ? kind : 'landing';
@@ -206,4 +218,4 @@ ${body(type, t, title)}
   ];
 }
 
-module.exports = { buildStarterFiles, KINDS };
+module.exports = { buildStarterFiles, findRequiredFramework, KINDS };

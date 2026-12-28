@@ -39,7 +39,7 @@ const {
   appendSecurityAuditLog
 } = require('./brainManager.cjs');
 const agentMemory = require('./agentMemory.cjs');
-const { buildStarterFiles } = require('./webStarter.cjs');
+const { buildStarterFiles, findRequiredFramework } = require('./webStarter.cjs');
 const {
   MAX_FILE_SIZE_BYTES,
   BLOCKED_SEGMENTS,
@@ -1360,6 +1360,12 @@ ipcMain.handle('agent:scaffoldWeb', async (_event, { workspaceRoot, kind, name, 
   const existing = files.filter((f) => fsSync.existsSync(f.safePath)).map((f) => f.path);
   if (existing.length) {
     return { ok: false, error: `มีโปรเจกต์อยู่แล้ว (${existing.join(', ')}) ให้แก้ของเดิมด้วย edit_file / write_file` };
+  }
+  const root = path.dirname(resolveSafeWorkspacePath(workspaceRoot, 'package.json'));
+  const specs = (await fs.readdir(root)).filter((n) => /\.md$/i.test(n)).slice(0, 10);
+  const framework = findRequiredFramework(await Promise.all(specs.map((n) => fs.readFile(path.join(root, n), 'utf8').catch(() => ''))));
+  if (framework) {
+    return { ok: false, error: `เอกสารใน Workspace ระบุ ${framework} จึงไม่ใช้โครงตั้งต้น ให้สร้างโปรเจกต์ตามสเปกด้วย write_file` };
   }
   for (const f of files) {
     await fs.mkdir(path.dirname(f.safePath), { recursive: true });
