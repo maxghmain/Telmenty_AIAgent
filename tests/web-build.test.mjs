@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { AgentSessionViewModel } from '../src/viewmodels/AgentSessionViewModel.js';
 import { classifyTaskComplexity } from '../src/services/modelRouter.js';
 import { findStubFiles, evaluateRewrite } from '../src/services/agentGuards.js';
+import { loadProjectSpec, specRequiresApproval, isPlanApproval, missingStack } from '../src/services/projectSpec.js';
 import { buildWebIdeationDirective } from '../src/services/webIdeation.js';
 
 const require = createRequire(import.meta.url);
@@ -57,4 +58,47 @@ test('a stylesheet cannot be rewritten over and over, targeted edits still work'
 test('a spec that names a framework wins over the starter', () => {
   assert.equal(findRequiredFramework(['Framework: React Router v7 (SSR)']), 'React Router');
   assert.equal(findRequiredFramework(['ทำเว็บร้านกาแฟ']), '');
+});
+
+const SPEC = 'Framework: React Router v7, Tailwind CSS, Drizzle ORM\nห้ามเริ่มเขียนโค้ดจนกว่าจะผ่านขั้นตอนนี้';
+const fakeApi = {
+  listWorkspaceFiles: async () => [{ type: 'file', path: 'enterprise_directives.md' }, { type: 'file', path: 'README.md' }],
+  readWorkspaceFile: async ({ filePath }) => ({ content: filePath.endsWith('directives.md') ? SPEC : '' })
+};
+
+test('a spec is loaded only when the chat points at it', async () => {
+  const spec = await loadProjectSpec(fakeApi, 'D:/Demo/Shop', ['D:\\Demo\\Shop ทำตามคำสั่ง']);
+  assert.deepEqual(spec.files, ['enterprise_directives.md']);
+  assert.equal(specRequiresApproval(spec.content), true);
+  assert.equal(await loadProjectSpec(fakeApi, 'D:/Demo/Shop', ['สวัสดี']), null);
+});
+
+test('Thai approval words are recognised and refusals are not', () => {
+  for (const ok of ['อนุมัติ', 'อนุมัติตามแผน', 'แก้ตามแผน', 'Proceed', 'ok']) assert.equal(isPlanApproval(ok), true, ok);
+  for (const no of ['ยังไม่อนุมัติ', 'แก้ข้อ 2 ก่อน', 'google']) assert.equal(isPlanApproval(no), false, no);
+});
+
+test('missing technologies from the spec are reported', () => {
+  assert.deepEqual(missingStack(SPEC, '{"devDependencies":{"vite":"6"}}'), ['React Router', 'Tailwind CSS', 'Drizzle ORM']);
+  assert.deepEqual(missingStack(SPEC, '{"dependencies":{"react-router":"7","tailwindcss":"4","drizzle-orm":"1"}}'), []);
+});
+
+test('with a gating spec the first turn only plans and never writes, approval unlocks it', async () => {
+  const written = [];
+  const replies = [
+    '{"tool":"write_file","args":{"filePath":"a.js","content":"x"}}',
+    'สรุปกฎและแผนงาน รออนุมัติ',
+    'รับทราบ'
+  ];
+  const vm = new AgentSessionViewModel({
+    ...fakeApi,
+    writeWorkspaceFile: async (p) => { written.push(p.filePath); return { ok: true }; },
+    runAgentTurn: async () => ({ text: replies.shift() || 'จบ' })
+  });
+  await vm.sendUserTurn('D:/Demo/Shop ทำตามคำสั่ง', '', 'D:/Demo/Shop');
+  assert.deepEqual(written, []);
+  assert.equal(vm.awaitingPlanApproval, true);
+  await vm.sendUserTurn('อนุมัติ', '', 'D:/Demo/Shop');
+  assert.equal(vm.awaitingPlanApproval, false);
+  assert.ok(vm.messages.some((m) => m.planApproved));
 });

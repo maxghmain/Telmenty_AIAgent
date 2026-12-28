@@ -18,6 +18,7 @@
  */
 
 import { decomposeLargeDirective, extractRequirementChecklist } from '../services/directiveDecomposer.js';
+import { loadProjectSpec, buildSpecBlock, specRequiresApproval, isPlanApproval, missingStack } from '../services/projectSpec.js';
 import { detectOpenEndedWebBuild, buildWebIdeationDirective } from '../services/webIdeation.js';
 import {
   distillLongPromptForSmallModel,
@@ -858,10 +859,11 @@ export class AgentSessionViewModel {
     const trimmedUserText = String(userText || '').trim();
     const isFollowUpShort = Boolean(this.sessionGoalAnchor && trimmedUserText.length > 0 && trimmedUserText.length <= 25 && /(?:เสร็จ|ถึงไหน|คืบหน้า|ยัง|ต่อ|proceed|continue|resume|go)/i.test(trimmedUserText));
     const isResumeCommand = isFollowUpShort || /^(?:proceed|continue|resume|ok|yes|go|ทำต่อ|ทำต่อเลย|ดำเนินการต่อ|สานต่อ|เสร็จแล้วหรอ|เสร็จยัง|ถึงไหนแล้ว)$/i.test(trimmedUserText);
-    if (!hiddenUserBubble && trimmedUserText.length > 10 && !isResumeCommand) {
+    const approvesPlan = Boolean(this.awaitingPlanApproval) && isPlanApproval(trimmedUserText);
+    if (!hiddenUserBubble && trimmedUserText.length > 10 && !isResumeCommand && !approvesPlan) {
       this.sessionGoalAnchor = trimmedUserText.slice(0, 600);
     }
-    const effectiveGoalText = (isResumeCommand && this.sessionGoalAnchor) ? this.sessionGoalAnchor : userText;
+    const effectiveGoalText = ((isResumeCommand || approvesPlan) && this.sessionGoalAnchor) ? this.sessionGoalAnchor : userText;
 
     const distilledPrompt = distillLongPromptForSmallModel(userText);
     this.messages.push({
@@ -885,7 +887,7 @@ export class AgentSessionViewModel {
     const sessionLang = resolveSessionLanguage(this.messages, userText, this.sessionLanguage || 'th');
     this.sessionLanguage = sessionLang;
 
-    const goalSource = (isResumeCommand && this.sessionGoalAnchor)
+    const goalSource = ((isResumeCommand || approvesPlan) && this.sessionGoalAnchor)
       ? this.sessionGoalAnchor
       : (distilledPrompt.wasDistilled ? distilledPrompt.distilled : userText);
     const systemBlocks = [
@@ -914,18 +916,27 @@ export class AgentSessionViewModel {
     if (workspaceIndexBlock) {
       systemBlocks.push(workspaceIndexBlock);
     }
-    const isApprovalReply = /^(?:proceed|ดำเนินการต่อ|ดำเนินการตามแผน|ทำเลย|เริ่มเลย|อนุมัติ|ตกลง|ok|go|execute\s*plan)\b/i.test(String(userText || '').trim());
+    const isApprovalReply = isPlanApproval(userText);
+    // สเปกในโฟลเดอร์งานมีผลเหนือข้อความในแชต รวมถึงคำสั่งให้เสนอแผนก่อน (28 ธ.ค. 2026 ผู้ใช้สั่ง)
+    const chatTexts = this.messages.filter((m) => m.role === 'user' && !m.hiddenInChat).map((m) => String(m.content || ''));
+    const projectSpec = isTradingTurn ? null : await loadProjectSpec(this.api, workspaceRoot, chatTexts);
+    const specGate = Boolean(projectSpec && specRequiresApproval(projectSpec.content)
+      && !this.messages.some((m) => m.planApproved));
+    if (projectSpec) systemBlocks.push(buildSpecBlock(projectSpec));
     const explicitPlanFirst = /(?:สร้างแผน|วางแผน|เขียนแผน|ทำแผน|plan\s*first|create\s+a?\s*plan|make\s+a?\s*plan)/i.test(String(userText || '')) && !isApprovalReply;
     const isRevisingPlan = Boolean(this.awaitingPlanApproval && !isApprovalReply);
-    const planFirstRequested = explicitPlanFirst || isRevisingPlan;
+    const planFirstRequested = explicitPlanFirst || isRevisingPlan || (specGate && !approvesPlan);
 
     if (this.awaitingPlanApproval && isApprovalReply) {
       this.awaitingPlanApproval = false;
       this.messages.forEach((m) => {
-        if (m.isPlanDraft) m.isPlanDraft = false;
+        if (m.isPlanDraft) {
+          m.isPlanDraft = false;
+          m.planApproved = true;
+        }
       });
       if (this.pendingPlanDraft) {
-        systemBlocks.push(`[APPROVED_PLAN_TO_EXECUTE — ผู้ใช้อนุมัติแผนแล้ว จงลงมือทำตามแผนนี้ให้ครบ 100%]\n${this.pendingPlanDraft.slice(0, 3500)}`);
+        systemBlocks.push(`[APPROVED_PLAN_TO_EXECUTE — ผู้ใช้อนุมัติแผนแล้ว จงลงมือทำตามแผนนี้ให้ครบ 100%]\n${this.pendingPlanDraft.slice(0, 6000)}`);
       }
       this.pendingPlanDraft = '';
     }
@@ -937,9 +948,10 @@ export class AgentSessionViewModel {
         : '';
       systemBlocks.push(`[PLAN_FIRST_GATE — บังคับสร้างแผนและ Flowchart ก่อน]: ผู้ใช้สั่งให้วางแผนหรือแก้ไขแผนก่อนลงมือทำ
 [PLAN_MODE_READ_ONLY]: ในรอบนี้ให้ใช้เฉพาะเครื่องมือแบบอ่าน (list_files / search_text / read_file / web_search) เพื่อสำรวจและทำความเข้าใจโค้ดเท่านั้น — ห้ามเรียก python_exec, write_file, edit_file หรือ run_command เด็ดขาด!
-เมื่ออ่านบริบทเพียงพอแล้ว จงสรุป "แผนการดำเนินงาน (Action Plan)" เป็นข้อๆ พร้อมบล็อก \`\`\`flowchart (เช่น A[เริ่ม] --> B{ตรวจสอบ} --> C[ลงมือทำ]) อธิบายลำดับการทำงานให้ชัดเจน และถามผู้ใช้ว่าต้องการแก้ส่วนไหนเพิ่มเติมหรือไม่ หรือพิมพ์ "Proceed" เพื่อดำเนินการต่อ${revisionHint}`);
+เมื่ออ่านบริบทเพียงพอแล้ว จงสรุป "แผนการดำเนินงาน (Action Plan)" เป็นข้อๆ พร้อมบล็อก \`\`\`flowchart${specGate ? ' โดยก่อนแผนต้องสรุปกฎและข้อห้ามจาก PROJECT_SPEC เป็นข้อๆ จับคู่แต่ละขั้นกับกฎ และถามข้อที่ขัดแย้งหรือเอกสารไม่ได้ระบุ' : ''} (เช่น A[เริ่ม] --> B{ตรวจสอบ} --> C[ลงมือทำ]) อธิบายลำดับการทำงานให้ชัดเจน และถามผู้ใช้ว่าต้องการแก้ส่วนไหนเพิ่มเติมหรือไม่ หรือพิมพ์ "Proceed" เพื่อดำเนินการต่อ${revisionHint}`);
     } else {
-      const webIdeationBlock = buildWebIdeationDirective(userText);
+      // มีสเปกแล้วไม่ใช้คำสั่ง "ห้ามหยุดถาม คิดเอง" เพราะขัดกับเอกสารของผู้ใช้
+      const webIdeationBlock = projectSpec ? '' : buildWebIdeationDirective(userText);
       if (webIdeationBlock) {
         systemBlocks.push(webIdeationBlock);
       }
@@ -981,6 +993,7 @@ export class AgentSessionViewModel {
     let consecutiveStallSteps = 0;
     let guardOnlyStreak = 0;
     let checkNudges = 0;
+    let specChecked = false;
     let planBlockedCount = 0;
     let forceTextOnlyPlan = false;
     let readOnlyForceWrite = false;
@@ -1005,7 +1018,7 @@ export class AgentSessionViewModel {
           lastTool: lastStepTool?.tool || '',
           lastToolFailed: Boolean(lastStepTool && !lastStepTool.ok && !lastStepTool.blockedByToolGuard && !lastStepTool.blockedByPlanGate),
           isComplexPlan: this.steps.length > 4,
-          isWebBuild: detectOpenEndedWebBuild(effectiveGoalText).isWebBuild
+          isWebBuild: detectOpenEndedWebBuild(`${effectiveGoalText}\n${projectSpec?.content || ''}`).isWebBuild
         });
         if (onStatusUpdate) {
           onStatusUpdate(
@@ -1125,7 +1138,9 @@ export class AgentSessionViewModel {
         const turnLogs = this.toolLogs.slice(turnStartLogIdx);
         const continuity = this.assessGoalContinuity(effectiveGoalText, response.text, turnLogs, workspaceRoot);
         const repeatedStub = stubNudged && continuity.reason.startsWith('[ANTI_STUB');
-        if (!forceTextOnlyPlan && continuity.shouldContinue && !repeatedStub && continuationNudges < MAX_CONTINUATION_NUDGES) {
+        // โหมดวางแผนห้ามใช้คำสั่งบังคับให้เขียนโค้ด (คำสั่งเหล่านั้นขึ้นต้นด้วย [ )
+        const forcesWrite = planFirstRequested && continuity.reason.startsWith('[');
+        if (!forceTextOnlyPlan && continuity.shouldContinue && !repeatedStub && !forcesWrite && continuationNudges < MAX_CONTINUATION_NUDGES) {
           continuationNudges++;
           stubNudged = stubNudged || continuity.reason.startsWith('[ANTI_STUB');
           this.messages.push({ role: 'assistant', content: response.text, isToolRequest: true, meta: response });
@@ -1156,6 +1171,24 @@ export class AgentSessionViewModel {
           onStatusUpdate?.('การตรวจล่าสุดยังไม่ผ่าน — กำลังให้ AI แก้ต่อ');
           onActivityEvent?.({ kind: 'continue', message: `ตรวจไม่ผ่าน: ${review.failed.join(', ')}` });
           continue;
+        }
+
+        // ตรวจว่าใช้เทคโนโลยีครบตามสเปกก่อนยอมให้สรุปว่าเสร็จ
+        let specMissing = [];
+        if (projectSpec && !planFirstRequested && turnLogs.some((l) => l.ok && (l.tool === 'write_file' || l.tool === 'edit_file'))) {
+          const pkg = await this.api?.readWorkspaceFile?.({ workspaceRoot, filePath: 'package.json' })?.catch?.(() => null);
+          specMissing = missingStack(projectSpec.content, pkg?.content);
+          if (specMissing.length > 0 && !specChecked) {
+            specChecked = true;
+            this.messages.push({ role: 'assistant', content: response.text, isToolRequest: true, meta: response });
+            this.messages.push({
+              role: 'user',
+              content: `[SPEC_CHECK]: สเปกกำหนด ${specMissing.join(', ')} แต่ package.json ยังไม่มี ให้ทำให้ครบตามสเปก หรือบอกผู้ใช้ตามจริงว่าติดอะไร ห้ามสรุปว่าเสร็จ`,
+              hiddenInChat: true
+            });
+            onActivityEvent?.({ kind: 'continue', message: `ยังไม่ตรงสเปก: ${specMissing.join(', ')}` });
+            continue;
+          }
         }
 
         let finalText = this.stripToolJsonFromDisplay(response.text) || String(response.text || '');
@@ -1223,6 +1256,9 @@ export class AgentSessionViewModel {
           finalText += `\n\n⚠️ การตรวจล่าสุดยังไม่ผ่าน: ${review.failed.join(', ')}`;
         } else if (review.unverified) {
           finalText += '\n\nℹ️ ยังไม่ได้รันการตรวจ (test/build) หลังแก้โค้ดครั้งล่าสุด';
+        }
+        if (specMissing.length > 0) {
+          finalText += `\n\n⚠️ ยังไม่ตรงสเปก: ไม่พบ ${specMissing.join(', ')} ใน package.json`;
         }
         if (planFirstRequested) {
           this.pendingPlanDraft = finalText;
@@ -1333,7 +1369,7 @@ export class AgentSessionViewModel {
         const readCacheKey = toolCall.tool === 'read_file'
           ? `${String(toolCall.args?.filePath || '').replace(/\\/g, '/').toLowerCase()}:${Number(toolCall.args?.startLine || 1)}-${Number(toolCall.args?.endLine || 0)}`
           : '';
-        if (planFirstRequested && (toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'python_exec' || toolCall.tool === 'remember' || toolCall.tool === 'forget' || toolCall.tool === 'scaffold_web')) {
+        if (planFirstRequested && (toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'python_exec' || toolCall.tool === 'remember' || toolCall.tool === 'forget' || toolCall.tool === 'scaffold_web' || toolCall.tool === 'run_command')) {
           planBlockedCount++;
           if (planBlockedCount >= 2) forceTextOnlyPlan = true;
           toolResult = {
