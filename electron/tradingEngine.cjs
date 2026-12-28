@@ -7231,8 +7231,10 @@ class AutoTradingEngine {
     }
     this.ledger.openPositions = kept;
 
-    // 2) ถ้ามีไม้เปิดอยู่แล้ว หรือปิดไม้ในรอบนี้ หรือตลาดปิดการเทรด -> อัปเดตการ์ดหน้าเว็บให้ตรงกับสถานะจริงแล้วจบ (28 ธ.ค. 2026 รอบที่ 7) [RULE-17]
-    const openPos = (this.ledger.openPositions || []).find((p) => p.marketId === marketId && p.planUsed === planId);
+    // 2) ถ้ามีไม้เปิดอยู่แล้ว หรือปิดไม้ในรอบนี้ หรือตลาดปิดการเทรด -> อัปเดตการ์ดหน้าเว็บให้ตรงกับสถานะจริง (ปลดล็อกเฉพาะ GLOBAL_BOUNDED_GRID เปิดได้สูงสุด 3 ไม้ห่างกัน 0.8 ATR) (28 ธ.ค. 2026 รอบที่ 13) [RULE-17, RULE-28]
+    const isBoundedGrid = planId === 'GLOBAL_BOUNDED_GRID';
+    const openGridList = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId && p.planUsed === planId);
+    const openPos = openGridList[openGridList.length - 1] || null;
     const updateCard = (sigState, zone, statusText, reasonList = []) => {
       const prevCard = this.ledger.latestAnalyses?.[marketId] || {};
       if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
@@ -7248,11 +7250,12 @@ class AutoTradingEngine {
         updatedAt: new Date(nowMs).toISOString()
       };
     };
-    if (openPos) {
-      updateCard(openPos.side, planId, `ถือไม้ ${openPos.side} (${planId}) @ ${show(openPos.entryPrice)} | SL ${show(openPos.stopLoss)} | TP ${show(openPos.takeProfit)}`);
+    const otherPlanOpen = (this.ledger.openPositions || []).some((p) => p.marketId === marketId && p.planUsed !== planId);
+    if (openPos && (!isBoundedGrid || openGridList.length >= 3)) {
+      updateCard(openPos.side, planId, `ถือไม้ ${openPos.side} (${planId}${isBoundedGrid ? ` ${openGridList.length}/3` : ''}) @ ${show(openPos.entryPrice)} | SL ${show(openPos.stopLoss)} | TP ${show(openPos.takeProfit)}`);
       return;
     }
-    if (closedNow || !isMarketEnabled || (this.ledger.openPositions || []).some((p) => p.marketId === marketId)) {
+    if (closedNow || !isMarketEnabled || otherPlanOpen) {
       updateCard('HOLD', planId, closedNow ? `เพิ่งปิดไม้ ${planId} รอรอบถัดไป` : `รอจังหวะ ${planId}`);
       return;
     }
@@ -7260,8 +7263,21 @@ class AutoTradingEngine {
     // 3) ประเมินสัญญาณจากคลังกลยุทธ์มาตรฐานโลก
     const sig = evaluateGlobalStrategy(planId, { marketId, candles, livePrice: price, spread: Number(brokerCap?.spread || 0) });
     if (!sig) {
-      updateCard('HOLD', planId, `กำลังสแกนรอสัญญาณ ${planId}`);
+      if (openPos) {
+        updateCard(openPos.side, planId, `ถือไม้ Grid ${openGridList.length}/3 (${openPos.side}) รอจังหวะถัวหรือปิดรวบ`);
+      } else {
+        updateCard('HOLD', planId, `กำลังสแกนรอสัญญาณ ${planId}`);
+      }
       return;
+    }
+    // เฉพาะ GLOBAL_BOUNDED_GRID ไม้ที่ 2-3: ต้องฝั่งเดียวกันและราคาห่างจากไม้ล่าสุดอย่างน้อย 0.8 ATR (ไม่เบิ้ล Lot) (28 ธ.ค. 2026 รอบที่ 13) [RULE-17]
+    if (isBoundedGrid && openPos) {
+      if (openPos.side !== sig.side) return;
+      const stepDist = sig.side === 'BUY' ? (Number(openPos.entryPrice) - price) : (price - Number(openPos.entryPrice));
+      if (stepDist < atr * 0.8) {
+        updateCard(openPos.side, planId, `ถือไม้ Grid ${openGridList.length}/3 (${openPos.side}) @ ${show(openPos.entryPrice)}`);
+        return;
+      }
     }
 
     const minDist = Number(brokerCap?.minStopDist || 0);

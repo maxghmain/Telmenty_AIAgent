@@ -261,8 +261,21 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   if (!state.lastBar || typeof state.lastBar !== 'object') state.lastBar = {};
   const barKey = String(candles[candles.length - 1]?.openTime ?? candles[candles.length - 1]?.time ?? '');
   const openShadow = (planId, side, sl, tp) => {
-    // ขยายเพดาน openOrders เป็น 150 และ lastBar เป็น 250 เพื่อรองรับ Global Strategy Arena (13+ กลยุทธ์ x 6 คู่เงิน) พร้อมกัน (28 ธ.ค. 2026 รอบที่ 6) [RULE-17]
-    if (hasOpen(planId) || state.openOrders.length >= 150) return;
+    // ขยายเพดาน openOrders เป็น 150 และ lastBar เป็น 250 เพื่อรองรับ Global Strategy Arena (16 กลยุทธ์ x 6 คู่เงิน) พร้อมกัน (28 ธ.ค. 2026 รอบที่ 13) [RULE-17]
+    if (state.openOrders.length >= 150) return;
+    if (planId === 'GLOBAL_BOUNDED_GRID') {
+      // ปลดล็อกเฉพาะ GLOBAL_BOUNDED_GRID ให้เปิดซ้อนได้สูงสุด 3 ไม้ต่อคู่เงิน (ห่างกันขั้นละ 0.8 ATR ฝั่งเดียวกัน) (28 ธ.ค. 2026 รอบที่ 13) [RULE-17, RULE-28]
+      const gridOpen = state.openOrders.filter((o) => o.marketId === mId && o.planId === planId);
+      if (gridOpen.length >= 3) return;
+      if (gridOpen.length > 0) {
+        const lastGrid = gridOpen[gridOpen.length - 1];
+        if (lastGrid.side !== side) return;
+        const stepDist = side === 'BUY' ? (lastGrid.entryPrice - price) : (price - lastGrid.entryPrice);
+        if (stepDist < atr * 0.8) return;
+      }
+    } else if (hasOpen(planId)) {
+      return;
+    }
     if (barKey && state.lastBar[`${mId}|${planId}`] === barKey) return;
     state.lastBar[`${mId}|${planId}`] = barKey;
     const barKeys = Object.keys(state.lastBar);
