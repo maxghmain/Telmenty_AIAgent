@@ -5143,44 +5143,51 @@ class AutoTradingEngine {
       this.startLoop();
     }
     this.syncCloudBrain().catch(() => {});
+    // ซิงค์สมองจากตาราง D1 agent_brain_buckets อัตโนมัติทุก 5 นาที ให้ทุกเครื่องตรงกับฐานข้อมูลกลาง 100% (28 ธ.ค. 2026 รอบที่ 14 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+    if (!this.cloudBrainSyncTimer && this.fetchCloudBrain) {
+      this.cloudBrainSyncTimer = setInterval(() => {
+        this.syncCloudBrain().catch(() => {});
+      }, 5 * 60_000);
+      if (typeof this.cloudBrainSyncTimer.unref === 'function') {
+        this.cloudBrainSyncTimer.unref();
+      }
+    }
     this.onStateUpdate(this.getState());
     return this.getState();
     })();
     return this.initPromise;
   }
 
+  /**
+   * ดึงข้อมูลสมองจากตาราง D1 agent_brain_buckets เป็นฐานข้อมูลหลัก 100% (Single Source of Truth)
+   * 28 ธ.ค. 2026 รอบที่ 14 Thanaphon Phetsuwan สั่ง: แทนที่ถังในเครื่องด้วยข้อมูลจาก D1 ทันทีที่โหลดสำเร็จ
+   * เพื่อไม่ให้ถังเก่าที่ค้างอยู่ใน .telmenty/trading/ai-memory.json มาบังข้อมูลจริงจาก D1
+   * และคงไฟล์ในเครื่องไว้เป็น Offline Cache เท่านั้น (ไม่ Auto-Seed ถังเก่ากลับขึ้น D1) [RULE-17, RULE-19, RULE-25]
+   */
   async syncCloudBrain() {
     if (!this.fetchCloudBrain) return { ok: false, skipped: true };
     const res = await this.fetchCloudBrain().catch(() => null);
     if (!res?.ok) return { ok: false };
     const cloudBuckets = res.buckets && typeof res.buckets === 'object' ? res.buckets : {};
-    const localBuckets = this.aiMemory?.buckets && typeof this.aiMemory.buckets === 'object' ? this.aiMemory.buckets : {};
-
-    // ถ้า Cloud DB ยังว่าง แต่ในเครื่องมี Brain อยู่ -> Seed ขึ้น DB ทันที (4 ธ.ค. 2026 ผู้ใช้สั่ง)
-    if (Object.keys(cloudBuckets).length === 0 && Object.keys(localBuckets).length > 0 && this.seedCloudBrain) {
-      await this.seedCloudBrain(localBuckets).catch(() => {});
-      return { ok: true, seeded: Object.keys(localBuckets).length };
-    }
-
-    let changed = false;
+    const nextBuckets = {};
     for (const [k, cb] of Object.entries(cloudBuckets)) {
-      if (!cb || typeof cb !== 'object') continue;
-      const lb = localBuckets[k];
-      const cTrades = Number(cb.trades || 0);
-      const lTrades = Number(lb?.trades || 0);
-      const cTime = cb.updatedAt ? Date.parse(cb.updatedAt) : 0;
-      const lTime = lb?.updatedAt ? Date.parse(lb.updatedAt) : 0;
-      if (!lb || cTrades > lTrades || (cTrades === lTrades && cTime > lTime)) {
-        localBuckets[k] = cb;
-        changed = true;
+      if (cb && typeof cb === 'object') {
+        nextBuckets[k] = cb;
       }
     }
+    if (!this.aiMemory || typeof this.aiMemory !== 'object') {
+      this.aiMemory = { buckets: {} };
+    }
+    const prevJson = JSON.stringify(this.aiMemory.buckets || {});
+    const nextJson = JSON.stringify(nextBuckets);
+    const changed = prevJson !== nextJson;
+    this.aiMemory.buckets = nextBuckets;
+    this._lastCloudBrainSyncAt = Date.now();
     if (changed) {
-      this.aiMemory.buckets = localBuckets;
       await this.saveAiMemory().catch(() => {});
       this.onStateUpdate(this.getState());
     }
-    return { ok: true, merged: changed, total: Object.keys(localBuckets).length };
+    return { ok: true, replaced: true, merged: changed, total: Object.keys(nextBuckets).length };
   }
 
   pushActivity(type, marketId, message) {
