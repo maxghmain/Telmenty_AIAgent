@@ -7135,6 +7135,8 @@ class AutoTradingEngine {
     const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
     if (isMt5 && feedSource !== 'MT5_REALTIME') return;
     if (await this.enforceMarketCloseGuard({ marketId, price, mt5Auth, liveMt5Positions, mt5PositionsSynced, nowMs })) return;
+    // เก็บแท่งเทียนล่าสุดเข้า runtimeCandles เพื่อให้กราฟบนหน้าเว็บ (Hub Snapshot) แสดงผลได้ตลอดเมื่อ Auto Brain สลับมาใช้กลยุทธ์มาตรฐานโลก (28 ธ.ค. 2026) [RULE-17]
+    this.runtimeCandles[marketId] = candles.slice(-120);
     const show = (n) => Number(n || 0).toFixed(spec.decimals);
     const atr = Math.max(1e-6, candles.slice(-14).reduce((s, b) => s + Math.max(0, Number(b.high || 0) - Number(b.low || 0)), 0) / 14);
 
