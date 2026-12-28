@@ -7201,12 +7201,38 @@ class AutoTradingEngine {
     }
     this.ledger.openPositions = kept;
 
-    // 2) ถ้ามีไม้เปิดอยู่แล้ว หรือปิดไม้ในรอบนี้ หรือตลาดปิดการเทรด -> ไม่เปิดเพิ่ม
-    if (closedNow || !isMarketEnabled || (this.ledger.openPositions || []).some((p) => p.marketId === marketId)) return;
+    // 2) ถ้ามีไม้เปิดอยู่แล้ว หรือปิดไม้ในรอบนี้ หรือตลาดปิดการเทรด -> อัปเดตการ์ดหน้าเว็บให้ตรงกับสถานะจริงแล้วจบ (28 ธ.ค. 2026 รอบที่ 7) [RULE-17]
+    const openPos = (this.ledger.openPositions || []).find((p) => p.marketId === marketId && p.planUsed === planId);
+    const updateCard = (sigState, zone, statusText, reasonList = []) => {
+      const prevCard = this.ledger.latestAnalyses?.[marketId] || {};
+      if (!this.ledger.latestAnalyses) this.ledger.latestAnalyses = {};
+      this.ledger.latestAnalyses[marketId] = {
+        ...prevCard,
+        marketId,
+        currentPrice: Number(show(price)),
+        signal: sigState,
+        confirmedSignal: sigState,
+        zoneStatus: zone,
+        botStatus: statusText,
+        reasons: reasonList.length ? reasonList : [statusText],
+        updatedAt: new Date(nowMs).toISOString()
+      };
+    };
+    if (openPos) {
+      updateCard(openPos.side, planId, `ถือไม้ ${openPos.side} (${planId}) @ ${show(openPos.entryPrice)} | SL ${show(openPos.stopLoss)} | TP ${show(openPos.takeProfit)}`);
+      return;
+    }
+    if (closedNow || !isMarketEnabled || (this.ledger.openPositions || []).some((p) => p.marketId === marketId)) {
+      updateCard('HOLD', planId, closedNow ? `เพิ่งปิดไม้ ${planId} รอรอบถัดไป` : `รอจังหวะ ${planId}`);
+      return;
+    }
 
     // 3) ประเมินสัญญาณจากคลังกลยุทธ์มาตรฐานโลก
     const sig = evaluateGlobalStrategy(planId, { marketId, candles, livePrice: price, spread: Number(brokerCap?.spread || 0) });
-    if (!sig) return;
+    if (!sig) {
+      updateCard('HOLD', planId, `กำลังสแกนรอสัญญาณ ${planId}`);
+      return;
+    }
 
     const minDist = Number(brokerCap?.minStopDist || 0);
     if (Math.abs(price - sig.sl) < minDist || Math.abs(sig.tp - price) < minDist) return;
@@ -7254,6 +7280,7 @@ class AutoTradingEngine {
       openedAt: new Date(nowMs).toISOString()
     });
     this.pushActivity('GLOBAL_ARENA_OPEN', marketId, `เปิด ${sig.side} ${lot} lot @ ${entryPrice} (${planId}: ${sig.reason}) | SL ${sl} | TP ${tp}`);
+    updateCard(sig.side, planId, `เปิด ${sig.side} (${planId}: ${sig.reason}) @ ${entryPrice}`, [sig.reason]);
   }
 
   /**
@@ -9549,14 +9576,24 @@ class AutoTradingEngine {
         if (autoDecision && this.ledger.latestAnalyses?.[marketId]) {
           const cur = this.ledger.latestAnalyses[marketId];
           cur.autoBrain = autoDecision;
+          if (Number.isFinite(Number(cur.currentPrice)) && spec?.decimals >= 0) {
+            cur.currentPrice = Number(Number(cur.currentPrice).toFixed(spec.decimals));
+          }
           cur.botStatus = cur.botStatus ? `${autoDecision.reasonTh} | ${cur.botStatus}` : autoDecision.reasonTh;
           cur.botThinking = [...(autoDecision.thoughtLines || []), ...(Array.isArray(cur.botThinking) ? cur.botThinking : [])];
         }
         if (!Object.values(strategies).some(Boolean) && this.ledger.latestAnalyses?.[marketId]) {
+          // เมื่อเปิด Auto Brain และอยู่ในโหมด Shadow Learning ห้ามทับด้วยข้อความ "ยังไม่ได้เปิดกลยุทธ์ใดเลย" (28 ธ.ค. 2026 รอบที่ 7) [RULE-17]
+          const isShadowHold = Boolean(autoDecision?.shadowLearning);
+          const holdText = isShadowHold
+            ? autoDecision.reasonTh
+            : 'Hold: ยังไม่ได้เปิดกลยุทธ์ใดเลย';
           Object.assign(this.ledger.latestAnalyses[marketId], {
-            signal: 'HOLD', confirmedSignal: 'HOLD', zoneStatus: 'NO_STRATEGY',
-            botStatus: 'Hold: ยังไม่ได้เปิดกลยุทธ์ใดเลย',
-            reasons: ['Hold: เปิดกลยุทธ์อย่างน้อย 1 ปุ่มจึงจะเปิดไม้']
+            signal: 'HOLD',
+            confirmedSignal: 'HOLD',
+            zoneStatus: isShadowHold ? 'SHADOW_LEARNING' : 'NO_STRATEGY',
+            botStatus: holdText,
+            reasons: [holdText]
           });
         }
         if (m1EngulfOnly) continue;
