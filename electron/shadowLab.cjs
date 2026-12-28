@@ -15,8 +15,19 @@
 
 const { getIctSessionWindow, detectMarketRegime } = require('./autoBrainRouter.cjs');
 const { microLevels, microSignal, microPlan, MICRO_PLAN_ID } = require('./microSr.cjs');
-const { isPeakExit, startMoveFor, trailFloor } = require('./breakoutTrail.cjs');
+const { isPeakExit, startMoveFor, trailFloor, autoBreakEvenFloor, clampSlToMarketCap } = require('./breakoutTrail.cjs');
 const { evaluateAllGlobalStrategies } = require('./globalStrategies.cjs');
+
+/** มูลค่า USD ต่อ 1.0 จุดราคา ที่ขนาด 0.01 lot สำหรับคำนวณ PnL เงาให้ตรงกับพอร์ตจริง 100% (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28] */
+const SHADOW_USD_PER_POINT_001 = Object.freeze({
+  XAUUSD: 1,
+  BTCUSD: 0.01,
+  ETHUSD: 0.01,
+  EURUSD: 1000,
+  GBPUSD: 1000,
+  AUDUSD: 1000,
+  USDJPY: 6.5
+});
 
 /** ชุดสูตรท้าชิง (Challenger Variants) ที่ปรับสัดส่วน SL/TP ตามสภาพตลาด */
 const CHALLENGER_VARIANTS = [
@@ -90,8 +101,8 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd, 
   bucket.learnedBonus = bucket.netPnlUsd > 0
     ? Number(Math.min(20, 4 + bucket.netPnlUsd / 12).toFixed(2))
     : Number(Math.max(-15, -4 - Math.abs(bucket.netPnlUsd) / 10).toFixed(2));
-  // สูตร Quarantine + พัก 60 นาทีให้ตรงกับ brainSyncService.server.ts และ autoBrainRouter.cjs (28 ธ.ค. 2026 รอบที่ 3) [RULE-25]
-  const quarantined = !isWin && bucket.trades >= 3 && (bucket.consecutiveLosses >= 3 || (bucket.winRate < 35 && bucket.netPnlUsd < 0));
+  // สูตร Quarantine + พัก 60 นาทีให้ตรงกับ brainSyncService.server.ts และ autoBrainRouter.cjs (แพ้ติด 2 ไม้พักทันที — 28 ธ.ค. 2026 รอบที่ 8) [RULE-25, RULE-28]
+  const quarantined = !isWin && bucket.trades >= 2 && (bucket.consecutiveLosses >= 2 || (bucket.trades >= 3 && bucket.winRate < 35 && bucket.netPnlUsd < 0));
   bucket.quarantined = quarantined ? 1 : 0;
   bucket.quarantinedUntil = quarantined ? baseMs + 60 * 60_000 : null;
   bucket.updatedAt = baseMs;
@@ -118,7 +129,11 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   const atr = Number(regime.atr || 0);
   if (!(atr > 0)) return state;
 
-  // 1) ตรวจปิดไม้เงาที่เปิดอยู่ของคู่นี้
+  // 1) ตรวจปิดไม้เงาที่เปิดอยู่ของคู่นี้ (ซิงค์ 100% กับเทรดจริง: เช็คไส้ high/low ชน SL/TP + Auto Break-Even + Peak-Retrace + Color Flip + USD จริง) (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
+  const lastCandle = candles[candles.length - 1] || {};
+  const barHigh = Math.max(price, Number(lastCandle.high || price));
+  const barLow = Math.min(price, Number(lastCandle.low || price));
+  const lastBarBody = Number(lastCandle.close || price) - Number(lastCandle.open || price);
   const stillOpen = [];
   for (const ord of state.openOrders) {
     if (ord.marketId !== mId) {
@@ -127,21 +142,28 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     }
     const dir = ord.side === 'BUY' ? 1 : -1;
     const move = (price - ord.entryPrice) * dir;
-    ord.peakMove = Math.max(Number(ord.peakMove || 0), move);
+    const bestBarMove = ((dir > 0 ? barHigh : barLow) - ord.entryPrice) * dir;
+    ord.peakMove = Math.max(Number(ord.peakMove || 0), move, bestBarMove);
     const ordAtr = Math.max(Number(ord.atr || atr), 1e-6);
-    // ซิงค์ตรรกะปิดยอดกำไรสูงสุด (Peak-Retrace) และเลื่อน SL (SL-Trail) ใน Shadow Lab ให้ตรงกับเทรดจริงและ Backtest (28 ธ.ค. 2026 รอบที่ 4) [RULE-17, RULE-28]
+    const beFloorDist = autoBreakEvenFloor(ord.peakMove, ordAtr);
+    const hitAutoBe = beFloorDist !== null && move <= beFloorDist;
     const trailFloorDist = slTrailEnabled ? trailFloor(ord.peakMove, ordAtr) : null;
     const hitTrail = slTrailEnabled && trailFloorDist !== null && move <= trailFloorDist;
-    const hitPeakRetrace = !hitTrail && peakRetraceEnabled && isPeakExit(ord.peakMove, move, startMoveFor(mId, ordAtr));
-    const hitTp = dir > 0 ? price >= ord.tp : price <= ord.tp;
-    const hitSl = dir > 0 ? price <= ord.sl : price >= ord.sl;
-    const expired = nowMs - ord.openedAt > 30 * 60 * 1000; // หมดเวลา 30 นาทีปิดตามราคาตลาด
+    const hitPeakRetrace = !hitTrail && !hitAutoBe && peakRetraceEnabled && isPeakExit(ord.peakMove, move, startMoveFor(mId, ordAtr));
+    const hitColorFlip = ord.planId === 'M5_FULL_BAR' && ((dir > 0 && lastBarBody < 0) || (dir < 0 && lastBarBody > 0));
+    // เช็คชน SL/TP จากทั้งราคาปัจจุบันและไส้แท่งเทียน (high/low) เพื่อไม่ให้ข้ามไม้ที่โดนไส้กวาด SL ระหว่างรอบ 15 วินาที (28 ธ.ค. 2026 รอบที่ 8) [RULE-28]
+    const hitSl = dir > 0 ? barLow <= ord.sl : barHigh >= ord.sl;
+    const hitTp = !hitSl && (dir > 0 ? barHigh >= ord.tp : barLow <= ord.tp);
+    const expired = nowMs - ord.openedAt > 30 * 60 * 1000;
 
-    if (hitTrail || hitPeakRetrace || hitTp || hitSl || expired) {
-      const exitPrice = (hitTrail || hitPeakRetrace) ? price : (hitTp ? ord.tp : (hitSl ? ord.sl : price));
+    if (hitSl || hitTp || hitAutoBe || hitTrail || hitPeakRetrace || hitColorFlip || expired) {
+      const exitPrice = hitSl ? ord.sl : (hitTp ? ord.tp : price);
       const rawPoints = (exitPrice - ord.entryPrice) * dir - Number(ord.spread || 0);
-      // แปลงเป็น USD จำลองที่ 0.01 lot แบบ normalize ตาม ATR เพื่อวัด Expectancy อย่างยุติธรรม
-      const pnlUsd = Number(((rawPoints / Math.max(ord.atr, 1e-6)) * 2.5).toFixed(2));
+      // คำนวณ PnL เป็น USD จริงที่ 0.01 lot ตามมูลค่าจริงของแต่ละคู่เงิน (แก้ปัญหาสูตรเดิม * 2.5 ปั่นคะแนน AUDUSD/GBPUSD เกินจริง) (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
+      const usdPerPoint = SHADOW_USD_PER_POINT_001[mId];
+      const pnlUsd = Number.isFinite(usdPerPoint)
+        ? Number((rawPoints * usdPerPoint).toFixed(2))
+        : Number(((rawPoints / Math.max(ord.atr, 1e-6)) * 1.0).toFixed(2));
       state.totalSettled += 1;
       mStat.settled += 1;
       if (pnlUsd >= 0) {
@@ -212,6 +234,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     if (barKeys.length > 250) {
       for (const oldKey of barKeys.slice(0, barKeys.length - 250)) delete state.lastBar[oldKey];
     }
+    const safeSl = clampSlToMarketCap(mId, price, sl, side);
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,
@@ -219,7 +242,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       sessionWindow,
       side,
       entryPrice: price,
-      sl,
+      sl: safeSl,
       tp,
       peakMove: 0,
       atr,

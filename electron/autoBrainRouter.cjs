@@ -17,8 +17,9 @@
 const { GLOBAL_STRATEGY_META } = require('./globalStrategies.cjs');
 
 const QUARANTINE_MS = 60 * 60_000;
-const EDGE_MIN_TRADES = 5;
-const EDGE_MIN_WIN_RATE = 55;
+// ปรับเกณฑ์คัดจากเงาขึ้นเทรดจริงเป็น 8 ไม้ WR >= 58% เพื่อกันสูตรฟลุ๊คชนะ 5 ไม้แล้วมาแตกตาที่ 6 (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
+const EDGE_MIN_TRADES = 8;
+const EDGE_MIN_WIN_RATE = 58;
 
 const STRATEGY_META = {
   m1Engulf: { planId: 'M1_ENGULF_BOUNCE', labelTh: '🕯 M1 กินแท่ง', style: 'REVERSAL_HYBRID' },
@@ -143,7 +144,8 @@ function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
  */
 function isQuarantineActive(bucket, nowMs) {
   const streak = Number(bucket?.consecutiveLosses ?? bucket?.consecutive_losses ?? 0);
-  if (!bucket?.quarantined && streak < 3) return false;
+  // พักกลยุทธ์ทันทีเมื่อแพ้ติดกัน 2 ไม้ (แทนรอ 3 ไม้) เพื่อหยุดการขาดทุนซ้ำ (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
+  if (!bucket?.quarantined && streak < 2) return false;
   const raw = bucket.updatedAt ?? bucket.updated_at;
   const updatedMs = typeof raw === 'number' ? raw : Date.parse(raw || '');
   const until = Number(bucket.quarantinedUntil ?? bucket.quarantined_until ?? 0)
