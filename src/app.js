@@ -2764,7 +2764,7 @@ function renderTradingMonitor(state) {
     }
 
     // โหมดสมองเลือกกลยุทธ์อัตโนมัติ + ไฟขึ้นเองตามกลยุทธ์ที่บอทกำลังใช้ + แสดงข้อความที่บอทคิด (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-20]
-    const autoBrainOn = state.autoBrainEnabled === true;
+    const autoBrainOn = state.autoBrainEnabled !== false;
     const activeMarketId = (typeof selectedTradingMarket !== 'undefined' && selectedTradingMarket) ? selectedTradingMarket : (Object.keys(state.autoBrainDecisions || {})[0] || 'BTCUSD');
     const autoDecision = autoBrainOn
       ? (state.latestAnalyses?.[activeMarketId]?.autoBrain || state.autoBrainDecisions?.[activeMarketId] || null)
@@ -2776,7 +2776,7 @@ function renderTradingMonitor(state) {
       `<button type="button" class="icon-btn btn-xs autobrain-btn ${autoBrainOn ? 'active' : ''}" data-tip="สมองเลือกกลยุทธ์อัตโนมัติตามช่วงเวลา + สภาวะตลาด + ประวัติสมอง พร้อมขึ้นไฟและแสดงสิ่งที่บอทคิด • Auto Brain Strategy Router" style="opacity:${autoBrainOn ? '1' : '0.6'};${autoBrainOn ? 'box-shadow:0 0 0 1.5px #10b981, 0 0 10px rgba(16,185,129,0.45);border-color:#10b981;' : ''}">${autoBrainOn ? '🟢' : '⚪'} 🧠 Auto สมองเลือกเอง</button>`
     );
     guardsEl.querySelector('.autobrain-btn').onclick = async () => {
-      const st = await api.setTradingStrategyConfig?.({ autoBrain: latestTradingState?.autoBrainEnabled !== true });
+      const st = await api.setTradingStrategyConfig?.({ autoBrain: latestTradingState?.autoBrainEnabled === false });
       if (st) renderTradingStudio(st);
     };
 

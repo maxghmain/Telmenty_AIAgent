@@ -6482,12 +6482,12 @@ class AutoTradingEngine {
 
   /**
    * กลยุทธ์ที่เปิดอยู่ของคู่นี้:
-   * - หากเปิดโหมด autoBrainEnabled = true บอทจะใช้สมอง (agent_brain_buckets) + สภาวะตลาด (Regime) + ช่วงเวลา ICT เลือกกลยุทธ์ที่ได้เปรียบที่สุดให้อัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
-   * - หากปิด autoBrainEnabled ใช้ตามปุ่มที่ผู้ใช้ติ๊กเอง ไม่เปิดเลย = Hold
+   * - ค่าเริ่มต้น (Default = เปิด): โหมด autoBrainEnabled !== false บอทจะใช้สมอง (agent_brain_buckets) + สภาวะตลาด (Regime) + ช่วงเวลา ICT เลือกกลยุทธ์ที่ได้เปรียบที่สุดให้อัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+   * - หากผู้ใช้กดปิด (autoBrainEnabled === false) ใช้ตามปุ่มที่ผู้ใช้ติ๊กเอง ไม่เปิดเลย = Hold
    */
   strategiesOn(marketId, candles = null, nowMs = Date.now()) {
     const m5 = BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
-    if (this.ledger?.autoBrainEnabled === true) {
+    if (this.ledger?.autoBrainEnabled !== false) {
       const bars = Array.isArray(candles) && candles.length > 0 ? candles : (this.historyCandles?.[marketId] || []);
       const decision = selectAutoBrainStrategy({
         marketId,
@@ -9281,7 +9281,7 @@ class AutoTradingEngine {
           // ไม่ให้ Shadow Lab ขัดขวางรอบสแกนหลัก
         }
         const strategies = this.strategiesOn(marketId, candles, Date.now());
-        const autoDecision = this.ledger?.autoBrainEnabled === true ? this.ledger?.autoBrainDecisions?.[marketId] : null;
+        const autoDecision = this.ledger?.autoBrainEnabled !== false ? this.ledger?.autoBrainDecisions?.[marketId] : null;
         const held = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId);
         const args = { marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, feedSource };
         const runs = [
