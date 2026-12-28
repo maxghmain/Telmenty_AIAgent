@@ -39,9 +39,10 @@ const BOT_MAGIC = 20261130;
 const ALL_MARKETS = ['XAUUSD', 'BTCUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
 
 // สวิตช์กลยุทธ์ที่ Admin ตั้งบนเว็บ ใช้เหมือนกันทุก User ชื่อตรงกับ setStrategyConfig ของ Engine (19 ธ.ค. 2026 ผู้ใช้สั่ง)
-const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar', 'microSr', 'wickSweep', 'm1Engulf'];
+const HUB_OPTIONS = ['chaseGuard', 'cloudGuard', 'srStop', 'peakRetrace', 'slReverse', 'breakout', 'wedgeWait', 'trendLine', 'trendMode', 'inverseMode', 'bearSell', 'confirmClose', 'slTrail', 'aiPlan', 'peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'fullBar', 'microSr', 'wickSweep', 'm1Engulf', 'autoBrain'];
 // กฎเดิมของแท่ง 5 นาที บัญชีที่ยังไม่เคยตั้งค่าถือว่าเปิด
-const HUB_DEFAULT_ON = new Set(['peakClose', 'reverseFlip', 'levelWait', 'closeGuard']);
+// autoBrain เปิดเป็นค่าเริ่มต้น Admin ปิดได้จากเว็บเพื่อใช้สวิตช์กลยุทธ์เอง (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ)
+const HUB_DEFAULT_ON = new Set(['peakClose', 'reverseFlip', 'levelWait', 'closeGuard', 'autoBrain']);
 
 function normalizeMaxLot(value) {
   const n = Number(value);
@@ -293,16 +294,19 @@ function createHubTrader({ adminLogins = async () => [],
       nodeFs.mkdirSync(hubDir, { recursive: true });
       nodeFs.writeFileSync(`${outboxFile}.tmp`, JSON.stringify(outbox), 'utf8');
       nodeFs.renameSync(`${outboxFile}.tmp`, outboxFile);
+      return true;
     } catch (err) {
       logError('hubTrader:outbox', err);
+      return false;
     }
   }
 
+  /** ต้องตอบ { ok } เพราะ Engine ใช้ผลนี้ตัดสินว่าต้องเก็บเข้าคิวส่งซ้ำหรือไม่ (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ) */
   function queueTrade(sessionId, order) {
-    if (!order || !order.id) return;
+    if (!order || !order.id) return { ok: false };
     load();
     outbox[sessionId] = [...(outbox[sessionId] || []).filter((x) => x.order.id !== order.id), { at: now(), order }].slice(-OUTBOX_PER_SESSION);
-    saveOutbox();
+    return { ok: saveOutbox() };
   }
 
   const queuedTrades = (sessionId) => (outbox[sessionId] || []).slice(0, 10).map((x) => x.order);
@@ -932,7 +936,9 @@ function createHubTrader({ adminLogins = async () => [],
       case 'STOP_BOT':
         // บอท Admin เป็นต้นทางสัญญาณของทุกคน ห้ามหยุด (21 ธ.ค. 2026 ผู้ใช้สั่ง)
         if (id === masterId()) throw new Error('บอท Admin เป็นต้นทางสัญญาณ ต้องรันตลอด ไม่สามารถหยุดได้');
+        // ต้องลงดิสก์ทันที ไม่เช่นนั้นรีสตาร์ทแล้วบอทกลับมาคัดลอกไม้เอง (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ)
         cfg.sessions[id].following = false;
+        await save();
         await stopEngine(id);
         try {
           await cancelBotPending(id);
@@ -958,6 +964,7 @@ function createHubTrader({ adminLogins = async () => [],
         return;
       case 'CLOSE_ALL':
         cfg.sessions[id].following = false;
+        await save();
         await closeEverything(id);
         return;
       default:

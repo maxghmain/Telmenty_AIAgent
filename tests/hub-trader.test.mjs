@@ -854,3 +854,39 @@ test('an unreadable server key is replaced so Hub mode can turn on again', async
   assert.equal(typeof JSON.parse(fs.readFileSync(path.join(dir, 'key.json'), 'utf8')).privateKeyEnc, 'string');
   assert.equal(fs.readdirSync(dir).some((f) => f.startsWith('key.json.broken-')), true);
 });
+
+// v2.352.0: คำสั่งหยุดต้องอยู่รอดหลังรีสตาร์ท, คิวไม้ตอบรับ, ปิด Auto Brain จากเว็บ (28 ธ.ค. 2026)
+for (const type of ['STOP_BOT', 'CLOSE_ALL']) {
+  test(`${type} in copy mode is saved to disk at once`, async (t) => {
+    const s = setup(t, { master: { ok: true, login: 'admin-login', positions: [] } });
+    const admin = async (status) => ({ id: ADMIN_SID, userId: 'admin', username: 'admin', broker: 'XM', status, isAdmin: true,
+      credEnc: status === 'PENDING' ? await browserEncrypt(s.calls.sync[0].publicKey, 'admin', { ...CRED, login: '999999' }) : '' });
+    const both = async () => [{ ...(await s.remote('READY')), credEnc: '' }, await admin('READY')];
+    const options = { copySignals: true };
+    await s.hub.setEnabled(true);
+    await s.step({ sessions: [await s.remote('PENDING'), await admin('PENDING')], options });
+    await s.step({ sessions: await both(), options });
+    const following = () => JSON.parse(fs.readFileSync(path.join(s.home, '.telmenty', 'hub-trading', 'hub.json'), 'utf8')).sessions[SID].following;
+    await s.step({ sessions: await both(), commands: [command('c1', 'START_BOT')], options });
+    await s.hub.copyTick();
+    assert.equal(following(), true);
+    await s.step({ sessions: await both(), commands: [command('c2', type)], options });
+    assert.equal(following(), false);
+  });
+}
+
+test('a queued hub trade is reported as accepted to the engine', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  assert.deepEqual(s.calls.engines[0].pushCloudTradeOrder({ id: 'x1', marketId: 'XAUUSD', side: 'BUY' }), { ok: true });
+});
+
+test('the admin can turn Auto Brain off for hub engines', async (t) => {
+  const s = setup(t);
+  await s.joinReady();
+  const sent = [];
+  s.calls.engines[0].setStrategyConfig = async (patch) => { sent.push(patch); };
+  const ready = { ...(await s.remote('READY')), credEnc: '' };
+  await s.step({ sessions: [ready], options: { autoBrain: false } });
+  assert.ok(sent.some((patch) => patch.autoBrain === false));
+});
