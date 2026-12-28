@@ -16,6 +16,7 @@
 const { getIctSessionWindow, detectMarketRegime } = require('./autoBrainRouter.cjs');
 const { microLevels, microSignal, microPlan, MICRO_PLAN_ID } = require('./microSr.cjs');
 const { isPeakExit, startMoveFor, trailFloor } = require('./breakoutTrail.cjs');
+const { evaluateAllGlobalStrategies } = require('./globalStrategies.cjs');
 
 /** ชุดสูตรท้าชิง (Challenger Variants) ที่ปรับสัดส่วน SL/TP ตามสภาพตลาด */
 const CHALLENGER_VARIANTS = [
@@ -203,13 +204,13 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   if (!state.lastBar || typeof state.lastBar !== 'object') state.lastBar = {};
   const barKey = String(candles[candles.length - 1]?.openTime ?? candles[candles.length - 1]?.time ?? '');
   const openShadow = (planId, side, sl, tp) => {
-    if (hasOpen(planId) || state.openOrders.length >= 48) return;
+    // ขยายเพดาน openOrders เป็น 150 และ lastBar เป็น 250 เพื่อรองรับ Global Strategy Arena (13+ กลยุทธ์ x 6 คู่เงิน) พร้อมกัน (28 ธ.ค. 2026 รอบที่ 6) [RULE-17]
+    if (hasOpen(planId) || state.openOrders.length >= 150) return;
     if (barKey && state.lastBar[`${mId}|${planId}`] === barKey) return;
     state.lastBar[`${mId}|${planId}`] = barKey;
-    // จำกัดขนาด state.lastBar ไม่ให้โตไม่จำกัดเมื่อรันต่อเนื่องหลายวัน (28 ธ.ค. 2026 รอบที่ 3)
     const barKeys = Object.keys(state.lastBar);
-    if (barKeys.length > 100) {
-      for (const oldKey of barKeys.slice(0, barKeys.length - 100)) delete state.lastBar[oldKey];
+    if (barKeys.length > 250) {
+      for (const oldKey of barKeys.slice(0, barKeys.length - 250)) delete state.lastBar[oldKey];
     }
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
@@ -274,6 +275,12 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
         openShadow('M5_BREAKOUT_TRAIL', 'SELL', hi5 + atr * 0.25, price - atr * 2.2);
       }
     }
+  }
+
+  // 2f) Global Strategy Arena: จำลองกลยุทธ์มาตรฐานโลกทั้ง 8 สูตรพร้อมกันทุกคู่เงิน (28 ธ.ค. 2026 รอบที่ 6) [RULE-17, RULE-28]
+  const globalSignals = evaluateAllGlobalStrategies({ marketId: mId, candles, livePrice: price, spread });
+  for (const sig of globalSignals) {
+    openShadow(sig.planId, sig.side, sig.sl, sig.tp);
   }
 
   state.lastUpdatedAt = nowMs;

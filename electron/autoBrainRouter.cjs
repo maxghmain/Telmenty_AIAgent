@@ -14,6 +14,8 @@
  */
 'use strict';
 
+const { GLOBAL_STRATEGY_META } = require('./globalStrategies.cjs');
+
 const QUARANTINE_MS = 60 * 60_000;
 const EDGE_MIN_TRADES = 5;
 const EDGE_MIN_WIN_RATE = 55;
@@ -23,7 +25,9 @@ const STRATEGY_META = {
   microSr: { planId: 'M1_MICRO_SR', labelTh: '📶 แนวย่อย M1', style: 'SIDEWAY_ONLY' },
   wickSweep: { planId: 'M1_WICK_SWEEP', labelTh: '🧹 กวาดไส้ M1', style: 'SWEEP_REVERSAL' },
   breakout: { planId: 'M5_BREAKOUT_TRAIL', labelTh: '🚀 ทะลุกรอบ', style: 'TREND_BREAKOUT' },
-  fullBar: { planId: 'M5_FULL_BAR', labelTh: '🟩 แท่งอิ่ม', style: 'TREND_MOMENTUM' }
+  fullBar: { planId: 'M5_FULL_BAR', labelTh: '🟩 แท่งอิ่ม', style: 'TREND_MOMENTUM' },
+  // 8 กลยุทธ์มาตรฐานโลก (Global Strategy Arena) แข่งขันพร้อมกันกับ 5 กลยุทธ์หลัก (28 ธ.ค. 2026 รอบที่ 6) [RULE-17, RULE-28]
+  ...GLOBAL_STRATEGY_META
 };
 
 /** แปลงเวลา Unix ms เป็นช่วงเวลาตลาด ICT 4 ชั่วโมงให้ตรงกับคอลัมน์ session_window ในตาราง agent_brain_buckets */
@@ -162,7 +166,7 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
   const intelBias = String(marketIntel?.marketBias || 'NEUTRAL').toUpperCase();
 
   const candidates = allowM5
-    ? ['m1Engulf', 'microSr', 'wickSweep', 'breakout', 'fullBar']
+    ? ['m1Engulf', 'microSr', 'wickSweep', 'breakout', 'fullBar', ...Object.keys(GLOBAL_STRATEGY_META)]
     : ['m1Engulf'];
 
   const scored = [];
@@ -209,6 +213,10 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
       if (key === 'fullBar') score += 12;
       if (key === 'm1Engulf') score += 6;
     }
+    // คะแนนความเข้ากันของ Regime สำหรับ 8 กลยุทธ์มาตรฐานโลก (Global Strategy Arena) (28 ธ.ค. 2026 รอบที่ 6) [RULE-17]
+    if (Array.isArray(meta.regimes)) {
+      score += meta.regimes.includes(regimeInfo.regime) ? 15 : -4;
+    }
 
     // 4) คะแนนจากสมองจริง (เน้น Expectancy / Net PnL เป็นหลัก แก้ปัญหา WR สูงแต่เงินติดลบ)
     if (trades >= 3) {
@@ -253,6 +261,7 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     breakout: false,
     m1Engulf: false
   };
+  for (const gk of Object.keys(GLOBAL_STRATEGY_META)) strategiesMap[gk] = false;
   if (hasProvenEdge) {
     strategiesMap[best.key] = true;
   }

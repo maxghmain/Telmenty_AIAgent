@@ -478,6 +478,7 @@ const { MICRO_PLAN_ID, microLevels, microSignal, microPlan } = require('./microS
 const { selectAutoBrainStrategy } = require('./autoBrainRouter.cjs');
 // ห้องทดลองเทรดเงาคู่ขนานทุกคู่เงิน + คิดสูตรท้าชิงเก็บคะแนนเข้าสมองตลอดเวลา (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19, RULE-23]
 const { stepShadowLab, getShadowSummary } = require('./shadowLab.cjs');
+const { GLOBAL_STRATEGY_META, GLOBAL_PLAN_IDS, evaluateGlobalStrategy } = require('./globalStrategies.cjs');
 const { writeJsonAtomic, writeJsonAtomicSync, backupCorrupt } = require('./safeStore.cjs');
 const { enqueueOrder, flushOrders } = require('./pendingOrderQueue.cjs');
 const { enqueueBrainOutcome, flushBrainOutcomes } = require('./pendingBrainQueue.cjs');
@@ -1583,7 +1584,7 @@ function combineAiVisionAndAnalyst({ vision = null, analyst = null, price = 0, d
 const STRATEGY_MODE_M1_ENGULF_BOUNCE = 'M1_ENGULF_BOUNCE';
 const M1_ENGULF_BOUNCE_PLAN_ID = 'M1_ENGULF_BOUNCE';
 // ค่าถูกประกาศด้านบนแล้ว (import) ใช้บอกว่าไม้ไหนมีกลยุทธ์เจ้าของดูแล
-const OTHER_STRATEGY_PLANS = new Set([BREAKOUT_PLAN_ID, AI_PLAN_ID, FULL_BAR_PLAN_ID, MICRO_PLAN_ID, SWEEP_PLAN_ID]);
+const OTHER_STRATEGY_PLANS = new Set([BREAKOUT_PLAN_ID, AI_PLAN_ID, FULL_BAR_PLAN_ID, MICRO_PLAN_ID, SWEEP_PLAN_ID, ...GLOBAL_PLAN_IDS]);
 const M1_ENGULF_BOUNCE_CONFIG = Object.freeze({
   candleMs: 60_000,
   // ขยายอายุ Setup จาก 3 เป็น 5 แท่ง M1 เพื่อไม่ให้ Setup หมดอายุก่อนราคาเด้งถึงจุดเข้า (14 ธ.ค. 2026 max-nakorn)
@@ -7121,6 +7122,139 @@ class AutoTradingEngine {
   }
 
   /**
+   * รอบการทำงานของกลยุทธ์มาตรฐานโลก (Global Strategy Arena — 8 กลยุทธ์)
+   * ทำงานเมื่อ Auto Brain คัดเลือกกลยุทธ์นี้เป็นอันดับ 1 ณ เวลานั้น หรือมีไม้ออเดอร์เดิมถือค้างอยู่
+   * ใช้ฟังก์ชัน evaluateGlobalStrategy เดียวกัน 100% กับ Shadow Lab พร้อม Auto Break-Even + Peak-Profit Retrace + MFE/MAE
+   * ตารางที่เกี่ยวข้อง: agent_trade_orders (plan_used = GLOBAL_*, mfe_points, mae_points), agent_brain_buckets
+   * (28 ธ.ค. 2026 รอบที่ 6 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-25, RULE-28]
+   */
+  async runGlobalStrategyCycle(planId, { marketId, spec, candles = [], livePrice = 0, brokerCap = null, mt5Auth = null, liveMt5Positions = [], mt5PositionsSynced = false, isMarketEnabled = true, feedSource = '' } = {}) {
+    const nowMs = typeof this.marketClockFn === 'function' ? this.marketClockFn() : Date.now();
+    const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
+    if (!(price > 0) || !spec || candles.length < 35) return;
+    const isMt5 = this.ledger.executionMode === 'MT5_LOCAL';
+    if (isMt5 && feedSource !== 'MT5_REALTIME') return;
+    if (await this.enforceMarketCloseGuard({ marketId, price, mt5Auth, liveMt5Positions, mt5PositionsSynced, nowMs })) return;
+    const show = (n) => Number(n || 0).toFixed(spec.decimals);
+    const atr = Math.max(1e-6, candles.slice(-14).reduce((s, b) => s + Math.max(0, Number(b.high || 0) - Number(b.low || 0)), 0) / 14);
+
+    // 1) ดูแลไม้ที่เปิดอยู่ของกลยุทธ์นี้ (ซิงค์ MT5 + Auto Break-Even + Peak-Profit Retrace + MFE/MAE)
+    const kept = [];
+    let closedNow = false;
+    for (const pos of (this.ledger.openPositions || [])) {
+      if (pos.marketId !== marketId || pos.planUsed !== planId) { kept.push(pos); continue; }
+      let live = null;
+      if (isMt5) {
+        live = liveMt5Positions.find((p) => Number(p.ticket) === Number(pos.mt5Ticket));
+        if (live) {
+          pos.mt5Profit = Number(live.profit) || 0;
+        } else {
+          if (!mt5PositionsSynced || !pos.mt5Ticket) { kept.push(pos); continue; }
+          const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+          const confirmed = Boolean(deal?.ok) && deal.closed !== false && Number(deal.closePrice) > 0;
+          if (!confirmed) {
+            if (!pos.mt5MissingSince) pos.mt5MissingSince = nowMs;
+            if (nowMs - Number(pos.mt5MissingSince) < 120_000) { kept.push(pos); continue; }
+          }
+          const exact = confirmed && Number.isFinite(Number(deal.netProfit)) ? Number(deal.netProfit) : null;
+          this.closePositionRecord(pos, confirmed ? Number(deal.closePrice) : price, confirmed && deal.dealReason ? `MT5_${deal.dealReason}_HIT` : 'MT5_CLOSED_SYNC', { exactPnlUsd: exact });
+          closedNow = true;
+          continue;
+        }
+      }
+      const dir = pos.side === 'BUY' ? 1 : -1;
+      const closePrice = Number(live?.priceCurrent) > 0 ? Number(live.priceCurrent) : price;
+      const move = (closePrice - Number(pos.entryPrice)) * dir;
+      pos.peakMove = Math.max(Number(pos.peakMove || 0), move);
+      pos.mfePoints = Math.max(Number(pos.mfePoints || 0), Math.max(0, move));
+      pos.maePoints = Math.max(Number(pos.maePoints || 0), Math.max(0, -move));
+      const posAtr = Math.max(Number(pos.atrM1AtEntry || atr), 1e-6);
+      const peakOn = this.ledger.peakRetraceEnabled === true || this.ledger.autoBrainEnabled !== false;
+      const beFloor = autoBreakEvenFloor(pos.peakMove, posAtr);
+      const beExit = beFloor !== null && move <= beFloor;
+      const peakExit = !beExit && peakOn && isPeakExit(pos.peakMove, move, startMoveFor(marketId, posAtr));
+      const hitSl = !isMt5 && (dir > 0 ? closePrice <= Number(pos.stopLoss) : closePrice >= Number(pos.stopLoss));
+      const hitTp = !isMt5 && (dir > 0 ? closePrice >= Number(pos.takeProfit) : closePrice <= Number(pos.takeProfit));
+      if (beExit || peakExit || hitSl || hitTp) {
+        const exitReason = beExit ? 'GLOBAL_AUTO_BE' : (peakExit ? 'GLOBAL_PEAK_RETRACE' : (hitTp ? 'GLOBAL_TP_HIT' : 'GLOBAL_SL_HIT'));
+        let ok = true;
+        let exactPnlUsd = null;
+        let actualClosePrice = closePrice;
+        if (isMt5 && pos.mt5Ticket) {
+          const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
+          ok = Boolean(res?.ok);
+          if (ok) {
+            const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+            if (deal?.ok && Number.isFinite(Number(deal.netProfit))) exactPnlUsd = Number(deal.netProfit);
+            if (deal?.ok && Number(deal.closePrice) > 0) actualClosePrice = Number(deal.closePrice);
+          }
+        }
+        if (ok) {
+          this.closePositionRecord(pos, actualClosePrice, exitReason, { exactPnlUsd });
+          closedNow = true;
+          continue;
+        }
+      }
+      kept.push(pos);
+    }
+    this.ledger.openPositions = kept;
+
+    // 2) ถ้ามีไม้เปิดอยู่แล้ว หรือปิดไม้ในรอบนี้ หรือตลาดปิดการเทรด -> ไม่เปิดเพิ่ม
+    if (closedNow || !isMarketEnabled || (this.ledger.openPositions || []).some((p) => p.marketId === marketId)) return;
+
+    // 3) ประเมินสัญญาณจากคลังกลยุทธ์มาตรฐานโลก
+    const sig = evaluateGlobalStrategy(planId, { marketId, candles, livePrice: price, spread: Number(brokerCap?.spread || 0) });
+    if (!sig) return;
+
+    const minDist = Number(brokerCap?.minStopDist || 0);
+    if (Math.abs(price - sig.sl) < minDist || Math.abs(sig.tp - price) < minDist) return;
+    const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
+    const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
+    let sl = Number(show(sig.sl));
+    let tp = Number(show(sig.tp));
+    let entryPrice = Number(show(price));
+    let mt5Ticket = null;
+    let brokerSymbol = marketId;
+    if (isMt5) {
+      const res = await this.sendBotOrder({ symbol: marketId, side: sig.side, lot, sl, tp, ...(mt5Auth || {}) })
+        .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
+      if (!res?.ok) {
+        this.pushActivity('MT5_ERROR', marketId, `เปิด ${sig.side} (${planId}) ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
+        return;
+      }
+      mt5Ticket = res.ticket || null;
+      entryPrice = Number(res.price || entryPrice);
+      sl = Number(res.sl || sl);
+      tp = Number(res.tp || tp);
+      brokerSymbol = res.symbol || marketId;
+    }
+    this.ledger.openPositions.push({
+      id: `pos_${marketId}_glb_${nowMs}`,
+      marketId,
+      brokerSymbol,
+      mt5Ticket,
+      executionMode: this.ledger.executionMode,
+      timeframe: 'M1',
+      planUsed: planId,
+      side: sig.side,
+      lot,
+      entryPrice,
+      initialStopLoss: sl,
+      stopLoss: sl,
+      takeProfit: tp,
+      peakMove: 0,
+      atrM1AtEntry: Number(atr.toFixed(spec.decimals)),
+      units: computePositionUnits(marketId, lot, isCent),
+      spreadAtEntry: Number(brokerCap?.spread || 0),
+      slTrailCount: 0,
+      strategyPrinciple: `${planId} • ${sig.reason}`,
+      reasons: [sig.reason],
+      openedAt: new Date(nowMs).toISOString()
+    });
+    this.pushActivity('GLOBAL_ARENA_OPEN', marketId, `เปิด ${sig.side} ${lot} lot @ ${entryPrice} (${planId}: ${sig.reason}) | SL ${sl} | TP ${tp}`);
+  }
+
+  /**
    * โหมดแท่งอิ่ม (สวิตช์ ค่าเริ่มต้นปิด): ใช้แทนกฎ 5 นาที เข้าต้นแท่งถัดจากแท่งอิ่ม ปิดเมื่อกลับสี
    * (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-4, RULE-17, RULE-28]
    */
@@ -9393,7 +9527,8 @@ class AutoTradingEngine {
           ['fullBar', FULL_BAR_PLAN_ID, (a) => this.runFullBarCycle(a)],
           ['microSr', MICRO_PLAN_ID, (a) => this.runMicroSrCycle(a)],
           ['wickSweep', SWEEP_PLAN_ID, (a) => this.runWickSweepCycle(a)],
-          ['breakout', BREAKOUT_PLAN_ID, (a) => this.runBreakoutCycle(a)]
+          ['breakout', BREAKOUT_PLAN_ID, (a) => this.runBreakoutCycle(a)],
+          ...Object.entries(GLOBAL_STRATEGY_META).map(([gKey, meta]) => [gKey, meta.planId, (a) => this.runGlobalStrategyCycle(meta.planId, a)])
         ].map(([key, plan, run]) => ({ on: strategies[key], holds: held.some((p) => p.planUsed === plan), run }))
           .concat({
             on: strategies.m1Engulf,
