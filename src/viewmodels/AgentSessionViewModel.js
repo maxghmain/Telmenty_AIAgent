@@ -26,6 +26,7 @@ import {
   formatTaskBoardPrompt
 } from '../services/taskBoard.js';
 import { evaluateToolCallGuard } from '../services/toolGuard.js';
+import { evaluateRepetition, classifyModelError, toolErrorHint, reviewCompletion } from '../services/agentGuards.js';
 import { classifyTaskComplexity } from '../services/modelRouter.js';
 import { evaluateToolSafetyPolicy } from '../services/safetyPolicy.js';
 import { buildToolDetailPayload } from '../services/activityFormatter.js';
@@ -968,6 +969,8 @@ export class AgentSessionViewModel {
     let evalOutcome = 'completed';
     let evalDropReason = '';
     let consecutiveStallSteps = 0;
+    let guardOnlyStreak = 0;
+    let checkNudges = 0;
     let planBlockedCount = 0;
     let forceTextOnlyPlan = false;
     let readOnlyForceWrite = false;
@@ -1041,16 +1044,18 @@ export class AgentSessionViewModel {
             break;
           } catch (turnErr) {
             const msg = String(turnErr?.message || turnErr || '');
-            const isFatal = this.isAborted || msg === 'ABORTED_BY_USER' || /ทุกคีย์และทุกโมเดลใน Pool/.test(msg);
-            if (isFatal || turnAttempt >= 2) throw turnErr;
+            const failure = classifyModelError(msg, turnAttempt + 1);
+            if (this.isAborted || !failure.retry || turnAttempt >= 2) throw turnErr;
             turnAttempt++;
+            // บริบทยาวเกิน: ลองซ้ำเฉยๆ จะพังเหมือนเดิม ต้องย่อก่อน ถ้าย่อไม่ได้แล้วให้หยุด
+            if (failure.compact && !(await this.compactSessionSmart())) throw turnErr;
             // ล้าง stickyKeyId / stickyModel เมื่อรอบก่อนพัง เพื่อให้ Main Process สลับไปคีย์/โมเดลที่พร้อมใช้งานได้ทันที (8 ธ.ค. 2026 ผู้ใช้สั่ง)
             stickyKeyId = '';
             stickyModel = '';
             if (onStatusUpdate) {
               onStatusUpdate(`การเชื่อมต่อสะดุดชั่วคราว — กำลังสลับคีย์/โมเดลเพื่อกู้คืนอัตโนมัติ (ครั้งที่ ${turnAttempt}/2)...`);
             }
-            await new Promise((r) => setTimeout(r, turnAttempt * 1000));
+            await new Promise((r) => setTimeout(r, failure.delayMs));
             if (this.isAborted) throw new Error('ABORTED_BY_USER');
           }
         }
@@ -1126,6 +1131,20 @@ export class AgentSessionViewModel {
           continue;
         }
 
+        const review = forceTextOnlyPlan || planFirstRequested ? { failed: [], unverified: false } : reviewCompletion(turnLogs);
+        if (review.failed.length > 0 && checkNudges < 2) {
+          checkNudges++;
+          this.messages.push({ role: 'assistant', content: response.text, isToolRequest: true, meta: response });
+          this.messages.push({
+            role: 'user',
+            content: `[CHECK_FAILED #${checkNudges}]: ผลล่าสุดของคำสั่งตรวจยังไม่ผ่าน: ${review.failed.join(', ')} ห้ามสรุปว่าเสร็จ ให้แก้แล้วรันใหม่ หรือถ้าแก้ไม่ได้ให้บอกผู้ใช้ตามจริงว่าติดอะไร`,
+            hiddenInChat: true
+          });
+          onStatusUpdate?.('การตรวจล่าสุดยังไม่ผ่าน — กำลังให้ AI แก้ต่อ');
+          onActivityEvent?.({ kind: 'continue', message: `ตรวจไม่ผ่าน: ${review.failed.join(', ')}` });
+          continue;
+        }
+
         let finalText = this.stripToolJsonFromDisplay(response.text) || String(response.text || '');
         if (!forceTextOnlyPlan && (!this.stripToolJsonFromDisplay(response.text) || /^[}\]\s,;]+$/.test(finalText)) && continuationNudges < MAX_CONTINUATION_NUDGES) {
           continuationNudges++;
@@ -1186,6 +1205,12 @@ export class AgentSessionViewModel {
           }
         }
 
+        // หมายเหตุจากหลักฐานจริง ไม่พึ่งคำบอกของโมเดล
+        if (review.failed.length > 0) {
+          finalText += `\n\n⚠️ การตรวจล่าสุดยังไม่ผ่าน: ${review.failed.join(', ')}`;
+        } else if (review.unverified) {
+          finalText += '\n\nℹ️ ยังไม่ได้รันการตรวจ (test/build) หลังแก้โค้ดครั้งล่าสุด';
+        }
         if (planFirstRequested) {
           this.pendingPlanDraft = finalText;
         }
@@ -1327,6 +1352,8 @@ export class AgentSessionViewModel {
             skippedDuplicate: true,
             stdout: `[ALREADY_COMPLETED] คำสั่ง "${normCmd}" รันสำเร็จไปแล้วใน Session นี้ ไม่ต้องรันซ้ำ`
           };
+        } else if (evaluateRepetition(toolCall, currentTurnLogs).blocked) {
+          toolResult = { error: evaluateRepetition(toolCall, currentTurnLogs).reason, blockedByToolGuard: true };
         } else if (duplicateCount >= 2) {
           toolResult = {
             error: 'LOOP_GUARD: คุณเรียกเครื่องมือเดิมด้วยพารามิเตอร์เดิมซ้ำหลายครั้งแล้ว กรุณาใช้ข้อมูลที่มีอยู่ดำเนินการขั้นถัดไปหรือสรุปผล'
@@ -1385,6 +1412,7 @@ export class AgentSessionViewModel {
           ok: !hasError,
           blockedByToolGuard: Boolean(toolResult?.blockedByToolGuard),
           blockedByPlanGate: Boolean(toolResult?.blockedByPlanGate),
+          rejected: !approved,
           diff: isFileEdit && !toolResult?.error ? toolResult : null,
           uiHealth: toolCall.tool === 'web_visit' ? toolResult?.uiHealth : undefined,
           elapsedMs: Date.now() - toolStartAt,
@@ -1445,6 +1473,8 @@ export class AgentSessionViewModel {
             toolContent += `\n[SELF_HEALING_HINT]: พอร์ต ${port} มี Dev Server เปิดใช้งานอยู่แล้ว! ห้ามรัน npm run dev ซ้ำ — ให้เรียก web_visit ไปที่ http://localhost:${port}/ เพื่อตรวจหน้าเว็บทันที หรือหากต้องรีสตาร์ทจริงค่อยตรวจ PID ด้วย netstat -ano | findstr :${port}`;
           } else if (/MODULE_NOT_FOUND|Cannot find module|not recognized|ENOENT/i.test(errBlob)) {
             toolContent += '\n[SELF_HEALING_HINT]: พบปัญหา MODULE_NOT_FOUND หรือไม่พบคำสั่ง/ไฟล์ — ห้ามเดาสุ่มรัน npm run dev / npx ซ้ำๆ เด็ดขาด!\nให้ทำตามลำดับนี้:\n1) ตรวจสอบโฟลเดอร์ node_modules และ PATH จริง (เช่น dir node_modules / where.exe) และอ่าน package.json\n2) หาก node_modules พังหรือไม่ครบ ให้ล้างด้วย PowerShell (Remove-Item -Recurse -Force node_modules) แล้วรัน npm install ใหม่ให้เสร็จ\n3) หากยังติด Error (เช่น native build/Node version) ให้เรียก web_search (source: "stackoverflow" หรือ "web") เพื่อค้นหาวิธีแก้จริงจากเน็ตก่อนลงมือทำ';
+          } else if (toolErrorHint(errBlob)) {
+            toolContent += `\n[SELF_HEALING_HINT]: ${toolErrorHint(errBlob)}`;
           } else {
             toolContent += '\n[SELF_HEALING_HINT]: เครื่องมือหรือคำสั่งด้านบนไม่สำเร็จ กรุณาวิเคราะห์สาเหตุ แก้ไขให้ถูกต้อง และดำเนินการต่อจนกว่าจะผ่าน';
           }
@@ -1510,7 +1540,9 @@ export class AgentSessionViewModel {
       const stepTools = this.toolLogs.slice(this.toolLogs.length - toolCalls.length);
       const stepHasOk = stepTools.some((l) => l.ok);
       const onlyGuarded = stepTools.length > 0 && stepTools.every((l) => l.blockedByToolGuard || l.blockedByPlanGate);
-      if (stepHasOk || onlyGuarded) {
+      // ถูกบล็อกติดกันเกิน 3 รอบ = โมเดลไม่เปลี่ยนวิธี ให้นับเป็นไม่คืบหน้า มิฉะนั้นวงจรไม่มีวันจบ
+      guardOnlyStreak = !stepHasOk && onlyGuarded ? guardOnlyStreak + 1 : 0;
+      if (stepHasOk || (onlyGuarded && guardOnlyStreak <= 3)) {
         if (stepHasOk) consecutiveStallSteps = 0;
       } else {
         consecutiveStallSteps++;
@@ -1540,7 +1572,7 @@ export class AgentSessionViewModel {
         this.messages.push({
           role: 'assistant',
           isInterruptionNotice: true,
-          content: `⚠️ การทำงานหยุดชะงักกลางคัน (รอบที่ ${stepsUsed}): ${evalDropReason}\n• ทำรายการ Tool สำเร็จไปแล้ว ${completedTools} รายการ — สามารถพิมพ์ "ทำต่อ" เพื่อสานต่อจากจุดล่าสุดได้ทันทีครับ`,
+          content: `⚠️ การทำงานหยุดชะงักกลางคัน (รอบที่ ${stepsUsed}): ${evalDropReason}\n• ทำรายการ Tool สำเร็จไปแล้ว ${completedTools} รายการ — สามารถพิมพ์ "ทำต่อ" เพื่อสานต่อจากจุดล่าสุดได้ทันทีครับ\n• คำแนะนำ: ${classifyModelError(msg).hint}`,
           meta: this.lastMeta || undefined
         });
       }
