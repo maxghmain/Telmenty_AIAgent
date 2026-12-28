@@ -145,7 +145,9 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     const bestBarMove = ((dir > 0 ? barHigh : barLow) - ord.entryPrice) * dir;
     ord.peakMove = Math.max(Number(ord.peakMove || 0), move, bestBarMove);
     const ordAtr = Math.max(Number(ord.atr || atr), 1e-6);
-    const beFloorDist = autoBreakEvenFloor(ord.peakMove, ordAtr);
+    // ใช้ Auto Break-Even เฉพาะกลยุทธ์ที่เทรดจริงมี (M5_BREAKOUT_TRAIL และ GLOBAL_*) เพื่อความตรงกัน 100% (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
+    const hasAutoBe = ord.planId === 'M5_BREAKOUT_TRAIL' || ord.planId.startsWith('GLOBAL_');
+    const beFloorDist = hasAutoBe ? autoBreakEvenFloor(ord.peakMove, ordAtr) : null;
     const hitAutoBe = beFloorDist !== null && move <= beFloorDist;
     const trailFloorDist = slTrailEnabled ? trailFloor(ord.peakMove, ordAtr) : null;
     const hitTrail = slTrailEnabled && trailFloorDist !== null && move <= trailFloorDist;
@@ -272,7 +274,11 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     if (Math.abs(lastBody) > Math.abs(prevBody) * 1.1 && Math.abs(lastBody) > atr * 0.4) {
       const side = lastBody > 0 ? 'BUY' : 'SELL';
       const dir = side === 'BUY' ? 1 : -1;
-      openShadow('M1_ENGULF_BOUNCE', side, price - dir * 1.5 * atr, price + dir * 2.0 * atr);
+      // กรองทิศทางตามเทรนด์ใหญ่ (Regime) ให้ไม้เงา M1_ENGULF_BOUNCE ตรงกับ M1_HTF_TREND_FILTER ของเทรดจริง (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
+      const htfBlocksEngulf = (regime.regime === 'TREND_DOWN' && side === 'BUY') || (regime.regime === 'TREND_UP' && side === 'SELL');
+      if (!htfBlocksEngulf) {
+        openShadow('M1_ENGULF_BOUNCE', side, price - dir * 1.5 * atr, price + dir * 2.0 * atr);
+      }
       openShadow('M5_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
 
       // 2c) เปิดเงาสูตรท้าชิง (Challenger) 1 ตัวแบบหมุนเวียนเพื่อค้นหา R:R ที่ดีที่สุดของตลาดช่วงนี้

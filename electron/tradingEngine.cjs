@@ -4968,8 +4968,24 @@ function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
 }
 
 class AutoTradingEngine {
-  /** ส่งคำสั่งเปิดไม้ของบอท พร้อมแจ้งโหมดสัญญาณกลางให้บัญชีผู้ใช้ส่งในจังหวะเดียวกัน (20 ธ.ค. 2026 ผู้ใช้สั่ง) */
+  /** ส่งคำสั่งเปิดไม้ของบอท พร้อมตรวจเพดานความเสี่ยงต่อไม้ (15% ของ Balance ขั้นต่ำ $1.50) และแจ้งโหมดสัญญาณกลาง (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-19] */
   async sendBotOrder(params) {
+    // เพดานความเสี่ยงต่อไม้ตาม Balance จริงของบัญชี MT5 (ป้องกันพอร์ตเล็ก $10 โดนลาก 35% ในไม้เดียว)
+    const bal = Number(this.ledger?.mt5Status?.balance || 0);
+    const isCent = (this.ledger?.mt5Status?.currency || this.ledger?.accountCurrency) === 'USC';
+    const slPx = Number(params?.sl || 0);
+    const refPx = Number(params?.price || this.ledger?.latestAnalyses?.[params?.symbol]?.currentPrice || 0);
+    if (bal > 0 && slPx > 0 && refPx > 0 && params?.symbol) {
+      const lot = Math.max(0.01, Number(params?.lot || 0.01));
+      const units = computePositionUnits(params.symbol, lot, isCent, refPx);
+      const estRisk = Math.abs(refPx - slPx) * units;
+      const maxRisk = Math.max(isCent ? 150 : 1.5, bal * 0.15);
+      if (estRisk > maxRisk) {
+        const msg = `ข้ามไม้ ${params.symbol} (${params.side}): ความเสี่ยง SL ประมาณ ${estRisk.toFixed(2)} เกินเพดาน 15% ของพอร์ต (${maxRisk.toFixed(2)})`;
+        this.pushActivity('RISK_CAP_SKIP', params.symbol, msg);
+        return { ok: false, code: 'RISK_CAP_EXCEEDED', error: msg };
+      }
+    }
     let settle = null;
     try {
       settle = this.onOrderIntent?.({ symbol: params.symbol, side: params.side, sl: params.sl, tp: params.tp }) || null;
@@ -5288,7 +5304,8 @@ class AutoTradingEngine {
     // คำนวณโบนัส/บทลงโทษจากประสบการณ์จริง (-20 ถึง +20 คะแนน) และ Auto-Quarantine พร้อม Cooldown 60 นาที
     const rawBonus = ((winRate - 50) * 0.35) + (netPnlUsd > 0 ? Math.min(8, netPnlUsd / 10) : Math.max(-8, netPnlUsd / 10)) - (consecutiveLosses * 4);
     const learnedBonus = Number(Math.max(-20, Math.min(20, rawBonus)).toFixed(1));
-    const quarantined = !isWin && trades >= 3 && (consecutiveLosses >= 3 || (winRate < 35 && netPnlUsd < 0));
+    // ซิงค์กฎ Quarantine แพ้ติดกัน 2 ไม้พัก 60 นาที ให้ตรงกันทั้ง Live, Shadow, Router และ Web (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-25, RULE-33]
+    const quarantined = !isWin && trades >= 2 && (consecutiveLosses >= 2 || (trades >= 3 && winRate < 35 && netPnlUsd < 0));
     const baseTimeMs = Number.isFinite(closedMs) ? closedMs : Date.now();
     const quarantinedUntil = quarantined ? (baseTimeMs + 60 * 60_000) : null;
 
@@ -8150,12 +8167,13 @@ class AutoTradingEngine {
         }
       }
 
-      // Software Profit-Protection Guard (v2.198.0 / v2.200.0): หากไม้เคยทำกำไร (mfePoints) พ้นระยะ Early BE แล้ว แต่ราคาสวิงลดลงกลับมาใกล้ทุนขณะที่ SL ยังอยู่ฝั่งขาดทุน → ปิดทันทีพร้อมเผื่อ Spread & Slippage Buffer (1.5x Spread) เพื่อป้องกันปิดติดลบ (15 ธ.ค. 2026 ผู้ใช้สั่ง)
+      // Software Profit-Protection Guard (v2.365.0): ต้องเคยบวกอย่างน้อย 50% ของระยะ SL (ไม่ปิดเร็วที่ +$0.11 ขณะ SL -$2.04) (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
       const guardTrailDist = Number(slSettings?.trailDistance || 0);
       const guardPipSize = Number(slSettings?.pipSize || Math.pow(10, -spec.decimals));
       const guardSpread = Math.max(0, Number(pos.spreadAtEntry || 0), Number(brokerCap?.spread || 0));
+      const guardSlDist = Math.abs(Number(pos.entryPrice || 0) - Number(pos.initialStopLoss || pos.stopLoss || 0));
       const guardFloor = Math.max(guardPipSize * 2, guardTrailDist * 0.08, guardSpread * 1.5);
-      const guardTrigger = Math.max(guardTrailDist * 0.25, guardPipSize * 2, guardFloor + guardPipSize * 2);
+      const guardTrigger = Math.max(guardTrailDist * 0.50, guardSlDist * 0.50, guardPipSize * 2, guardFloor + guardPipSize * 2);
       const curSlInLoss = pos.side === 'BUY'
         ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
         : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
@@ -11121,7 +11139,7 @@ class AutoTradingEngine {
     // ข้อจำกัด: ใช้สมองปัจจุบัน และไม่มีข้อมูลข่าว AI ย้อนหลัง ผลจึงเป็นค่าประมาณ
     const autoBrain = this.ledger.autoBrainEnabled !== false;
     const heldByMarket = {};
-    const M5_KEYS = ['fullBar', 'microSr', 'wickSweep', 'breakout'];
+    const M5_KEYS = ['fullBar', 'microSr', 'wickSweep', 'breakout', ...Object.keys(GLOBAL_STRATEGY_META)];
     const runMarket = async function* runMarket(mId, pass = 'all', countBars = true) {
       const held = heldByMarket[mId] || (heldByMarket[mId] = { m5: false, m1: false });
       let decidedKey = null;
@@ -11281,7 +11299,13 @@ class AutoTradingEngine {
         const usedLevels = [];
         const modeOf = (on) => M5_KEYS.find((k) => on[k]) || null;
         const fixedMode = autoBrain ? null : modeOf(btStrategies);
-        const PLAN_BY_MODE = { fullBar: FULL_BAR_PLAN_ID, microSr: MICRO_PLAN_ID, wickSweep: SWEEP_PLAN_ID, breakout: BREAKOUT_PLAN_ID };
+        const PLAN_BY_MODE = {
+          fullBar: FULL_BAR_PLAN_ID,
+          microSr: MICRO_PLAN_ID,
+          wickSweep: SWEEP_PLAN_ID,
+          breakout: BREAKOUT_PLAN_ID,
+          ...Object.fromEntries(Object.entries(GLOBAL_STRATEGY_META).map(([k, m]) => [k, m.planId]))
+        };
         const profitAt = (p) => (pos.side === 'BUY' ? p - pos.entryPrice - spread : pos.entryPrice - p - spread) * units;
         const close = (exitPrice, closeReason, idx, at) => {
           const pnlUsd = Number(profitAt(exitPrice).toFixed(2));
@@ -11360,6 +11384,39 @@ class AutoTradingEngine {
             continue;
           }
           const canEnter = () => mode === wanted && !held.m1;
+          // RULE-28: โหมดกลยุทธ์มาตรฐานโลก (Global Strategy Arena) ใน Backtest ใช้ evaluateGlobalStrategy + Auto-BE + Peak-Retrace เดียวกับเทรดจริง 100% (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
+          if (GLOBAL_STRATEGY_META[mode]) {
+            const gPlanId = GLOBAL_STRATEGY_META[mode].planId;
+            const m1Window = valid.slice(Math.max(0, idx - 80), idx + 1);
+            if (pos) {
+              const dir = pos.side === 'BUY' ? 1 : -1;
+              const bestPx = dir > 0 ? h : l;
+              const worstPx = dir > 0 ? l : h;
+              const bestMove = (bestPx - pos.entryPrice) * dir;
+              pos.peakMove = Math.max(Number(pos.peakMove || 0), bestMove);
+              const move = (c - pos.entryPrice) * dir;
+              const posAtr = Math.max(Number(pos.atr || levels.atr || 1e-6), 1e-6);
+              const beFloor = autoBreakEvenFloor(pos.peakMove, posAtr);
+              const beHit = beFloor !== null && move <= beFloor;
+              const peakOn = this.ledger.peakRetraceEnabled === true || this.ledger.autoBrainEnabled !== false;
+              const peakHit = !beHit && peakOn && isPeakExit(pos.peakMove, move, startMoveFor(mId, posAtr));
+              if ((worstPx - pos.sl) * dir <= 0) close(pos.sl, 'GLOBAL_SL_HIT', idx, at);
+              else if ((bestPx - pos.tp) * dir >= 0) close(pos.tp, 'GLOBAL_TP_HIT', idx, at);
+              else if (beHit) close(c, 'GLOBAL_AUTO_BE', idx, at);
+              else if (peakHit) close(c, 'GLOBAL_PEAK_RETRACE', idx, at);
+            }
+            if (!pos && canEnter() && m1Window.length >= 35) {
+              const sig = evaluateGlobalStrategy(gPlanId, { marketId: mId, candles: m1Window, livePrice: c, spread });
+              if (sig) {
+                pos = { mode, side: sig.side, entryPrice: c, sl: sig.sl, tp: sig.tp, initialStopLoss: sig.sl, peakMove: 0, atr: levels.atr, openBarIdx: idx, openedAt: at };
+              }
+            }
+            held.m5 = Boolean(pos);
+            yield ms;
+            doneBars += 1;
+            if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
+            continue;
+          }
           // โหมดกวาดไส้: เทรดจริงเข้าระหว่างแท่ง แต่ข้อมูล 1 นาทีไม่บอกลำดับราคาในแท่ง ถ้าจำลองเข้าระหว่างแท่งจะรู้อนาคต
           // จึงจำลองแบบช้ากว่าจริง: รอแท่งสัญญาณปิดแล้วเข้าที่ราคาเปิดแท่งถัดไป (ค่าประมาณ)
           if (mode === 'wickSweep') {
@@ -11686,8 +11743,9 @@ class AutoTradingEngine {
             const btTrailDist = Number(slSettings?.trailDistance || 0);
             const btPipSize = Number(slSettings?.pipSize || Math.pow(10, -(spec?.decimals || 2)));
             const btSpread = Math.max(0, Number(curCap.ask || 0) - Number(curCap.bid || 0));
+            const btGuardSlDist = Math.abs(Number(openPos.entryPrice || 0) - Number(openPos.initialStopLoss || openPos.stopLoss || 0));
             const btGuardFloor = Math.max(btPipSize * 2, btTrailDist * 0.08, btSpread * 1.5);
-            const btGuardTrigger = Math.max(btTrailDist * 0.25, btPipSize * 2, btGuardFloor + btPipSize * 2);
+            const btGuardTrigger = Math.max(btTrailDist * 0.50, btGuardSlDist * 0.50, btPipSize * 2, btGuardFloor + btPipSize * 2);
             const btCurSlInLoss = openPos.side === 'BUY'
               ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
               : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
