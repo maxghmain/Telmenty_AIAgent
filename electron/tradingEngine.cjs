@@ -4981,7 +4981,7 @@ class AutoTradingEngine {
     }
   }
 
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, askAiPlan, minScanIntervalMs = 0 }) {
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, fetchMarketIntel, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, askAiPlan, minScanIntervalMs = 0 }) {
     this.dataDir = dataDir;
     this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
@@ -5000,6 +5000,9 @@ class AutoTradingEngine {
     this.onAuthPausedFn = typeof onAuthPaused === 'function' ? onAuthPaused : null;
     this.lastAuthPauseNoticeAt = 0;
     this.fetchCloudBrain = typeof fetchCloudBrain === 'function' ? fetchCloudBrain : null;
+    this.fetchMarketIntel = typeof fetchMarketIntel === 'function' ? fetchMarketIntel : null;
+    this.marketIntelCache = null;
+    this.marketIntelInFlight = false;
     this.pushCloudBrainOutcome = typeof pushCloudBrainOutcome === 'function' ? pushCloudBrainOutcome : null;
     this.pushCloudTradeOrder = typeof pushCloudTradeOrder === 'function' ? pushCloudTradeOrder : null;
     this.fetchCloudTradeOrders = typeof fetchCloudTradeOrders === 'function' ? fetchCloudTradeOrders : null;
@@ -5358,6 +5361,7 @@ class AutoTradingEngine {
         scanIntervalMs: this.resolveEffectiveScanIntervalMs(),
         aiMemorySummary: this.getAiMemorySummary(),
         economicCalendar: evaluateEconomicCalendarLock(this.calendarCache?.events || []),
+      marketIntel: this.marketIntelCache?.intel || null,
         scanning: this.scanning,
         winRate
       };
@@ -5378,6 +5382,7 @@ class AutoTradingEngine {
       scanIntervalMs: this.resolveEffectiveScanIntervalMs(),
       aiMemorySummary: this.getAiMemorySummary(),
       economicCalendar: evaluateEconomicCalendarLock(this.calendarCache?.events || []),
+      marketIntel: this.marketIntelCache?.intel || null,
       scanning: this.scanning,
       winRate,
       unrealizedPnlUsd: Number(unrealizedPnlUsd.toFixed(2)),
@@ -5440,6 +5445,21 @@ class AutoTradingEngine {
           })
           .catch(() => {})
           .finally(() => { this.calendarInFlight = false; });
+      }
+    }
+    // ดึง AI Market Intelligence (Sentiment + Long/Short + Fear&Greed) แบบประหยัดทรัพยากร ทุก 5 นาที ใช้จังหวะอัพเดตข่าวเดิม (28 ธ.ค. 2026) [RULE-17]
+    if (this.fetchMarketIntel && (!this.marketIntelCache || (Date.now() - Number(this.marketIntelCache.at || 0)) >= 300_000)) {
+      if (!this.marketIntelInFlight) {
+        this.marketIntelInFlight = true;
+        this.fetchMarketIntel()
+          .then((res) => {
+            if (res?.ok && res.intel) {
+              this.marketIntelCache = { at: Date.now(), intel: res.intel };
+              this.onStateUpdate(this.getState());
+            }
+          })
+          .catch(() => {})
+          .finally(() => { this.marketIntelInFlight = false; });
       }
     }
   }
@@ -6480,21 +6500,35 @@ class AutoTradingEngine {
     return true;
   }
 
+  /** รวม Brain Buckets จากสมองจริง (this.aiMemory.buckets ที่ซิงค์จาก D1 agent_brain_buckets) + ผลเงาใน ledger (28 ธ.ค. 2026) [RULE-23, RULE-25] */
+  getMergedBrainBuckets() {
+    const memMap = this.aiMemory?.buckets && typeof this.aiMemory.buckets === 'object' ? Object.values(this.aiMemory.buckets) : [];
+    const ledgerList = Array.isArray(this.ledger?.brainBuckets)
+      ? this.ledger.brainBuckets
+      : (this.ledger?.brain?.buckets && typeof this.ledger.brain.buckets === 'object' ? Object.values(this.ledger.brain.buckets) : []);
+    if (!memMap.length) return ledgerList;
+    if (!ledgerList.length) return memMap;
+    return [...memMap, ...ledgerList];
+  }
+
   /**
    * กลยุทธ์ที่เปิดอยู่ของคู่นี้:
-   * - ค่าเริ่มต้น (Default = เปิด): โหมด autoBrainEnabled !== false บอทจะใช้สมอง (agent_brain_buckets) + สภาวะตลาด (Regime) + ช่วงเวลา ICT เลือกกลยุทธ์ที่ได้เปรียบที่สุดให้อัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+   * - ค่าเริ่มต้น (Default = เปิด): โหมด autoBrainEnabled !== false บอทจะใช้สมองจริง (aiMemory.buckets + agent_brain_buckets) + สภาวะตลาด (Regime) + ช่วงเวลา ICT + AI Market Intel เลือกกลยุทธ์ที่ได้เปรียบที่สุดให้อัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
    * - หากผู้ใช้กดปิด (autoBrainEnabled === false) ใช้ตามปุ่มที่ผู้ใช้ติ๊กเอง ไม่เปิดเลย = Hold
    */
   strategiesOn(marketId, candles = null, nowMs = Date.now()) {
-    const m5 = BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
+    const normM = String(marketId || '').toUpperCase();
+    const m5 = BREAKOUT_CONFIG.markets.includes(normM);
     if (this.ledger?.autoBrainEnabled !== false) {
       const bars = Array.isArray(candles) && candles.length > 0 ? candles : (this.historyCandles?.[marketId] || []);
+      const intelForMarket = this.marketIntelCache?.intel?.markets?.[normM] || null;
       const decision = selectAutoBrainStrategy({
         marketId,
         candles: bars,
-        brainBuckets: this.ledger?.brainBuckets || this.ledger?.brain?.buckets || [],
+        brainBuckets: this.getMergedBrainBuckets(),
         nowMs,
-        allowM5: m5
+        allowM5: m5,
+        marketIntel: intelForMarket
       });
       if (!this.ledger.autoBrainDecisions || typeof this.ledger.autoBrainDecisions !== 'object') {
         this.ledger.autoBrainDecisions = {};
@@ -9274,7 +9308,11 @@ class AutoTradingEngine {
             candles,
             livePrice: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
             spread: Number(brokerCap?.spread || 0),
-            nowMs: Date.now()
+            nowMs: Date.now(),
+            onSettled: ({ marketId: sMarket, planId: sPlan, sessionWindow: sWin, pnlUsd: sPnl, closedMs }) => {
+              // บันทึกผลเทรดเงาเข้าสมองถาวร (.telmenty/trading/ai-memory.json) และซิงค์ขึ้นตาราง D1 agent_brain_buckets ใต้ prefix SHADOW: (28 ธ.ค. 2026) [RULE-19, RULE-23, RULE-25]
+              this.recordAiMemoryOutcome({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });
+            }
           });
           this.ledger.shadowSummary = getShadowSummary(this.ledger);
         } catch {

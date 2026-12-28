@@ -4032,6 +4032,7 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
         if (res?.ok) syncEngineWithCloudAuth();
       },
       fetchCloudBrain: () => cloudClient.fetchBrain(),
+      fetchMarketIntel: () => cloudClient.fetchMarketIntel(),
       pushCloudBrainOutcome: (outcome) => cloudClient.recordBrainOutcome(outcome),
       pushCloudTradeOrder: (order) => cloudClient.recordTradeOrder({ ...order, appVersion: app.getVersion() }),
       fetchCloudTradeOrders: (opts) => cloudClient.listTradeOrders(opts),
@@ -4100,6 +4101,7 @@ function ensureHubTrader() {
       isAuthorizedFn: () => hubTraderService.isEnabled() && cloudClient.getPublicState().tradingUnlocked,
       // อ่าน Brain ส่วนกลางได้ แต่ไม่ส่งผลเทรดของ User ขึ้นไปปนกับประวัติของ Admin
       fetchCloudBrain: () => cloudClient.fetchBrain(),
+      fetchMarketIntel: () => cloudClient.fetchMarketIntel(),
       logError: logAppError
     }),
     getMt5Auth: (pid) => getDecryptedMt5Auth(pid),

@@ -689,6 +689,12 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     return apiFetch('/api/agent/hub/sync', { method: 'POST', body });
   }
 
+  /** ดึงข้อมูล AI Market Intelligence (Long/Short Ratio, Fear & Greed, Shock Risk) Cache 5 นาทีฝั่ง Server (28 ธ.ค. 2026) */
+  async function fetchMarketIntel() {
+    if (!state.token) return { ok: false };
+    return apiFetch('/api/agent/market-intel');
+  }
+
   /** Auto your trade: รายงานสถานะ Server EA และรับงาน (ส่ง fileId มา = ขอดาวน์โหลด EA) (19 ธ.ค. 2026 ผู้ใช้สั่ง) */
   async function syncEaTrader(body) {
     if (!state.token) return { ok: false, error: 'ยังไม่ได้ Login' };
@@ -787,6 +793,7 @@ const AUTH_REQUEST_TIMEOUT_MS = 15_000;
     syncMt5DailyPnl,
     reportClientLogs,
     syncHubTrader,
+    fetchMarketIntel,
     syncEaTrader,
     completeOrderManagerCommand,
     checkLatestRelease,

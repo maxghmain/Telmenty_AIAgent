@@ -32,11 +32,13 @@ function ensureShadowState(ledger) {
       losses: 0,
       netPnlUsd: 0,
       promotedChallengers: [],
+      byMarket: {},
       lastUpdatedAt: 0
     };
   }
   if (!Array.isArray(ledger.shadowLab.openOrders)) ledger.shadowLab.openOrders = [];
   if (!Array.isArray(ledger.shadowLab.promotedChallengers)) ledger.shadowLab.promotedChallengers = [];
+  if (!ledger.shadowLab.byMarket || typeof ledger.shadowLab.byMarket !== 'object') ledger.shadowLab.byMarket = {};
   return ledger.shadowLab;
 }
 
@@ -90,15 +92,19 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd }
 
 /**
  * 1 รอบการทำงานของ Shadow Lab สำหรับ 1 คู่เงิน:
- *   - ปิดไม้เงาที่ชน SL/TP แล้วบันทึกเข้าสมอง
- *   - เปิดไม้เงาใหม่สำหรับกลยุทธ์หลักและสูตรท้าชิง (Challenger) เมื่อมีสัญญาณ
+ *   - ปิดไม้เงาที่ชน SL/TP แล้วบันทึกเข้าสมอง + ส่ง callback onSettled เพื่อซิงค์ขึ้น D1 agent_brain_buckets
+ *   - เปิดไม้เงาใหม่ครบทั้ง 5 กลยุทธ์หลัก (M1_MICRO_SR, M1_ENGULF_BOUNCE, M1_FULL_BAR, M1_WICK_SWEEP, M5_BREAKOUT_TRAIL) + สูตรท้าชิง (Challenger)
  */
-function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, nowMs = Date.now() } = {}) {
+function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, nowMs = Date.now(), onSettled = null } = {}) {
   const mId = String(marketId || '').toUpperCase();
   const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
   if (!mId || !(price > 0) || candles.length < 30) return ensureShadowState(ledger);
 
   const state = ensureShadowState(ledger);
+  if (!state.byMarket[mId]) {
+    state.byMarket[mId] = { settled: 0, wins: 0, losses: 0, netPnlUsd: 0, byPlan: {} };
+  }
+  const mStat = state.byMarket[mId];
   const sessionWindow = getIctSessionWindow(nowMs);
   const regime = detectMarketRegime(candles);
   const atr = Number(regime.atr || 0);
@@ -122,15 +128,44 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       // แปลงเป็น USD จำลองที่ 0.01 lot แบบ normalize ตาม ATR เพื่อวัด Expectancy อย่างยุติธรรม
       const pnlUsd = Number(((rawPoints / Math.max(ord.atr, 1e-6)) * 2.5).toFixed(2));
       state.totalSettled += 1;
-      if (pnlUsd >= 0) state.wins += 1;
-      else state.losses += 1;
+      mStat.settled += 1;
+      if (pnlUsd >= 0) {
+        state.wins += 1;
+        mStat.wins += 1;
+      } else {
+        state.losses += 1;
+        mStat.losses += 1;
+      }
       state.netPnlUsd = Number((state.netPnlUsd + pnlUsd).toFixed(2));
+      mStat.netPnlUsd = Number((mStat.netPnlUsd + pnlUsd).toFixed(2));
+      if (!mStat.byPlan[ord.planId]) mStat.byPlan[ord.planId] = { trades: 0, wins: 0, losses: 0, netPnlUsd: 0 };
+      const pStat = mStat.byPlan[ord.planId];
+      pStat.trades += 1;
+      if (pnlUsd >= 0) pStat.wins += 1;
+      else pStat.losses += 1;
+      pStat.netPnlUsd = Number((pStat.netPnlUsd + pnlUsd).toFixed(2));
+
+      const shadowPlanKey = ord.planId.startsWith('SHADOW:') ? ord.planId : `SHADOW:${ord.planId}`;
       const updatedBucket = recordShadowToBrain(ledger, {
         marketId: mId,
-        planId: ord.planId,
+        planId: shadowPlanKey,
         sessionWindow: ord.sessionWindow || sessionWindow,
         pnlUsd
       });
+      if (typeof onSettled === 'function') {
+        try {
+          onSettled({
+            marketId: mId,
+            planId: shadowPlanKey,
+            rawPlanId: ord.planId,
+            sessionWindow: ord.sessionWindow || sessionWindow,
+            pnlUsd,
+            closedMs: nowMs
+          });
+        } catch {
+          // ไม่ให้ callback ขัดขวางรอบจำลองเงา
+        }
+      }
       // เลื่อนขั้นสูตรท้าชิง (Challenger Promotion) เมื่อทำผลงานชนะครบเกณฑ์
       if (
         ord.planId.startsWith('CHALLENGER_') &&
@@ -150,7 +185,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   // 2) เปิดไม้เงาใหม่ (จำกัด 1 ไม้เงาต่อคู่เงินต่อกลยุทธ์)
   const hasOpen = (planId) => state.openOrders.some((o) => o.marketId === mId && o.planId === planId);
   const openShadow = (planId, side, sl, tp) => {
-    if (hasOpen(planId) || state.openOrders.length >= 36) return;
+    if (hasOpen(planId) || state.openOrders.length >= 48) return;
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,
@@ -180,6 +215,10 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   if (last && prev) {
     const lastBody = Number(last.close) - Number(last.open);
     const prevBody = Number(prev.close) - Number(prev.open);
+    const lastRange = Math.max(1e-6, Number(last.high) - Number(last.low));
+    const upperWick = Number(last.high) - Math.max(Number(last.open), Number(last.close));
+    const lowerWick = Math.min(Number(last.open), Number(last.close)) - Number(last.low);
+
     if (Math.abs(lastBody) > Math.abs(prevBody) * 1.1 && Math.abs(lastBody) > atr * 0.4) {
       const side = lastBody > 0 ? 'BUY' : 'SELL';
       const dir = side === 'BUY' ? 1 : -1;
@@ -190,6 +229,25 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       const variant = CHALLENGER_VARIANTS[state.totalSettled % CHALLENGER_VARIANTS.length];
       openShadow(variant.id, side, price - dir * variant.slAtr * atr, price + dir * variant.tpAtr * atr);
     }
+
+    // 2d) เงาของ M1_WICK_SWEEP: ไส้ยาวกวาดสภาพคล่อง >= 55% ของแท่ง
+    if (lowerWick / lastRange >= 0.55 && lowerWick > atr * 0.35) {
+      openShadow('M1_WICK_SWEEP', 'BUY', Number(last.low) - atr * 0.3, price + atr * 1.6);
+    } else if (upperWick / lastRange >= 0.55 && upperWick > atr * 0.35) {
+      openShadow('M1_WICK_SWEEP', 'SELL', Number(last.high) + atr * 0.3, price - atr * 1.6);
+    }
+
+    // 2e) เงาของ M5_BREAKOUT_TRAIL: ทะลุกรอบ High/Low ของ 5 แท่งล่าสุด
+    const prev5 = candles.slice(-6, -1);
+    if (prev5.length === 5) {
+      const hi5 = Math.max(...prev5.map((c) => Number(c.high || 0)));
+      const lo5 = Math.min(...prev5.map((c) => Number(c.low || 0)));
+      if (price > hi5) {
+        openShadow('M5_BREAKOUT_TRAIL', 'BUY', lo5 - atr * 0.25, price + atr * 2.2);
+      } else if (price < lo5) {
+        openShadow('M5_BREAKOUT_TRAIL', 'SELL', hi5 + atr * 0.25, price - atr * 2.2);
+      }
+    }
   }
 
   state.lastUpdatedAt = nowMs;
@@ -198,6 +256,28 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
 
 function getShadowSummary(ledger) {
   const s = ensureShadowState(ledger);
+  const perMarket = {};
+  for (const [mId, st] of Object.entries(s.byMarket || {})) {
+    const openForMarket = s.openOrders.filter((o) => o.marketId === mId);
+    const settled = Number(st.settled || 0);
+    const wins = Number(st.wins || 0);
+    perMarket[mId] = {
+      openOrders: openForMarket.map((o) => ({ planId: o.planId, side: o.side, entryPrice: o.entryPrice, sl: o.sl, tp: o.tp, openedAt: o.openedAt })),
+      settled,
+      wins,
+      losses: Number(st.losses || 0),
+      winRate: settled > 0 ? Number(((wins / settled) * 100).toFixed(1)) : 0,
+      netPnlUsd: Number(st.netPnlUsd || 0),
+      byPlan: Object.entries(st.byPlan || {}).map(([planId, p]) => ({
+        planId,
+        trades: Number(p.trades || 0),
+        wins: Number(p.wins || 0),
+        losses: Number(p.losses || 0),
+        winRate: Number(p.trades || 0) > 0 ? Number(((Number(p.wins || 0) / Number(p.trades || 1)) * 100).toFixed(1)) : 0,
+        netPnlUsd: Number(p.netPnlUsd || 0)
+      }))
+    };
+  }
   return {
     activeShadowOrders: s.openOrders.length,
     totalSettled: s.totalSettled,
@@ -206,6 +286,7 @@ function getShadowSummary(ledger) {
     winRate: s.totalSettled > 0 ? Number(((s.wins / s.totalSettled) * 100).toFixed(1)) : 0,
     netPnlUsd: s.netPnlUsd,
     promotedChallengers: s.promotedChallengers.slice(-10),
+    perMarket,
     lastUpdatedAt: s.lastUpdatedAt
   };
 }

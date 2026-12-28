@@ -2686,6 +2686,19 @@ function renderTradingMonitor(state) {
       newsBanner.style.borderColor = '';
       newsBanner.innerHTML = `<div class="muted" style="font-size:11px;" title="ดึงจากปฏิทินข่าวเศรษฐกิจรายสัปดาห์ (ForexFactory) ทุก 30 นาที">🟢 <strong>ข่าวเศรษฐกิจวันนี้:</strong> ไม่มีข่าวแรง (High/Medium) ที่มีผลต่อทองคำและคู่เงินหลัก</div>`;
     }
+    // ฝังผลวิเคราะห์ AI Market Intel (Fear & Greed + Long/Short Ratio) ลงในแถบข่าวเดิมเพื่อประหยัดทรัพยากร (28 ธ.ค. 2026) [RULE-14, RULE-17]
+    const intel = state.marketIntel;
+    if (intel && intel.markets) {
+      const btcI = intel.markets.BTCUSD;
+      const xauI = intel.markets.XAUUSD;
+      const fgTxt = intel.fearGreed?.value !== null && intel.fearGreed?.value !== undefined ? `F&G ${intel.fearGreed.value}` : '';
+      const btcTxt = btcI && btcI.longRatio !== null ? `BTC Buy ${btcI.longRatio}% / Sell ${btcI.shortRatio}% (Shock ${btcI.shockRisk})` : '';
+      const xauTxt = xauI ? `XAU ${xauI.marketBias} (Shock ${xauI.shockRisk})` : '';
+      const summaryLine = [fgTxt, btcTxt, xauTxt].filter(Boolean).join(' • ');
+      if (summaryLine) {
+        newsBanner.insertAdjacentHTML('beforeend', `<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(148,163,184,0.18);font-size:10.5px;color:#7dd3fc;">🤖 <strong>AI Market Intel:</strong> ${escapeHtml(summaryLine)}</div>`);
+      }
+    }
   }
   const allMarkets = ['XAUUSD', 'USDJPY', 'EURUSD', 'GBPUSD', 'BTCUSD', 'AUDUSD', 'ETHUSD', 'SOLUSD'];
   const enabledList = Array.isArray(state.enabledMarkets) ? state.enabledMarkets : allMarkets;
@@ -2829,15 +2842,19 @@ function renderTradingMonitor(state) {
       const sh = state.shadowSummary || null;
       const cardsHtml = enabledPairs.map((mId) => {
         const dec = state.latestAnalyses?.[mId]?.autoBrain || state.autoBrainDecisions?.[mId] || null;
+        const mSh = sh?.perMarket?.[mId] || null;
         const isHold = !dec || dec.shadowLearning === true;
         const badge = dec ? dec.activeLabel : '🛡️ รอสแกน / เก็บเงา';
         const reason = dec ? dec.reasonTh : 'กำลังวิเคราะห์กราฟและเทรดเงาเก็บสถิติ...';
+        const candRows = Array.isArray(dec?.candidates) && dec.candidates.length > 0
+          ? `<details style="margin-top:4px;font-size:10px;color:#94a3b8;"><summary style="cursor:pointer;color:#93c5fd;">📊 ดูคะแนนแต่ละกลยุทธ์ (${dec.candidates.length})${mSh ? ` • เงา ${mSh.settled} ไม้ (WR ${mSh.winRate}%)` : ''}</summary><div style="margin-top:3px;display:flex;flex-direction:column;gap:2px;">${dec.candidates.map((c) => `<div style="display:flex;justify-content:space-between;gap:6px;${c.blocked ? 'opacity:0.5;' : ''}"><span>${escapeHtml(c.labelTh)}</span><span>${c.blocked ? 'BLOCK' : `${c.score} pts`} · ${escapeHtml(c.note || '-')}</span></div>`).join('')}</div></details>`
+          : '';
         return `<div style="padding:5px 8px;border-radius:8px;border:1px solid ${isHold ? 'rgba(245,158,11,0.35)' : 'rgba(16,185,129,0.45)'};background:${isHold ? 'rgba(245,158,11,0.08)' : 'rgba(16,185,129,0.12)'};font-size:11px;line-height:1.35;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;color:#fff;">
             <span>${escapeHtml(mId)}</span>
             <span style="color:${isHold ? '#fde68a' : '#6ee7b7'};font-weight:600;">${escapeHtml(badge)}</span>
           </div>
-          <div style="color:#cbd5e1;font-size:10.5px;margin-top:2px;">${escapeHtml(reason)}</div>
+          <div style="color:#cbd5e1;font-size:10.5px;margin-top:2px;">${escapeHtml(reason)}</div>${candRows}
         </div>`;
       }).join('');
       const shadowBar = sh

@@ -91,33 +91,53 @@ function detectMarketRegime(candles = []) {
   return { regime: 'SIDEWAY', atr, slopeRatio: emaDiffAtr, labelTh: 'กรอบแคบ (Sideway)' };
 }
 
-/** หา Bucket ของแผนจาก agent_brain_buckets (รองรับทั้ง Array และ Object Map) */
+/** หา Bucket ของแผนจาก agent_brain_buckets (รองรับทั้ง Array และ Object Map รวมถึง fallback SHADOW: เมื่อสถิติจริงยังน้อย) */
 function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
   const m = String(marketId || '').toUpperCase();
   const p = String(planId || '').toUpperCase();
+  const shadowP = `SHADOW:${p}`;
   const s = String(sessionWindow || '');
   const list = Array.isArray(brainBuckets)
     ? brainBuckets
     : (brainBuckets && typeof brainBuckets === 'object' ? Object.values(brainBuckets) : []);
 
-  return (
+  const matchPlan = (targetPlan) =>
     list.find((b) => String(b?.marketId || b?.market_id || '').toUpperCase() === m &&
-      String(b?.planId || b?.plan_id || '').toUpperCase() === p &&
+      String(b?.planId || b?.plan_id || '').toUpperCase() === targetPlan &&
       String(b?.sessionWindow || b?.session_window || '') === s) ||
     list.find((b) => String(b?.marketId || b?.market_id || '').toUpperCase() === m &&
-      String(b?.planId || b?.plan_id || '').toUpperCase() === p) ||
-    null
-  );
+      String(b?.planId || b?.plan_id || '').toUpperCase() === targetPlan) ||
+    null;
+
+  const liveBucket = matchPlan(p);
+  if (liveBucket && Number(liveBucket.trades || 0) >= 3) return liveBucket;
+  const shadowBucket = matchPlan(shadowP);
+  if (!liveBucket) return shadowBucket;
+  if (!shadowBucket) return liveBucket;
+  // ผสานสถิติจริงกับสถิติเงาเมื่อสถิติจริงยังมีไม้น้อยกว่า 3 ไม้ (ให้น้ำหนักเงา 50%)
+  const tLive = Number(liveBucket.trades || 0);
+  const tShad = Number(shadowBucket.trades || 0);
+  const wins = Number(liveBucket.wins || 0) + Number(shadowBucket.wins || 0) * 0.5;
+  const trades = tLive + tShad * 0.5;
+  return {
+    ...liveBucket,
+    trades: Math.round(tLive + tShad),
+    winRate: trades > 0 ? Number(((wins / trades) * 100).toFixed(1)) : 50,
+    netPnlUsd: Number((Number(liveBucket.netPnlUsd ?? liveBucket.net_pnl_usd ?? 0) + Number(shadowBucket.netPnlUsd ?? shadowBucket.net_pnl_usd ?? 0) * 0.5).toFixed(2))
+  };
 }
 
 /**
  * เลือกกลยุทธ์ที่ได้เปรียบที่สุดอัตโนมัติ (ใช้ร่วมกันทั้ง Live Trading และ Backtest [RULE-28])
+ * รองรับ marketIntel (AI Market Intelligence Gate) สำหรับ Shock Veto และ Sentiment Boost
  */
-function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], nowMs = Date.now(), allowM5 = true } = {}) {
+function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], nowMs = Date.now(), allowM5 = true, marketIntel = null } = {}) {
   const normMarket = String(marketId || '').toUpperCase();
   const sessionWindow = getIctSessionWindow(nowMs);
   const regimeInfo = detectMarketRegime(candles);
   const sundayRisk = normMarket === 'BTCUSD' && isSundaySweepWindow(nowMs);
+  const shockRisk = Number(marketIntel?.shockRisk || 0);
+  const intelBias = String(marketIntel?.marketBias || 'NEUTRAL').toUpperCase();
 
   const candidates = allowM5
     ? ['m1Engulf', 'microSr', 'wickSweep', 'breakout', 'fullBar']
@@ -175,10 +195,16 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
       else if (netPnl < 0) score -= Math.min(45, 12 + Math.abs(netPnl) / 10);
     }
 
+    // 5) AI Market Intelligence Boost: หาก Sentiment/ข่าวหนุนเทรนด์ชัดเจน ให้คะแนนเพิ่มกับกลยุทธ์ตามน้ำ
+    if (intelBias === 'BULLISH' || intelBias === 'BEARISH') {
+      if (key === 'fullBar' || key === 'breakout') score += 6;
+      if (key === 'microSr' && shockRisk >= 55) score -= 12;
+    }
+
     scored.push({
       key,
       meta,
-      score,
+      score: Number(score.toFixed(1)),
       blocked: false,
       trades,
       winRate,
@@ -190,11 +216,14 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
   scored.sort((a, b) => b.score - a.score);
   const best = scored.find((s) => !s.blocked) || scored[0];
 
-  // เกณฑ์ No-Edge = Hold: ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 5, WR >= 55%, Net PnL > 0) จึงอนุญาตให้เทรดเงินจริง
-  // หากยังไม่ผ่านเกณฑ์ ให้พักเงินจริง (HOLD) และปล่อยให้ Shadow Lab เทรดเงาเก็บคะแนนไปก่อน (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+  // เกณฑ์ No-Edge = Hold และ AI Shock Veto Gate:
+  // 1) หาก AI Market Intel เตือนความเสี่ยงข่าวแรง/ผันผวนสุดโต่ง (shockRisk >= 80) -> สั่งพักเงินจริงชั่วคราวทันที
+  // 2) ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 5, WR >= 55%, Net PnL > 0) จึงอนุญาตให้เทรดเงินจริง (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+  const shockVeto = shockRisk >= 80;
   const minTrades = 5;
   const minWinRate = 55;
   const hasProvenEdge = Boolean(
+    !shockVeto &&
     best &&
     !best.blocked &&
     Number(best.trades || 0) >= minTrades &&
@@ -216,10 +245,14 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
 
   const activeKey = hasProvenEdge ? best.key : 'HOLD';
   const activePlanId = hasProvenEdge ? best.meta.planId : 'HOLD';
-  const activeLabel = hasProvenEdge ? best.meta.labelTh : '🛡️ พักเงินจริง (Shadow Learning)';
-  const reasonTh = hasProvenEdge
-    ? `สมองเลือก ${activeLabel} • ตลาด: ${regimeInfo.labelTh} • ช่วง ${sessionWindow} • ${best.note}`
-    : `🛡️ พักเงินจริง (${normMarket}) — ยังไม่มีกลยุทธ์ที่ชนะเยอะช่วง ${sessionWindow} (ต้อง ≥${minTrades} ไม้, WR ≥${minWinRate}%, กำไร > $0) • กำลังเทรดเงาเก็บสถิติ`;
+  const activeLabel = shockVeto
+    ? '🚨 พักเงินจริง (AI ข่าวแรง/ผันผวนสูง)'
+    : (hasProvenEdge ? best.meta.labelTh : '🛡️ พักเงินจริง (Shadow Learning)');
+  const reasonTh = shockVeto
+    ? `🚨 AI Market Gate ระงับชั่วคราว (${normMarket}) — ความเสี่ยงข่าวแรง ${shockRisk}/100 • ${marketIntel?.summaryTh || 'รอตลาดนิ่ง'}`
+    : (hasProvenEdge
+      ? `สมองเลือก ${activeLabel} • ตลาด: ${regimeInfo.labelTh} • ช่วง ${sessionWindow} • ${best.note}`
+      : `🛡️ พักเงินจริง (${normMarket}) — ยังไม่มีกลยุทธ์ที่ชนะเยอะช่วง ${sessionWindow} (ต้อง ≥${minTrades} ไม้, WR ≥${minWinRate}%, กำไร > $0) • กำลังเทรดเงาเก็บสถิติ`);
 
   return {
     marketId: normMarket,
@@ -227,18 +260,34 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     activePlanId,
     activeLabel,
     hasProvenEdge,
+    shockVeto,
     shadowLearning: !hasProvenEdge,
     regime: regimeInfo.regime,
     regimeLabelTh: regimeInfo.labelTh,
     atr: regimeInfo.atr,
     sessionWindow,
+    marketBias: intelBias,
+    shockRisk,
     reasonTh,
+    candidates: scored.map((c) => ({
+      key: c.key,
+      planId: c.meta.planId,
+      labelTh: c.meta.labelTh,
+      score: Number(c.score || 0),
+      blocked: Boolean(c.blocked),
+      trades: Number(c.trades || 0),
+      winRate: Number(c.winRate || 0),
+      netPnl: Number(c.netPnl || 0),
+      note: c.note || ''
+    })),
     thoughtLines: [
       `🧠 Auto Brain (${sessionWindow})`,
       `📊 สภาวะตลาด: ${regimeInfo.labelTh}`,
-      hasProvenEdge
-        ? `🎯 กลยุทธ์ที่เลือก: ${activeLabel} (${best?.note || '-'})`
-        : `🛡️ โหมดเก็บข้อมูลเงา: งดเทรดเงินจริงจนกว่าจะมีกลยุทธ์ชนะ ≥${minWinRate}% และกำไรเป็นบวก`
+      shockVeto
+        ? `🚨 AI Gate: พักชั่วคราว (Shock Risk ${shockRisk}/100)`
+        : (hasProvenEdge
+          ? `🎯 กลยุทธ์ที่เลือก: ${activeLabel} (${best?.note || '-'})`
+          : `🛡️ โหมดเก็บข้อมูลเงา: งดเทรดเงินจริงจนกว่าจะมีกลยุทธ์ชนะ ≥${minWinRate}% และกำไรเป็นบวก`)
     ],
     strategiesMap
   };
