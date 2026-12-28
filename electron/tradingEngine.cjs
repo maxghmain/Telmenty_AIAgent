@@ -6966,20 +6966,31 @@ class AutoTradingEngine {
       const closePrice = Number(live?.priceCurrent) > 0 ? Number(live.priceCurrent) : price;
       const move = (closePrice - Number(pos.entryPrice)) * dir;
       pos.peakMove = Math.max(Number(pos.peakMove || 0), move);
-      // ตรวจปุ่มกันทุน + เลื่อน SL (slTrail) และย่อจากยอดปิด (peakRetrace) (26 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-28]
+      // บันทึก MFE / MAE ทุกสแกนเพื่อวิเคราะห์ระยะที่ราคาไปถึงเทียบกับ TP/SL ในตาราง agent_trade_orders (28 ธ.ค. 2026 รอบที่ 4) [RULE-17, RULE-25]
+      pos.mfePoints = Math.max(Number(pos.mfePoints || 0), Math.max(0, move));
+      pos.maePoints = Math.max(Number(pos.maePoints || 0), Math.max(0, -move));
+      // ตรวจปุ่มกันทุน + เลื่อน SL (slTrail) และย่อจากยอดปิด (peakRetrace) — เมื่อเปิด Auto Brain ให้ระบบตัดสินใจปิดยอดกำไรอัตโนมัติ (28 ธ.ค. 2026 รอบที่ 4) [RULE-17, RULE-28]
       const trailOn = this.ledger.slTrailEnabled === true;
+      const peakOn = this.ledger.peakRetraceEnabled === true || this.ledger.autoBrainEnabled !== false;
       const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
       const trailExit = trailOn && floor !== null && move <= floor;
-      const retraceExit = !trailExit && this.ledger.peakRetraceEnabled === true && isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
+      const retraceExit = !trailExit && peakOn && isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
       if (trailExit || retraceExit) {
         const exitReason = trailExit ? 'MICRO_SL_TRAIL' : 'MICRO_PEAK_RETRACE';
         let ok = true;
+        let exactPnlUsd = null;
+        let actualClosePrice = closePrice;
         if (isMt5 && pos.mt5Ticket) {
           const res = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
           ok = Boolean(res?.ok);
+          if (ok) {
+            const deal = await getMt5ClosedDealInfo(pos.mt5Ticket, mt5Auth || {}).catch(() => null);
+            if (deal?.ok && Number.isFinite(Number(deal.netProfit))) exactPnlUsd = Number(deal.netProfit);
+            if (deal?.ok && Number(deal.closePrice) > 0) actualClosePrice = Number(deal.closePrice);
+          }
         }
         if (ok) {
-          this.closePositionRecord(pos, closePrice, exitReason);
+          this.closePositionRecord(pos, actualClosePrice, exitReason, exactPnlUsd !== null ? { exactPnlUsd } : {});
           closedNow = true;
           continue;
         }
@@ -9355,6 +9366,8 @@ class AutoTradingEngine {
             livePrice: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
             spread: Number(brokerCap?.spread || 0),
             nowMs: Date.now(),
+            peakRetraceEnabled: this.ledger?.peakRetraceEnabled === true || this.ledger?.autoBrainEnabled !== false,
+            slTrailEnabled: this.ledger?.slTrailEnabled === true,
             onSettled: ({ marketId: sMarket, planId: sPlan, sessionWindow: sWin, pnlUsd: sPnl, closedMs }) => {
               // บันทึกผลเทรดเงาเข้าสมองถาวร (.telmenty/trading/ai-memory.json) และซิงค์ขึ้นตาราง D1 agent_brain_buckets ใต้ prefix SHADOW: (28 ธ.ค. 2026) [RULE-19, RULE-23, RULE-25]
               this.recordTradeExperience({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });
@@ -11204,9 +11217,10 @@ class AutoTradingEngine {
                 const move = (to - pos.entryPrice) * dir;
                 pos.peakMove = Math.max(Number(pos.peakMove || 0), move);
                 const trailOn = this.ledger.slTrailEnabled === true;
+                const peakOn = this.ledger.peakRetraceEnabled === true || this.ledger.autoBrainEnabled !== false;
                 const floor = trailOn && micro ? trailFloor(pos.peakMove, micro.atr) : null;
                 if (trailOn && floor !== null && move <= floor) { close(to, 'MICRO_SL_TRAIL', idx, at); closedInBar = true; return; }
-                if (!trailOn && micro && this.ledger.peakRetraceEnabled === true && isPeakExit(pos.peakMove, move, startMoveFor(mId, micro.atr))) { close(to, 'MICRO_PEAK_RETRACE', idx, at); closedInBar = true; return; }
+                if (!trailOn && micro && peakOn && isPeakExit(pos.peakMove, move, startMoveFor(mId, micro.atr))) { close(to, 'MICRO_PEAK_RETRACE', idx, at); closedInBar = true; return; }
                 if ((to - pos.sl) * dir <= 0) { close(dir > 0 ? Math.min(from, pos.sl) : Math.max(from, pos.sl), 'MICRO_SL', idx, at); closedInBar = true; }
                 else if ((to - pos.tp) * dir >= 0) { close(pos.tp, 'MICRO_TP', idx, at); closedInBar = true; }
               };

@@ -16,7 +16,8 @@ const MICRO_CONFIG = {
   stopAtr: 3, // SL เลยแนวที่เข้าไป (จำลอง 7 วัน: แคบ 1 แท่งชนะแค่ 21-25% กว้าง 3 แท่งชนะ 43-49%)
   minTargetAtr: 0, // เป้าคือแนวเล็กถัดไปที่ใกล้สุด ไม่บังคับระยะ (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
   spreadTimes: 2, // เป้าต้องยาวกว่า spread กี่เท่า ไม่อย่างนั้นชนะก็ไม่เหลือกำไร
-  fallbackTargetAtr: 1.5 // ไม่มีแนวฝั่งตรงข้ามให้ใช้ระยะนี้
+  fallbackTargetAtr: 1.5, // ไม่มีแนวฝั่งตรงข้ามให้ใช้ระยะนี้
+  maxTargetAtr: 2.0 // เพดาน TP สูงสุดที่ราคาไปถึงได้จริง ไม่วางไกลเกินความผันผวน M1 (28 ธ.ค. 2026 รอบที่ 4) [RULE-17, RULE-28]
 };
 
 /** แนวที่ยังไม่ถูกปิดทะลุ จากแท่ง M1 ที่ปิดแล้ว */
@@ -58,17 +59,20 @@ function microSignal(levels, from, to, config = MICRO_CONFIG) {
   return null;
 }
 
-/** SL เลยแนวที่ชน และ TP ก่อนถึงแนวฝั่งตรงข้ามที่ใกล้ที่สุดซึ่งคุ้มค่า spread */
+/** SL เลยแนวที่ชน และ TP ก่อนถึงแนวฝั่งตรงข้ามที่ใกล้ที่สุดซึ่งคุ้มค่า spread พร้อมจำกัดเพดานไม่ให้ไกลเกินไปถึงจริง (28 ธ.ค. 2026 รอบที่ 4) */
 function microPlan(levels, hit, spread = 0, config = MICRO_CONFIG) {
   const dir = hit.side === 'BUY' ? 1 : -1;
   const { atr } = levels;
   const minMove = Math.max(config.minTargetAtr * atr, config.spreadTimes * spread);
+  const maxMove = Math.max(minMove, Number(config.maxTargetAtr || 2.0) * atr);
   const opposite = (dir > 0 ? levels.resistances : [...levels.supports].reverse())
     .map((level) => level - dir * config.nearAtr * atr)
     .find((target) => (target - hit.entry) * dir >= minMove);
+  const rawTp = opposite ?? hit.entry + dir * Math.max(config.fallbackTargetAtr * atr, minMove);
+  const clampedDist = Math.min(Math.max((rawTp - hit.entry) * dir, minMove), maxMove);
   return {
     sl: hit.level - dir * config.stopAtr * atr,
-    tp: opposite ?? hit.entry + dir * Math.max(config.fallbackTargetAtr * atr, minMove)
+    tp: hit.entry + dir * clampedDist
   };
 }
 
