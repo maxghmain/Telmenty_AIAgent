@@ -190,6 +190,18 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
   scored.sort((a, b) => b.score - a.score);
   const best = scored.find((s) => !s.blocked) || scored[0];
 
+  // เกณฑ์ No-Edge = Hold: ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 5, WR >= 55%, Net PnL > 0) จึงอนุญาตให้เทรดเงินจริง
+  // หากยังไม่ผ่านเกณฑ์ ให้พักเงินจริง (HOLD) และปล่อยให้ Shadow Lab เทรดเงาเก็บคะแนนไปก่อน (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+  const minTrades = 5;
+  const minWinRate = 55;
+  const hasProvenEdge = Boolean(
+    best &&
+    !best.blocked &&
+    Number(best.trades || 0) >= minTrades &&
+    Number(best.winRate || 0) >= minWinRate &&
+    Number(best.netPnl || 0) > 0
+  );
+
   const strategiesMap = {
     aiPlan: false,
     fullBar: false,
@@ -198,22 +210,24 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     breakout: false,
     m1Engulf: false
   };
-  if (best && !best.blocked) {
+  if (hasProvenEdge) {
     strategiesMap[best.key] = true;
   }
 
-  const activeKey = best && !best.blocked ? best.key : 'HOLD';
-  const activePlanId = best && !best.blocked ? best.meta.planId : 'HOLD';
-  const activeLabel = best && !best.blocked ? best.meta.labelTh : '⏸ พักรอจังหวะ (Hold)';
-  const reasonTh = best && !best.blocked
+  const activeKey = hasProvenEdge ? best.key : 'HOLD';
+  const activePlanId = hasProvenEdge ? best.meta.planId : 'HOLD';
+  const activeLabel = hasProvenEdge ? best.meta.labelTh : '🛡️ พักเงินจริง (Shadow Learning)';
+  const reasonTh = hasProvenEdge
     ? `สมองเลือก ${activeLabel} • ตลาด: ${regimeInfo.labelTh} • ช่วง ${sessionWindow} • ${best.note}`
-    : `สมองสั่งพัก (${normMarket}) • ทุกแผนติดเงื่อนไขพัก/ไม่เหมาะกับ ${regimeInfo.labelTh} ช่วง ${sessionWindow}`;
+    : `🛡️ พักเงินจริง (${normMarket}) — ยังไม่มีกลยุทธ์ที่ชนะเยอะช่วง ${sessionWindow} (ต้อง ≥${minTrades} ไม้, WR ≥${minWinRate}%, กำไร > $0) • กำลังเทรดเงาเก็บสถิติ`;
 
   return {
     marketId: normMarket,
     activeKey,
     activePlanId,
     activeLabel,
+    hasProvenEdge,
+    shadowLearning: !hasProvenEdge,
     regime: regimeInfo.regime,
     regimeLabelTh: regimeInfo.labelTh,
     atr: regimeInfo.atr,
@@ -222,7 +236,9 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     thoughtLines: [
       `🧠 Auto Brain (${sessionWindow})`,
       `📊 สภาวะตลาด: ${regimeInfo.labelTh}`,
-      `🎯 กลยุทธ์ที่เลือก: ${activeLabel} (${best?.note || '-'})`
+      hasProvenEdge
+        ? `🎯 กลยุทธ์ที่เลือก: ${activeLabel} (${best?.note || '-'})`
+        : `🛡️ โหมดเก็บข้อมูลเงา: งดเทรดเงินจริงจนกว่าจะมีกลยุทธ์ชนะ ≥${minWinRate}% และกำไรเป็นบวก`
     ],
     strategiesMap
   };

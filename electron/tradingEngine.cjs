@@ -476,6 +476,8 @@ const { FULL_BAR_PLAN_ID, FULL_BAR_CONFIG, fullBarSide, fullBarEntry, fullBarExi
 const { MICRO_PLAN_ID, microLevels, microSignal, microPlan } = require('./microSr.cjs');
 // สมองเลือกกลยุทธ์อัตโนมัติตามช่วงเวลา + สภาวะตลาด + agent_brain_buckets (ใช้ร่วมกันทั้งเทรดจริงและ Backtest) (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
 const { selectAutoBrainStrategy } = require('./autoBrainRouter.cjs');
+// ห้องทดลองเทรดเงาคู่ขนานทุกคู่เงิน + คิดสูตรท้าชิงเก็บคะแนนเข้าสมองตลอดเวลา (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19, RULE-23]
+const { stepShadowLab, getShadowSummary } = require('./shadowLab.cjs');
 const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal } = require('./wickSweep.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
@@ -9265,6 +9267,19 @@ class AutoTradingEngine {
         })) continue;
         // ทุกกลยุทธ์ที่เปิดอยู่ทำงานร่วมกัน ใครมีสัญญาณก่อนได้เปิดไม้ (คู่ละ 1 ไม้) และดูแลเฉพาะไม้ของตัวเอง
         // ปิดสวิตช์แล้วแต่ยังถือไม้อยู่ ดูแลต่อจนปิดโดยไม่เปิดใหม่ ไม่เปิดสักปุ่ม = Hold (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
+        // รัน Shadow Lab เทรดเงาคู่ขนานทุกคู่เงินเพื่อเก็บคะแนนเข้าสมองตลอดเวลา แม้ช่วงที่เงินจริงพัก (No-Edge Hold) (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-19, RULE-23]
+        try {
+          stepShadowLab(this.ledger, {
+            marketId,
+            candles,
+            livePrice: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
+            spread: Number(brokerCap?.spread || 0),
+            nowMs: Date.now()
+          });
+          this.ledger.shadowSummary = getShadowSummary(this.ledger);
+        } catch {
+          // ไม่ให้ Shadow Lab ขัดขวางรอบสแกนหลัก
+        }
         const strategies = this.strategiesOn(marketId, candles, Date.now());
         const autoDecision = this.ledger?.autoBrainEnabled === true ? this.ledger?.autoBrainDecisions?.[marketId] : null;
         const held = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId);

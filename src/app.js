@@ -2821,14 +2821,19 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
-    // แถบแสดงสิ่งที่บอทกำลังคิดและกลยุทธ์ที่สมองเลือกอัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    // แถบแสดงสิ่งที่บอทกำลังคิดและกลยุทธ์ที่สมองเลือกอัตโนมัติ + สถิติ Shadow Learning (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
     if (autoBrainOn) {
+      const sh = state.shadowSummary || null;
+      const shadowTag = sh
+        ? ` • 👻 เงา: ${sh.totalSettled} ไม้ (WR ${sh.winRate}% | เปิดอยู่ ${sh.activeShadowOrders}${sh.promotedChallengers?.length ? ` | 🏆 สูตรใหม่ ${sh.promotedChallengers.length}` : ''})`
+        : '';
       const thoughtText = autoDecision
-        ? `[${autoDecision.marketId}] ${autoDecision.reasonTh}`
-        : '🧠 Auto Brain เปิดอยู่ — กำลังวิเคราะห์กราฟและสถิติสมองเพื่อเลือกกลยุทธ์ที่ได้เปรียบที่สุด...';
+        ? `[${autoDecision.marketId}] ${autoDecision.reasonTh}${shadowTag}`
+        : `🧠 Auto Brain เปิดอยู่ — กำลังวิเคราะห์กราฟและเทรดเงาเก็บสถิติทุกคู่เงิน...${shadowTag}`;
+      const isHold = autoDecision?.shadowLearning === true;
       guardsEl.insertAdjacentHTML(
         'beforeend',
-        `<div class="autobrain-thought-banner" style="flex-basis:100%;margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid rgba(16,185,129,0.35);background:rgba(16,185,129,0.1);color:#a7f3d0;font-size:11.5px;line-height:1.45;">${escapeHtml(thoughtText)}</div>`
+        `<div class="autobrain-thought-banner" style="flex-basis:100%;margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid ${isHold ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.35)'};background:${isHold ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.1)'};color:${isHold ? '#fde68a' : '#a7f3d0'};font-size:11.5px;line-height:1.45;">${escapeHtml(thoughtText)}</div>`
       );
     }
 
