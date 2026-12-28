@@ -259,6 +259,7 @@ function createHubTrader({ adminLogins = async () => [],
   logError = () => {},
   onChanged = () => {},
   getPeerLoad = () => ({ userCount: 0, startingCount: 0 }),
+  pushCloudBrainOutcome = null,
   syncDailyPnl = null,
   getDailyPnl = null,
   now = Date.now,
@@ -597,6 +598,14 @@ function createHubTrader({ adminLogins = async () => [],
       // ไม้ที่ปิดแล้วของผู้เล่นคนนี้ เข้าคิวส่งขึ้นเว็บพร้อมภาพกราฟ (เว็บบันทึกใต้ user_id ของ Session ไม่ปนกับประวัติของเจ้าของ Server)
       // เก็บลงดิสก์ไม่เกิน 40 ไม้ต่อคน ส่งซ้ำได้ปลอดภัยเพราะเว็บข้าม id ที่มีแล้ว (18 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-25]
       s.engine.pushCloudTradeOrder = (order) => queueTrade(id, order);
+      // เฉพาะบัญชี Admin ต้นทาง (masterId) เท่านั้นที่ส่งผลเรียนรู้สมอง (Live + SHADOW:*) ขึ้นตาราง agent_brain_buckets
+      // ส่วนบัญชี User ทั่วไปข้ามไป ไม่ให้ปนสมองส่วนกลาง (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติแผนรอบที่ 3) [RULE-17, RULE-25]
+      if (typeof pushCloudBrainOutcome === 'function') {
+        s.engine.pushCloudBrainOutcome = (outcome) => {
+          if (id !== masterId()) return Promise.resolve({ ok: true, skipped: true });
+          return pushCloudBrainOutcome(outcome);
+        };
+      }
     }
     return s.engine;
   }
@@ -1283,7 +1292,18 @@ function createHubTrader({ adminLogins = async () => [],
     };
   }
 
-  return { start, tick, copyTick, masterIntent, desktopPaused, isEnabled, setEnabled, setMaxUsers, removeSession, getState, getLoad, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
+  /** หยุด Timer ทั้งหมด (sync + copyTick) และหยุด Engine ตอนปิดโปรแกรม ป้องกัน Process ค้างใน Task Manager (28 ธ.ค. 2026 รอบที่ 3) [RULE-17] */
+  function stop() {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (copyTimer) clearInterval(copyTimer);
+    copyTimer = null;
+    for (const s of runtime.values()) {
+      try { s.engine?.stopLoop({ preserveAutoEnabled: true }); } catch { /* ignore */ }
+    }
+  }
+
+  return { start, stop, tick, copyTick, masterIntent, desktopPaused, isEnabled, setEnabled, setMaxUsers, removeSession, getState, getLoad, _idle: () => Promise.all([...runtime.values()].map((s) => s.chain)) };
 }
 
 module.exports = { createHubTrader, buildDashboard, computeCapacity, createCpuSampler, getDiskFreeBytes, decryptCredential, profileIdForSession };

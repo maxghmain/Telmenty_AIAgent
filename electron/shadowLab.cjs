@@ -42,10 +42,11 @@ function ensureShadowState(ledger) {
   return ledger.shadowLab;
 }
 
-/** อัปเดตผลไม้เงาเข้าสมอง brainBuckets (โครงสร้างเดียวกับตาราง agent_brain_buckets) */
-function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd }) {
+/** อัปเดตผลไม้เงาเข้าสมอง brainBuckets (โครงสร้างเดียวกับตาราง agent_brain_buckets, ใช้ nowMs เพื่อรองรับ Backtest ตาม RULE-28) (28 ธ.ค. 2026 รอบที่ 3) [RULE-17, RULE-25, RULE-28] */
+function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd, nowMs = Date.now() }) {
   if (!Array.isArray(ledger.brainBuckets)) ledger.brainBuckets = [];
-  const key = `${marketId}|${planId}|${sessionWindow}`;
+  const baseMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+  const key = `${marketId}__${planId}__${sessionWindow}`;
   let bucket = ledger.brainBuckets.find(
     (b) =>
       String(b?.marketId || b?.market_id || '').toUpperCase() === marketId &&
@@ -66,13 +67,15 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd }
       consecutiveLosses: 0,
       learnedBonus: 0,
       quarantined: 0,
+      quarantinedUntil: null,
       probation: 0,
-      updatedAt: Date.now()
+      updatedAt: baseMs
     };
     ledger.brainBuckets.push(bucket);
   }
+  const isWin = pnlUsd >= 0;
   bucket.trades = Number(bucket.trades || 0) + 1;
-  if (pnlUsd >= 0) {
+  if (isWin) {
     bucket.wins = Number(bucket.wins || 0) + 1;
     bucket.consecutiveLosses = 0;
   } else {
@@ -85,8 +88,11 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd }
   bucket.learnedBonus = bucket.netPnlUsd > 0
     ? Number(Math.min(20, 4 + bucket.netPnlUsd / 12).toFixed(2))
     : Number(Math.max(-15, -4 - Math.abs(bucket.netPnlUsd) / 10).toFixed(2));
-  bucket.quarantined = bucket.consecutiveLosses >= 3 ? 1 : 0;
-  bucket.updatedAt = Date.now();
+  // สูตร Quarantine + พัก 60 นาทีให้ตรงกับ brainSyncService.server.ts และ autoBrainRouter.cjs (28 ธ.ค. 2026 รอบที่ 3) [RULE-25]
+  const quarantined = !isWin && bucket.trades >= 3 && (bucket.consecutiveLosses >= 3 || (bucket.winRate < 35 && bucket.netPnlUsd < 0));
+  bucket.quarantined = quarantined ? 1 : 0;
+  bucket.quarantinedUntil = quarantined ? baseMs + 60 * 60_000 : null;
+  bucket.updatedAt = baseMs;
   return bucket;
 }
 
@@ -150,7 +156,8 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
         marketId: mId,
         planId: shadowPlanKey,
         sessionWindow: ord.sessionWindow || sessionWindow,
-        pnlUsd
+        pnlUsd,
+        nowMs
       });
       if (typeof onSettled === 'function') {
         try {
@@ -191,6 +198,11 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     if (hasOpen(planId) || state.openOrders.length >= 48) return;
     if (barKey && state.lastBar[`${mId}|${planId}`] === barKey) return;
     state.lastBar[`${mId}|${planId}`] = barKey;
+    // จำกัดขนาด state.lastBar ไม่ให้โตไม่จำกัดเมื่อรันต่อเนื่องหลายวัน (28 ธ.ค. 2026 รอบที่ 3)
+    const barKeys = Object.keys(state.lastBar);
+    if (barKeys.length > 100) {
+      for (const oldKey of barKeys.slice(0, barKeys.length - 100)) delete state.lastBar[oldKey];
+    }
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,

@@ -619,9 +619,9 @@ function cleanupAllWindowsAndTimers() {
     stopBackgroundService(id);
   }
   backgroundServices.clear();
-  // ปิด HubTrader & EaTrader timers/processes ให้เรียบร้อยตอนออกจากระบบ ป้องกัน Process ค้างจนต้องรีสตาร์ทเครื่อง (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง — Round 5) [RULE-17]
-  try { hubTrader?.stop?.(); } catch { /* ignore */ }
-  try { eaTrader?.stop?.(); } catch { /* ignore */ }
+  // ปิด HubTrader & EaTrader timers/processes ให้เรียบร้อยตอนออกจากระบบ ป้องกัน Process ค้างจนต้องรีสตาร์ทเครื่อง (แก้ชื่อตัวแปรให้ตรง 28 ธ.ค. 2026 รอบที่ 3) [RULE-17]
+  try { hubTraderService?.stop?.(); } catch { /* ignore */ }
+  try { eaTraderService?.stop?.(); } catch { /* ignore */ }
   if (webTesterLogs) {
     webTesterLogs.consoleErrors.length = 0;
     webTesterLogs.networkErrors.length = 0;
@@ -4071,6 +4071,8 @@ function ensureHubTrader() {
     appVersion: app.getVersion(),
     getPeerLoad: () => (eaTraderService ? eaTraderService.getLoad() : { userCount: 0, startingCount: 0 }),
     fetchSync: (body) => cloudClient.syncHubTrader(body),
+    // ส่งผลเรียนรู้สมอง (Live + SHADOW:*) จากบัญชี Admin ต้นทางบน Hub ขึ้นตาราง agent_brain_buckets (28 ธ.ค. 2026 รอบที่ 3) [RULE-17, RULE-25]
+    pushCloudBrainOutcome: (outcome) => cloudClient.recordBrainOutcome(outcome),
     syncDailyPnl: (payload) => cloudClient.syncMt5DailyPnl(payload),
     getDailyPnl: (auth) => mt5Bridge.getMt5DailyPnl(90, auth),
     isAdmin: () => {
@@ -4341,11 +4343,11 @@ async function runOrderManagerSyncOnce() {
             ? { ok: true, at: snap.at, balance: snap.balance, equity: snap.equity, floatingPnl: snap.floatingPnl, currency: snap.currency, login: snap.login, server: snap.server, positions: snap.positions, pendingOrders: snap.pendingOrders, symbols: snap.symbols, byMarket: snap.byMarket, slSettings }
             : { ok: false, at: new Date().toISOString(), error: snap?.error || 'MT5 offline', code: snap?.code || '' }
         }).catch(() => null);
-        // ซิงค์ MT5 Deal History รายวันขึ้น D1 (ตาราง agent_mt5_daily_pnl) ทุก 5 นาที สำหรับปฏิทิน P&L Calendar (21 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-25]
+        // ซิงค์ MT5 Deal History รายวันขึ้น D1 (ตาราง agent_mt5_daily_pnl) ทุก 5 นาที สำหรับปฏิทิน P&L Calendar — ใช้โปรไฟล์ default ให้ตรงกับ om/snap (28 ธ.ค. 2026 รอบที่ 3) [RULE-17, RULE-25]
         if (snap?.ok && Date.now() - Number(global.__lastMt5DailyPnlSyncAt || 0) >= 300_000) {
           global.__lastMt5DailyPnlSyncAt = Date.now();
           const mt5BridgeMod = require('./mt5Bridge.cjs');
-          getDecryptedMt5Auth(activeTradingProfileId)
+          getDecryptedMt5Auth('default')
             .then((auth) => mt5BridgeMod.getMt5DailyPnl(90, auth || {}))
             .then((dp) => (dp?.ok && dp.mt5Login && Array.isArray(dp.days) && dp.days.length > 0
               ? cloudClient.syncMt5DailyPnl({ mt5Login: dp.mt5Login, mt5Server: dp.mt5Server, currency: dp.currency, days: dp.days })

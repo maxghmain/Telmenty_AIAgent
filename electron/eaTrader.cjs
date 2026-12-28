@@ -525,8 +525,14 @@ function createEaTrader({
     return { ok: true };
   }
 
+  /** หยุด Timer ของ EA Server ตอนปิดโปรแกรม กัน Process ค้าง (28 ธ.ค. 2026 รอบที่ 3) [RULE-17] */
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
   return {
-    start, tick, setEnabled, inspect,
+    start, stop, tick, setEnabled, inspect,
     isEnabled: () => cfg.enabled === true,
     /** จำนวน Session ปัจจุบันของ EA Server สำหรับให้ Hub Trader (EA Telmenty) นำไปคำนวณพื้นที่ว่างร่วมกัน */
     getLoad: () => ({

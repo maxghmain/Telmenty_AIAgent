@@ -480,6 +480,7 @@ const { selectAutoBrainStrategy } = require('./autoBrainRouter.cjs');
 const { stepShadowLab, getShadowSummary } = require('./shadowLab.cjs');
 const { writeJsonAtomic, writeJsonAtomicSync, backupCorrupt } = require('./safeStore.cjs');
 const { enqueueOrder, flushOrders } = require('./pendingOrderQueue.cjs');
+const { enqueueBrainOutcome, flushBrainOutcomes } = require('./pendingBrainQueue.cjs');
 const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal } = require('./wickSweep.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
@@ -5218,6 +5219,25 @@ class AutoTradingEngine {
       .catch((err) => this.logError('trading:orderQueue', err));
   }
 
+  /** ส่งผลเรียนรู้สมองขึ้นตาราง agent_brain_buckets ถ้าไม่สำเร็จเก็บเข้าคิวใน .telmenty แล้วส่งซ้ำ (28 ธ.ค. 2026 รอบที่ 3) [RULE-19, RULE-25] */
+  async deliverBrainOutcome(outcome) {
+    if (!this.pushCloudBrainOutcome) return null;
+    const res = await Promise.resolve(this.pushCloudBrainOutcome(outcome)).catch(() => null);
+    if (res?.ok) {
+      if (res.skipped) return res;
+      return this.flushPendingBrainOutcomes();
+    }
+    await enqueueBrainOutcome(this.dataDir, outcome, this.getCloudOwnerId())
+      .catch((err) => this.logError('trading:brainQueue', err, { marketId: outcome?.marketId, planId: outcome?.planId }));
+    return null;
+  }
+
+  async flushPendingBrainOutcomes() {
+    if (!this.pushCloudBrainOutcome) return null;
+    return flushBrainOutcomes(this.dataDir, this.pushCloudBrainOutcome, this.getCloudOwnerId())
+      .catch((err) => this.logError('trading:brainQueue', err));
+  }
+
   /**
    * บันทึกหน่วยความจำการเรียนรู้ระยะยาวของ AI ลง .telmenty/trading/ai-memory.json (RULE-19, 2 ธ.ค. ผู้ใช้สั่ง)
    */
@@ -5290,7 +5310,7 @@ class AutoTradingEngine {
     this.aiMemory.buckets[key] = updated;
     this.saveAiMemory().catch(() => {});
     if (this.pushCloudBrainOutcome) {
-      this.pushCloudBrainOutcome({ marketId, planId, sessionWindow, pnlUsd: pnl, closedMs: baseTimeMs }).catch(() => {});
+      this.deliverBrainOutcome({ marketId, planId, sessionWindow, pnlUsd: pnl, closedMs: baseTimeMs }).catch(() => {});
     }
     return updated;
   }
@@ -12704,8 +12724,9 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
   try {
     const hours = Number(lookbackHours) > 0 ? Number(lookbackHours) : (this.reconcileDoneOnce ? 6 : 120);
     const mt5Auth = await Promise.resolve(this.getMt5Auth?.() || {}).catch(() => ({}));
-    // ส่งคิวค้างก่อนเทียบประวัติ ไม่งั้นจะเติมไม้เดียวกันจาก MT5 ซ้ำอีกแถว
+    // ส่งคิวค้างก่อนเทียบประวัติ ไม่งั้นจะเติมไม้เดียวกันจาก MT5 ซ้ำอีกแถว พร้อมส่งคิวสมองที่ค้างขึ้น agent_brain_buckets
     await this.flushPendingOrders?.();
+    await this.flushPendingBrainOutcomes?.();
     const hist = await getMt5HistoryPositions(Math.floor(Date.now() / 1000) - hours * 3600, 0, mt5Auth || {}).catch(() => null);
     if (!hist?.ok || !Array.isArray(hist.positions)) return { ok: false, skipped: 'NO_HISTORY' };
     const cloud = await this.fetchCloudTradeOrders({ marketId: '', limit: 500 }).catch(() => null);
