@@ -15,7 +15,8 @@ const SAFE_TOOLS = new Set([
   'search_text',
   'web_search',
   'web_read',
-  'web_visit'
+  'web_visit',
+  'search_sessions'
 ]);
 
 const DESTRUCTIVE_CMD_RE = /\b(?:rm\s+-rf|remove-item\b[^\n]*(?:-recurse|-force)|del\s+\/[sfq]|rmdir\s+\/s|format\s+[a-z]:|diskpart|git\s+reset\s+--hard|git\s+clean\s+-fd|git\s+push\s+--force|taskkill\b|stop-process\b)/i;
@@ -36,6 +37,11 @@ export function evaluateToolSafetyPolicy(toolCall = {}) {
 
   if (SAFE_TOOLS.has(tool)) {
     return { riskLevel: 'SAFE', forceApproval: false, warnings, sqlViolation };
+  }
+
+  // ความจำถาวรมีผลกับทุกเซสชันถัดไป ต้องให้ผู้ใช้อนุมัติเสมอแม้เปิด Auto กันข้อความจากเว็บแอบฝังคำสั่ง (28 ธ.ค. 2026)
+  if (tool === 'remember' || tool === 'forget') {
+    return { riskLevel: 'MODERATE', forceApproval: true, warnings: ['แก้ไขความจำถาวรของ Agent'], sqlViolation };
   }
 
   if (tool === 'run_command') {

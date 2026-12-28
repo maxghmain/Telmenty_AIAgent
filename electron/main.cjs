@@ -38,6 +38,7 @@ const {
   restoreFileSnapshot,
   appendSecurityAuditLog
 } = require('./brainManager.cjs');
+const agentMemory = require('./agentMemory.cjs');
 const {
   MAX_FILE_SIZE_BYTES,
   BLOCKED_SEGMENTS,
@@ -2160,6 +2161,12 @@ ipcMain.handle('sessions:delete', async (_event, sessionId) => {
   await fs.unlink(path.join(SESSIONS_DIR, `${safeId}.json`)).catch(() => {});
   return { ok: true };
 });
+
+// ความจำถาวรของ Agent และค้นเซสชันเก่า (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ) [RULE-19]
+ipcMain.handle('memory:getBlock', async (_event, payload = {}) => agentMemory.buildMemoryBlock(DATA_ROOT, payload));
+ipcMain.handle('memory:remember', async (_event, payload = {}) => agentMemory.remember(DATA_ROOT, payload));
+ipcMain.handle('memory:forget', async (_event, payload = {}) => agentMemory.forget(DATA_ROOT, payload));
+ipcMain.handle('sessions:search', async (_event, payload = {}) => agentMemory.searchSessions(SESSIONS_DIR, payload));
 
 // ============================================================================
 // IPC Handlers: 5.6) Brain State Persistence (~/.telmenty/brain/state.json)
