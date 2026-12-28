@@ -48,7 +48,8 @@ export function classifyTaskComplexity(userText = '', stepContext = {}) {
   }
 
   // 2) Step-Level Optimization: รอบอ่าน/ค้นหาข้อมูลทั่วไปใช้โมเดลเบาเร็ว (light)
-  if (stepIndex > 0 && /^(?:read_file|list_files|search_text|web_search|web_read)$/.test(lastTool) && !isComplexPlan) {
+  // งานสร้างเว็บ: รอบหลังอ่านไฟล์คือรอบเขียนโค้ด ใช้โมเดลเบาแล้ว CSS/หน้าตาออกมาแย่ (28 ธ.ค. 2026)
+  if (stepIndex > 0 && /^(?:read_file|list_files|search_text|web_search|web_read)$/.test(lastTool) && !isComplexPlan && !stepContext.isWebBuild) {
     return { tier: 'light', reason: 'รอบประมวลผลผลอ่าน/ค้นหา — ใช้โมเดลเบาเพื่อความรวดเร็ว', score: 25 };
   }
 
@@ -66,7 +67,7 @@ export function classifyTaskComplexity(userText = '', stepContext = {}) {
   if (score >= 65) {
     return { tier: 'heavy', reason: 'งานซับซ้อน/หลายไฟล์ — เลือกโมเดลหนักเพื่อความแม่นยำ', score };
   }
-  if (score <= 30) {
+  if (score <= 30 && !stepContext.isWebBuild) {
     return { tier: 'light', reason: 'งานเบา/ตอบไว — ใช้โมเดลเล็กประหยัดโควตาและเร็ว', score };
   }
   return { tier: 'medium', reason: 'งานมาตรฐาน — ใช้โมเดลระดับกลางที่สมดุล', score };

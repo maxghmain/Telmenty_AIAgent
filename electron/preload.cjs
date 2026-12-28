@@ -139,6 +139,7 @@ contextBridge.exposeInMainWorld('promptStudioAPI', {
   loadSession: (sessionId) => ipcRenderer.invoke('sessions:load', sessionId),
   saveSession: (session) => ipcRenderer.invoke('sessions:save', session),
   deleteSession: (sessionId) => ipcRenderer.invoke('sessions:delete', sessionId),
+  scaffoldWeb: (payload) => ipcRenderer.invoke('agent:scaffoldWeb', payload),
   searchSessions: (payload) => ipcRenderer.invoke('sessions:search', payload),
   getMemoryBlock: (payload) => ipcRenderer.invoke('memory:getBlock', payload),
   rememberMemory: (payload) => ipcRenderer.invoke('memory:remember', payload),

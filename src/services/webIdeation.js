@@ -80,7 +80,12 @@ export function buildWebIdeationDirective(userText) {
     '[AUTONOMOUS_WEB_IDEATION_AND_CLONE_PROTOCOL]',
     `ตรวจพบงานพัฒนาเว็บ (${info.domainCategory}${info.referenceSite ? ` • Reference: ${info.referenceSite}` : ''}) — จงปฏิบัติตามขั้นตอนต่อไปนี้จนโปรเจกต์รันใช้งานได้จริง 100%:`,
     '1) ห้ามหยุดถามผู้ใช้: หากโจทย์ปลายเปิดหรือไม่ได้ระบุรายละเอียดย่อย จงคิดสเปกทั้งหมดเองทันที (ชื่อแบรนด์, ชุดสี, โครงสร้างหน้า, ฟีเจอร์หลัก, และ Mock/Seed Data ภาษาไทย/อังกฤษที่สมจริง)',
-    `2) ค้นคว้าและถอดแบบจากเน็ตจริงก่อนเขียนโค้ด: ใช้ web_search (source: "web", query เช่น "${refTarget} UI layout design system features") และ web_read หรือ web_visit เพื่อดู Layout จริง (ชุดสี, Header, Search Bar, Category Grid, Product/Content Cards, Cart/Drawer, Footer) — หากเว็บต้นทางติด Anti-Bot/CAPTCHA/403 ให้ข้ามไปอ่านบทความ/UI breakdown สาธารณะจาก web_search แทน (ห้ามบายพาส CAPTCHA เด็ดขาด)`,
+    // ค้นเว็บตัวอย่างเฉพาะเมื่อผู้ใช้อ้างอิงเว็บจริง การบังคับค้นทุกงานทำให้ช้า (28 ธ.ค. 2026)
+    info.referenceSite
+      ? `2) ศึกษาโครงหน้าของ ${refTarget} ไม่เกิน 2 หน้าด้วย web_search / web_read แล้วออกแบบของเราเอง ห้ามคัดลอกโลโก้ ชื่อแบรนด์ หรือหน้าตาทั้งหมด (ห้ามบายพาส CAPTCHA)`
+      : '2) ไม่ต้องค้นเว็บตัวอย่าง ให้เริ่มจากโครงตั้งต้นทันที',
+    '2.1) โปรเจกต์ใหม่ (ยังไม่มี package.json / index.html) ให้เรียก scaffold_web ก่อน แล้วแก้เนื้อหาและเพิ่มส่วนที่โจทย์ต้องการ ใช้ตัวแปรสีและคลาสใน src/styles.css ห้ามลบระบบดีไซน์ ถ้ามีโปรเจกต์อยู่แล้วให้ใช้เครื่องมือและสไตล์เดิมของโปรเจกต์ ใช้ React หรือเครื่องมืออื่นเมื่อผู้ใช้ระบุ',
+    '2.2) เกณฑ์คุณภาพก่อนส่ง: ใช้งานได้ที่กว้าง 375 / 768 / 1440px, contrast ระดับ WCAG AA, ใช้ HTML ถูกความหมาย (header/nav/main/footer, label คู่ input, alt), กดด้วยคีย์บอร์ดได้',
     '3) เขียนโค้ดให้ครบทั้งโปรเจกต์ (ห้ามสร้างไฟล์ Stub/ไม่กี่บรรทัดแล้วหยุด!): สร้างโครงสร้างโปรเจกต์ให้ครบทุกไฟล์ที่ต้องใช้ (package.json, หน้าหลัก, Components ย่อย, State/Cart/Filter Logic, CSS Local 100%, Security Headers) และห้ามใส่ TODO / placeholder / โค้ดย่อเด็ดขาด; ห้ามใช้ CDN ภายนอก (ใช้ 2D SVG/CSS Icons และไฟล์ Local เท่านั้น)',
     '4) รันจริงและตรวจหน้าเว็บด้วยตัวเอง: หลังเขียนไฟล์ครบ จงรัน npm install (ถ้ามี package.json), รัน build/test ให้ผ่าน, เปิด Dev Server แบบ background: true แล้วเรียก web_visit ไปที่ http://localhost:<PORT> เพื่อตรวจ Console/Network Errors ให้เป็น 0 ก่อนสรุปส่งงานผู้ใช้'
   ];

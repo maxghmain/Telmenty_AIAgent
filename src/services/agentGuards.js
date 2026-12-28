@@ -5,7 +5,7 @@
  * (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ)
  */
 
-const EDIT_TOOLS = new Set(['write_file', 'edit_file', 'python_exec']);
+const EDIT_TOOLS = new Set(['write_file', 'edit_file', 'python_exec', 'scaffold_web']);
 // เครื่องมือที่ผลเปลี่ยนได้เองแม้พารามิเตอร์เดิม จึงนับเฉพาะครั้งที่พัง
 const STATEFUL_TOOLS = new Set(['web_visit', 'web_action']);
 const MAX_SAME_FAILURES = 2;

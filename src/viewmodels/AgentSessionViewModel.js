@@ -76,6 +76,7 @@ const AGENT_TOOL_PROTOCOL = `
 - {"tool": "python_exec", "args": {"purpose": "สรุปสิ่งที่ทำ", "script": "import pathlib\n..."}} -> รันสคริปต์ Python 3 (ใช้ Type Hints, UTF-8) เพื่อจัดการงานปริมาณมากใน 1 รอบ เช่น แก้/สร้างโค้ดหลายร้อย-พันบรรทัด, Refactor ข้ามหลายไฟล์, สร้าง Seed/Mock Data, แปลง JSON/CSV/SQL หรือสแกนทั้งโปรเจกต์แทนการทำทีละไฟล์ที่ช้า
 - {"tool": "query_trade_orders", "args": {"marketId": "", "limit": 50}} -> ค้นหาประวัติการเทรดจากตาราง Cloud D1 (agent_trade_orders) แยกตามคู่เงินและสรุป Win/Loss/PnL
 - {"tool": "query_brain_buckets", "args": {"marketId": ""}} -> ค้นหาประวัติสมองและสถานะ Quarantine ของ AI Agent จากตาราง agent_brain_buckets
+- {"tool": "scaffold_web", "args": {"kind": "landing", "name": "ชื่อเว็บ", "lang": "th"}} -> สร้างโครงเว็บสวยพร้อมใช้ (kind: landing | dashboard | store) สำหรับโปรเจกต์ใหม่เท่านั้น เสร็จแล้วต้องแก้เนื้อหาให้ตรงโจทย์
 - {"tool": "remember", "args": {"text": "ข้อเท็จจริงสั้นๆ", "scope": "project"}} -> จำถาวรข้ามเซสชัน (scope: user = ความชอบของผู้ใช้, project = ของ Workspace นี้) ใช้เมื่อผู้ใช้สั่งให้จำหรือแก้ความเข้าใจผิด ห้ามจำรหัสผ่านหรือ API Key
 - {"tool": "forget", "args": {"id": "mem_xxxxxxxx"}} -> ลบความจำที่ผิดหรือเลิกใช้
 - {"tool": "search_sessions", "args": {"query": "คำค้น"}} -> ค้นบทสนทนาเซสชันเก่า ใช้เมื่อผู้ใช้อ้างถึงงานที่เคยทำ
@@ -607,7 +608,7 @@ export class AgentSessionViewModel {
     if (webInfo.isWebBuild && !hasWrite) {
       return {
         shouldContinue: true,
-        reason: '[AUTONOMOUS_WEB_CONTINUATION]: งานนี้เป็นคำสั่งพัฒนาเว็บ (คิดสเปกและถอดแบบจากเน็ตเองได้ทันที) — ห้ามหยุดถามรายละเอียดหรือตอบเป็นข้อความเปล่า! จงใช้ web_search/web_read/web_visit เพื่อดูตัวอย่างเว็บอ้างอิง แล้วใช้ write_file สร้างโค้ดทั้งโปรเจกต์ให้ใช้งานได้จริงทันที'
+        reason: '[AUTONOMOUS_WEB_CONTINUATION]: งานนี้เป็นคำสั่งพัฒนาเว็บ (คิดสเปกและถอดแบบจากเน็ตเองได้ทันที) — ห้ามหยุดถามรายละเอียดหรือตอบเป็นข้อความเปล่า! โปรเจกต์ใหม่ให้เรียก scaffold_web แล้วใช้ write_file / edit_file สร้างเนื้อหาให้ครบตามโจทย์ทันที'
       };
     }
 
@@ -667,6 +668,12 @@ export class AgentSessionViewModel {
     }
 
     // 3) UI Completeness & Runtime Error Gate: หาก web_visit ล่าสุดพบหน้าเว็บโล่งหรือมี Console/Network Errors บังคับแก้ต่อทันที
+    if (lastWebVisit?.uiHealth?.cssMissing) {
+      return {
+        shouldContinue: true,
+        reason: '[CSS_NOT_LOADED]: หน้าเว็บไม่มีสไตล์ ตรวจว่าไฟล์ CSS มีอยู่จริงและถูก link/import ใน entry point แล้วเรียก web_visit ซ้ำ'
+      };
+    }
     if (lastWebVisit?.uiHealth && (lastWebVisit.uiHealth.hasRuntimeErrors || (webInfo.isWebBuild && lastWebVisit.uiHealth.uiLooksEmpty))) {
       return {
         shouldContinue: true,
@@ -810,6 +817,10 @@ export class AgentSessionViewModel {
         totalBuckets: buckets.length,
         buckets: buckets.slice(0, 60)
       };
+    }
+    if (toolCall.tool === 'scaffold_web') {
+      if (!this.api?.scaffoldWeb) return { ok: false, error: 'ยังไม่รองรับ scaffold_web ในสภาพแวดล้อมนี้' };
+      return await this.api.scaffoldWeb({ workspaceRoot, kind: args.kind, name: args.name, lang: args.lang });
     }
     if (toolCall.tool === 'remember' || toolCall.tool === 'forget' || toolCall.tool === 'search_sessions') {
       if (!this.api?.rememberMemory) return { ok: false, error: 'ยังไม่รองรับความจำถาวรในสภาพแวดล้อมนี้' };
@@ -994,7 +1005,8 @@ export class AgentSessionViewModel {
           consecutiveErrors: consecutiveStallSteps,
           lastTool: lastStepTool?.tool || '',
           lastToolFailed: Boolean(lastStepTool && !lastStepTool.ok && !lastStepTool.blockedByToolGuard && !lastStepTool.blockedByPlanGate),
-          isComplexPlan: this.steps.length > 4
+          isComplexPlan: this.steps.length > 4,
+          isWebBuild: detectOpenEndedWebBuild(effectiveGoalText).isWebBuild
         });
         if (onStatusUpdate) {
           onStatusUpdate(
@@ -1265,7 +1277,7 @@ export class AgentSessionViewModel {
         // ตรวจสอบสิทธิ์แบบ Granular + Forced Approval Gate สำหรับคำสั่งระดับ CRITICAL (30 พ.ย. ผู้ใช้สั่ง)
         const safety = evaluateToolSafetyPolicy(toolCall);
         let approved = true;
-        const needsApproval = toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'run_command' || toolCall.tool === 'python_exec';
+        const needsApproval = toolCall.tool === 'scaffold_web' || toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'run_command' || toolCall.tool === 'python_exec';
         const mustAsk = safety.forceApproval || (!this.autoApprove && needsApproval);
         if (mustAsk && requestApproval) {
           if (onStatusUpdate) {
@@ -1320,7 +1332,7 @@ export class AgentSessionViewModel {
         const readCacheKey = toolCall.tool === 'read_file'
           ? `${String(toolCall.args?.filePath || '').replace(/\\/g, '/').toLowerCase()}:${Number(toolCall.args?.startLine || 1)}-${Number(toolCall.args?.endLine || 0)}`
           : '';
-        if (planFirstRequested && (toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'python_exec' || toolCall.tool === 'remember' || toolCall.tool === 'forget')) {
+        if (planFirstRequested && (toolCall.tool === 'write_file' || toolCall.tool === 'edit_file' || toolCall.tool === 'python_exec' || toolCall.tool === 'remember' || toolCall.tool === 'forget' || toolCall.tool === 'scaffold_web')) {
           planBlockedCount++;
           if (planBlockedCount >= 2) forceTextOnlyPlan = true;
           toolResult = {
@@ -1521,7 +1533,7 @@ export class AgentSessionViewModel {
       }
 
       // Action-Bias Guard: หากอ่านไฟล์วนซ้ำ >= 3 รอบโดยยังไม่แก้ไฟล์ ให้กระตุ้น และ >= 4 รอบให้ Hard-Block read_file เพื่อบังคับลงมือแก้ทันที (8 ธ.ค. 2026 ผู้ใช้สั่ง)
-      const stepHadWrite = toolCalls.some((c) => c.tool === 'edit_file' || c.tool === 'write_file');
+      const stepHadWrite = toolCalls.some((c) => c.tool === 'edit_file' || c.tool === 'write_file' || c.tool === 'scaffold_web');
       if (stepHadWrite) {
         consecutiveReadOnlySteps = 0;
         readOnlyForceWrite = false;

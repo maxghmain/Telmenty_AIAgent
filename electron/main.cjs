@@ -39,6 +39,7 @@ const {
   appendSecurityAuditLog
 } = require('./brainManager.cjs');
 const agentMemory = require('./agentMemory.cjs');
+const { buildStarterFiles } = require('./webStarter.cjs');
 const {
   MAX_FILE_SIZE_BYTES,
   BLOCKED_SEGMENTS,
@@ -1353,6 +1354,20 @@ ipcMain.handle('agent:writeFile', async (_event, { workspaceRoot, filePath, cont
   return { ok: true, path: filePath, isNewFile, snapshotId: snap.snapshotId, ...diff };
 });
 
+// สร้างโครงเว็บตั้งต้น เขียนเฉพาะเมื่อยังไม่มีไฟล์ใดชนกัน กันทับงานของผู้ใช้ (28 ธ.ค. 2026) [RULE-21]
+ipcMain.handle('agent:scaffoldWeb', async (_event, { workspaceRoot, kind, name, lang } = {}) => {
+  const files = buildStarterFiles({ kind, name, lang }).map((f) => ({ ...f, safePath: resolveSafeWorkspacePath(workspaceRoot, f.path) }));
+  const existing = files.filter((f) => fsSync.existsSync(f.safePath)).map((f) => f.path);
+  if (existing.length) {
+    return { ok: false, error: `มีโปรเจกต์อยู่แล้ว (${existing.join(', ')}) ให้แก้ของเดิมด้วย edit_file / write_file` };
+  }
+  for (const f of files) {
+    await fs.mkdir(path.dirname(f.safePath), { recursive: true });
+    await fs.writeFile(f.safePath, f.content, { encoding: 'utf8', flag: 'wx' });
+  }
+  return { ok: true, files: files.map((f) => f.path), next: 'แก้เนื้อหาใน index.html ให้ตรงโจทย์ แล้วรัน npm install และ npm run build' };
+});
+
 // แก้ไขไฟล์แบบ Patch เฉพาะจุด (Target -> Replacement) ลดความเสี่ยงโค้ดไฟล์ใหญ่หายกลางคัน (27 พ.ย. v1.9.0)
 ipcMain.handle('agent:editFile', async (_event, { workspaceRoot, filePath, target, replacement, sessionId = 'default' } = {}) => {
   const safePath = resolveSafeWorkspacePath(workspaceRoot, filePath);
@@ -1603,7 +1618,12 @@ async function captureWebSnapshot(win) {
         hasNav: Boolean(headerEl),
         hasFooter: Boolean(document.querySelector('footer')),
         formCount: document.querySelectorAll('form').length,
-        imageCount: document.querySelectorAll('img, svg').length
+        imageCount: document.querySelectorAll('img, svg').length,
+        // นับกฎ CSS ที่ถูกโหลดจริง (ไฟล์ข้ามโดเมนอ่านไม่ได้ ถือว่ามี) เพื่อจับหน้าไม่มีสไตล์
+        cssRuleCount: Array.from(document.styleSheets).reduce(function count(sum, item) {
+          try { return item.cssRules ? Array.from(item.cssRules).reduce(count, sum + (item.selectorText ? 1 : 0)) : sum + 1; }
+          catch { return sum + 100; }
+        }, document.querySelectorAll('[style]').length)
       }
     };
 
@@ -1618,6 +1638,8 @@ async function captureWebSnapshot(win) {
   const interactiveCount = Array.isArray(dom.interactive) ? dom.interactive.length : 0;
   const hasRuntimeErrors = consoleErrors.length > 0 || networkErrors.length > 0;
   const uiLooksEmpty = domLength < 120 && interactiveCount < 4;
+  const cssRuleCount = dom.designBlueprint?.layoutSignals?.cssRuleCount;
+  const cssMissing = typeof cssRuleCount === 'number' && cssRuleCount < 5 && domLength > 0;
 
   return {
     ok: true,
@@ -1630,7 +1652,9 @@ async function captureWebSnapshot(win) {
       domLength,
       interactiveCount,
       hasRuntimeErrors,
-      uiLooksEmpty
+      uiLooksEmpty,
+      cssRuleCount,
+      cssMissing
     },
     consoleErrors,
     networkErrors,
@@ -2268,7 +2292,23 @@ function createTimeoutSignal(userSignal, timeoutMs = API_TIMEOUT_MS) {
   };
 }
 
+// เพดานคำตอบ: เดิม 4096 ทำให้ไฟล์ CSS/หน้าเว็บถูกตัดกลางคันแล้วต้องสั่งใหม่ (28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ)
+const MAX_OUTPUT_TOKENS = 8192;
+const SAFE_OUTPUT_TOKENS = 4096;
+
+/** โมเดลฟรีบางตัวรับเพดานสูงไม่ได้ (เกิน TPM/ขนาดคำขอ) จึงลดลงแล้วลองคีย์เดิมอีกครั้ง */
 async function callProviderApi(record, apiKey, messages, systemPrompt, overrideModel = null, signal = undefined) {
+  try {
+    return await callProviderApiOnce(record, apiKey, messages, systemPrompt, overrideModel, signal, MAX_OUTPUT_TOKENS);
+  } catch (err) {
+    const tooBig = [400, 413, 429].includes(err?.status)
+      && /max_?(?:output_?)?tokens|too large|tokens per minute|\bTPM\b/i.test(String(err?.message || ''));
+    if (!tooBig) throw err;
+    return callProviderApiOnce(record, apiKey, messages, systemPrompt, overrideModel, signal, SAFE_OUTPUT_TOKENS);
+  }
+}
+
+async function callProviderApiOnce(record, apiKey, messages, systemPrompt, overrideModel, signal, maxTokens) {
   const spec = PROVIDER_ENDPOINTS[record.provider];
   const model = overrideModel || record.model || spec.defaultModel;
   const cleanMessages = coalesceConsecutiveUserMessages(messages);
@@ -2304,7 +2344,7 @@ async function callProviderApi(record, apiKey, messages, systemPrompt, overrideM
         body: JSON.stringify({
           systemInstruction: !isGemma && systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
           contents,
-          generationConfig: { maxOutputTokens: 4096 }
+          generationConfig: { maxOutputTokens: maxTokens }
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -2354,7 +2394,7 @@ async function callProviderApi(record, apiKey, messages, systemPrompt, overrideM
           model,
           messages: cohereMsgs,
           temperature: 0.3,
-          max_tokens: 4096
+          max_tokens: maxTokens
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -2421,7 +2461,7 @@ async function callProviderApi(record, apiKey, messages, systemPrompt, overrideM
         model,
         messages: payloadMessages,
         temperature: 0.3,
-        max_tokens: 4096,
+        max_tokens: maxTokens,
         stream: false
       })
     });
