@@ -2821,19 +2821,31 @@ function renderTradingMonitor(state) {
       if (st) renderTradingStudio(st);
     };
 
-    // แถบแสดงสิ่งที่บอทกำลังคิดและกลยุทธ์ที่สมองเลือกอัตโนมัติ + สถิติ Shadow Learning (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
+    // แถบแสดงกลยุทธ์ที่สมองเลือกแยกตามคู่เงินที่เปิดอยู่ + สถิติ Shadow Learning (ยุบปุ่มยาวๆ ให้ดูง่าย) (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
     if (autoBrainOn) {
+      const enabledPairs = Array.isArray(state.enabledMarkets) && state.enabledMarkets.length > 0
+        ? state.enabledMarkets
+        : ['XAUUSD', 'BTCUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD'];
       const sh = state.shadowSummary || null;
-      const shadowTag = sh
-        ? ` • 👻 เงา: ${sh.totalSettled} ไม้ (WR ${sh.winRate}% | เปิดอยู่ ${sh.activeShadowOrders}${sh.promotedChallengers?.length ? ` | 🏆 สูตรใหม่ ${sh.promotedChallengers.length}` : ''})`
+      const cardsHtml = enabledPairs.map((mId) => {
+        const dec = state.latestAnalyses?.[mId]?.autoBrain || state.autoBrainDecisions?.[mId] || null;
+        const isHold = !dec || dec.shadowLearning === true;
+        const badge = dec ? dec.activeLabel : '🛡️ รอสแกน / เก็บเงา';
+        const reason = dec ? dec.reasonTh : 'กำลังวิเคราะห์กราฟและเทรดเงาเก็บสถิติ...';
+        return `<div style="padding:5px 8px;border-radius:8px;border:1px solid ${isHold ? 'rgba(245,158,11,0.35)' : 'rgba(16,185,129,0.45)'};background:${isHold ? 'rgba(245,158,11,0.08)' : 'rgba(16,185,129,0.12)'};font-size:11px;line-height:1.35;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;color:#fff;">
+            <span>${escapeHtml(mId)}</span>
+            <span style="color:${isHold ? '#fde68a' : '#6ee7b7'};font-weight:600;">${escapeHtml(badge)}</span>
+          </div>
+          <div style="color:#cbd5e1;font-size:10.5px;margin-top:2px;">${escapeHtml(reason)}</div>
+        </div>`;
+      }).join('');
+      const shadowBar = sh
+        ? `<div style="font-size:10.5px;color:#fde68a;margin-top:4px;">👻 Shadow Lab: สะสม ${sh.totalSettled} ไม้ (WR ${sh.winRate}% | เปิดอยู่ ${sh.activeShadowOrders}${sh.promotedChallengers?.length ? ` | 🏆 สูตรใหม่ ${sh.promotedChallengers.length}` : ''})</div>`
         : '';
-      const thoughtText = autoDecision
-        ? `[${autoDecision.marketId}] ${autoDecision.reasonTh}${shadowTag}`
-        : `🧠 Auto Brain เปิดอยู่ — กำลังวิเคราะห์กราฟและเทรดเงาเก็บสถิติทุกคู่เงิน...${shadowTag}`;
-      const isHold = autoDecision?.shadowLearning === true;
       guardsEl.insertAdjacentHTML(
         'beforeend',
-        `<div class="autobrain-thought-banner" style="flex-basis:100%;margin-top:4px;padding:6px 10px;border-radius:8px;border:1px solid ${isHold ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.35)'};background:${isHold ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.1)'};color:${isHold ? '#fde68a' : '#a7f3d0'};font-size:11.5px;line-height:1.45;">${escapeHtml(thoughtText)}</div>`
+        `<div class="autobrain-pair-grid" style="flex-basis:100%;margin-top:4px;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;">${cardsHtml}</div>${shadowBar}`
       );
     }
 
