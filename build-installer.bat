@@ -15,7 +15,7 @@ if exist "%USERPROFILE%\.telmenty\trading\ai-memory.json" (
 call npm.cmd test
 if errorlevel 1 (
   echo [ERROR] Tests failed! Build aborted.
-  pause
+  if /i not "%~1"=="--nopause" pause
   exit /b 1
 )
 
@@ -39,7 +39,7 @@ if /i "%OUT_DIR%"=="dist" (
 )
 if errorlevel 1 (
   echo [ERROR] Build failed!
-  pause
+  if /i not "%~1"=="--nopause" pause
   exit /b 1
 )
 
@@ -48,4 +48,4 @@ echo ========================================================
 echo   BUILD SUCCESS! Installer is located in: %~dp0%OUT_DIR%
 echo ========================================================
 dir /b "%OUT_DIR%\*.exe"
-pause
+if /i not "%~1"=="--nopause" pause

@@ -36,7 +36,7 @@ async function makeEngine(t, options = {}) {
   t.after(() => { engine.stopLoop(); fs.rmSync(dataDir, { recursive: true, force: true }); });
   await engine.ensureInitialized();
   engine.ledger.executionMode = 'PAPER';
-  await engine.setStrategyConfig({ breakout: true });
+  await engine.setStrategyConfig({ autoBrain: false, breakout: true });
   return engine;
 }
 
