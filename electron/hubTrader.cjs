@@ -185,7 +185,9 @@ function buildDashboard(st = {}) {
       totalSettled: num(st.shadowSummary.totalSettled),
       winRate: num(st.shadowSummary.winRate),
       netPnlUsd: num(st.shadowSummary.netPnlUsd),
-      promotedChallengers: Array.isArray(st.shadowSummary.promotedChallengers) ? st.shadowSummary.promotedChallengers.slice(-6) : []
+      promotedChallengers: Array.isArray(st.shadowSummary.promotedChallengers) ? st.shadowSummary.promotedChallengers.slice(-6) : [],
+      // ส่งประวัติไม้เงาที่ปิดล่าสุด (สูงสุด 15 ไม้พร้อมแท่งเทียนย่อ) ขึ้นหน้าเว็บเพื่อกดดูกราฟ Replay (28 ธ.ค. 2026 รอบที่ 11) [RULE-17, RULE-33]
+      recentClosed: Array.isArray(st.shadowSummary.recentClosed) ? st.shadowSummary.recentClosed.slice(0, 15) : []
     } : null
   };
   // ข้อมูลใหญ่เกิน ทิ้งกรอบเวลาเสริมก่อน แล้วค่อยกราฟ M1 (เพดานฝั่งเว็บ MAX_SNAPSHOT_CHARS = 200,000)
