@@ -1216,9 +1216,15 @@ function createHubTrader({ adminLogins = async () => [],
     return cfg.sessions[id] ? { ok: false, error: 'ลบไฟล์ของ Session นี้ไม่สำเร็จ ลองใหม่อีกครั้ง' } : { ok: true };
   }
 
+  function getServerId() {
+    const raw = String(cfg.serverId || (typeof getDeviceId === 'function' ? getDeviceId() : '') || os.hostname() || 'hub-main').trim();
+    return raw.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'hub-main';
+  }
+
   function getState() {
     load();
     return {
+      serverId: getServerId(),
       enabled: cfg.enabled,
       serverName: cfg.serverName || os.hostname(),
       maxUsers: cfg.maxUsers,
