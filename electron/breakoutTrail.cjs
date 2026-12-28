@@ -31,6 +31,43 @@ const BREAKOUT_CONFIG = {
   moveAtr: 0.1 // ขยับ SL ทีละอย่างน้อยเท่านี้ ไม่ยิง Modify ถี่
 };
 
+/**
+ * เพดานระยะ SL สูงสุดต่อคู่เงิน (กันโดนไม้เดียว -$8 บน 0.01 lot ทอง เมื่อ ATR พุ่ง) (28 ธ.ค. 2026 รอบที่ 5) [RULE-17, RULE-28]
+ * กว้างพอไม่โดนไส้สบัดปกติ (~1.5-2.0 M1 ATR) แต่คุมขาดทุนไม่ให้กลบกำไรหลายไม้
+ */
+const MAX_SL_DIST_BY_MARKET = Object.freeze({
+  XAUUSD: 3.5,    // -$3.50 ที่ 0.01 lot
+  BTCUSD: 350,    // -$3.50 ที่ 0.01 lot
+  USDJPY: 0.35,   // ~-$2.20 ที่ 0.01 lot
+  EURUSD: 0.0025, // -$2.50 ที่ 0.01 lot
+  GBPUSD: 0.0030, // -$3.00 ที่ 0.01 lot
+  AUDUSD: 0.0025, // -$2.50 ที่ 0.01 lot
+  ETHUSD: 25,
+  SOLUSD: 2.0
+});
+
+/** จำกัดระยะ SL ไม่ให้กว้างเกินเพดานของคู่เงินนั้น (ไม่คลาย SL ที่แคบกว่าอยู่แล้ว และเคารพ minDist ของโบรกเกอร์) */
+function clampSlToMarketCap({ side, entryPrice, sl, marketId = '', minDist = 0, digits = null }) {
+  const cap = MAX_SL_DIST_BY_MARKET[String(marketId || '').toUpperCase()];
+  if (!(cap > 0) || !(entryPrice > 0) || !(sl > 0)) return sl;
+  const dir = side === 'BUY' ? 1 : -1;
+  const maxDist = Math.max(cap, Number(minDist || 0));
+  const curDist = (entryPrice - sl) * dir;
+  if (!(curDist > maxDist)) return sl;
+  const clamped = entryPrice - dir * maxDist;
+  return Number.isFinite(digits) && digits !== null ? Number(clamped.toFixed(digits)) : clamped;
+}
+
+/**
+ * กันหน้าทุนอัตโนมัติ (Auto Break-Even) สำหรับ Auto Brain:
+ * เมื่อกำไรวิ่งเกิน 0.5 ATR (เช่น ทองบวก +$2.00 บน 0.01 lot) ล็อก SL ไว้ที่หน้าทุน +0.05 ATR กันพลิกกลับมาโดน SL เต็ม
+ * (28 ธ.ค. 2026 รอบที่ 5) [RULE-17, RULE-28]
+ */
+function autoBreakEvenFloor(peakMove, atr) {
+  if (!(atr > 0) || !(peakMove >= 0.5 * atr)) return null;
+  return 0.05 * atr;
+}
+
 /** ระดับเข้าไม้จากแท่ง 5 นาทีที่ปิดแล้ว bars = [{openTime(ms), high, low}] แท่งสุดท้ายคือแท่งที่กำลังก่อตัว */
 function breakoutLevels(bars, config = BREAKOUT_CONFIG) {
   if (!Array.isArray(bars) || bars.length < config.atrBars + 2) return null;
@@ -337,15 +374,17 @@ function levelEntryReverse(side, price, levels) {
   return side === 'BUY' ? Math.min(levels.sellBelow, price - levels.atr) : Math.max(levels.buyAbove, price + levels.atr);
 }
 
-/** SL/TP กันเหนียว: SL เลื่อนเข้าหากำไรเท่านั้น TP เลื่อนหนีราคาเท่านั้น */
-function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2, minDist = 0 }, config = BREAKOUT_CONFIG) {
+/** SL/TP กันเหนียว: SL เลื่อนเข้าหากำไรเท่านั้น TP เลื่อนหนีราคาเท่านั้น (รองรับจำกัดเพดาน SL ต่อคู่เงินและเพดาน TP 2.5 ATR ในโหมด Auto Brain) */
+function backstopStops({ side, price, reverseLevel, atr, sl = 0, tp = 0, digits = 2, minDist = 0, marketId = '', capTp = false }, config = BREAKOUT_CONFIG) {
   const dir = side === 'BUY' ? 1 : -1;
   const round = (v) => Number(v.toFixed(digits));
   // โบรกเกอร์ไม่รับ SL/TP ที่ใกล้ราคากว่าระยะขั้นต่ำ (คู่ Forex แท่ง 5 นาทีแคบ)
   const farSl = (price - reverseLevel) * dir + config.stopAtr * atr;
-  const wantSl = round(price - dir * Math.max(farSl, minDist));
+  const rawWantSl = round(price - dir * Math.max(farSl, minDist));
+  const wantSl = marketId ? clampSlToMarketCap({ side, entryPrice: price, sl: rawWantSl, marketId, minDist, digits }) : rawWantSl;
   const nextSl = !(sl > 0) || (wantSl - sl) * dir > config.moveAtr * atr ? wantSl : sl;
-  const nextTp = !(tp > 0) || (tp - price) * dir < config.pushAtr * atr ? round(price + dir * Math.max(config.targetAtr * atr, minDist)) : tp;
+  const effTargetAtr = capTp ? Math.min(config.targetAtr, 2.5) : config.targetAtr;
+  const nextTp = !(tp > 0) || (tp - price) * dir < config.pushAtr * atr ? round(price + dir * Math.max(effTargetAtr * atr, minDist)) : tp;
   return { sl: nextSl, tp: nextTp, changed: nextSl !== sl || nextTp !== tp };
 }
 
@@ -407,4 +446,4 @@ function trendAllows(side, trend) {
   return !(trend && side === 'BUY' && (trend.sellOnly || trend.waitLower));
 }
 
-module.exports = { trailFloor, confirmEntry, bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };
+module.exports = { MAX_SL_DIST_BY_MARKET, clampSlToMarketCap, autoBreakEvenFloor, trailFloor, confirmEntry, bearsPower, bearSellAllows, startPeakHold, peakHoldAllows, TREND_CONFIG, trendState, trendAllows, WEDGE_CONFIG, wedgeLines, wedgeAllows, startMoveFor, isSideways, trendDirection, botThinking, BREAKOUT_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse };

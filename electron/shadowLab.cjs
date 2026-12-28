@@ -231,7 +231,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   const levels = microLevels(candles);
   const hit = levels ? microSignal(levels, price, price) : null;
   if (hit) {
-    const plan = microPlan(levels, hit, spread);
+    const plan = microPlan(levels, hit, spread, undefined, mId);
     openShadow(MICRO_PLAN_ID, hit.side, plan.sl, plan.tp);
   }
 

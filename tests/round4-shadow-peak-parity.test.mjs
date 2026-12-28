@@ -13,13 +13,13 @@ const { stepShadowLab } = require('../electron/shadowLab.cjs');
 test('microPlan: จำกัดเพดาน TP ไม่ให้ไกลเกิน maxTargetAtr (2.0 ATR) แต่ยังคงแนวฝั่งตรงข้ามที่ใกล้กว่าไว้', () => {
   // แนวต้านไกลมาก (10 ATR) → ถูกจำกัดที่ 2.0 ATR (100 + 4 = 104)
   const farLevels = { atr: 2, supports: [100], resistances: [120] };
-  const farPlan = microPlan(farLevels, { side: 'BUY', level: 100, entry: 100 }, 0.2);
+  const farPlan = microPlan(farLevels, { side: 'BUY', level: 100, entry: 100 }, 0.2, undefined, 'BTCUSD');
   assert.equal(farPlan.tp, 104);
-  assert.equal(farPlan.sl, 94);
+  assert.equal(farPlan.sl, 96);
 
   // แนวต้านอยู่ใกล้ (1.2 ATR = 102.4 -> เผื่อ 0.1 ATR = 102.2) → ใช้แนวต้านจริง
   const nearLevels = { atr: 2, supports: [100], resistances: [102.4] };
-  const nearPlan = microPlan(nearLevels, { side: 'BUY', level: 100, entry: 100 }, 0.2);
+  const nearPlan = microPlan(nearLevels, { side: 'BUY', level: 100, entry: 100 }, 0.2, undefined, 'BTCUSD');
   assert.equal(Number(nearPlan.tp.toFixed(2)), 102.2);
 });
 

@@ -468,7 +468,7 @@ const M1_TIMEFRAME = 'M1';
 const CRYPTO_MARKETS = Object.freeze(['BTCUSD', 'ETHUSD', 'SOLUSD']);
 const M5_ONLY_TIMEFRAME = M1_TIMEFRAME;
 const {
-  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry, trailFloor
+  startPeakHold, peakHoldAllows, BREAKOUT_CONFIG, startMoveFor, isSideways, trendDirection, botThinking, trendState, trendAllows, TREND_CONFIG, breakoutLevels, nextReverseLevel, isReverseHit, isPeakExit, backstopStops, settleCycle, waitLevels, toM15, followReverseLevel, levelEntryReverse, bearsPower, bearSellAllows, confirmEntry, trailFloor, autoBreakEvenFloor
   , WEDGE_CONFIG, wedgeLines, wedgeAllows
 } = require('./breakoutTrail.cjs');
 const { AI_PLAN_ID, AI_PLAN_CONFIG, parseAiPlan, aiPlanHit } = require('./aiPlan.cjs');
@@ -7066,7 +7066,7 @@ class AutoTradingEngine {
       return sayBlocked(`ถึงจุด ${finalSide} แล้วแต่ยังไม่เข้า: ราคาชนเส้นแนวโน้มด้านบน`);
     }
 
-    const plan = microPlan(levels, { ...hit, side: finalSide }, Number(brokerCap?.spread || 0));
+    const plan = microPlan(levels, { ...hit, side: finalSide }, Number(brokerCap?.spread || 0), undefined, marketId);
     const minDist = Number(brokerCap?.minStopDist || 0);
     if (Math.abs(price - plan.sl) < minDist || Math.abs(plan.tp - price) < minDist) return;
     const isCent = (this.ledger.mt5Status?.currency || this.ledger.accountCurrency) === 'USC';
@@ -7501,8 +7501,13 @@ class AutoTradingEngine {
       // ตัดกำไรแบบเดิม ย่อ 30% หลังถึงเกณฑ์จับยอด และกลับฝั่งตามราคาอย่างเดียว ไม่ใช้ Bears (23 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง)
       // สวิตช์กันทุน + เลื่อน SL ใช้แทนการย่อ 30% (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
       const trailOn = this.ledger.slTrailEnabled === true;
+      const autoBeOn = this.ledger.autoBrainEnabled !== false;
       const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
-      const peakExit = trailOn ? floor !== null && move <= floor : this.ledger.peakCloseEnabled !== false && isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr));
+      const autoBe = !trailOn && autoBeOn ? autoBreakEvenFloor(pos.peakMove, levels.atr) : null;
+      const lockFloor = floor !== null ? floor : autoBe;
+      const peakExit = trailOn
+        ? floor !== null && move <= floor
+        : (this.ledger.peakCloseEnabled !== false && isPeakExit(pos.peakMove, move, startMoveFor(marketId, levels.atr))) || (autoBe !== null && move <= autoBe);
       const reverseOn = this.ledger.reverseFlipEnabled !== false;
       const reverse = !peakExit && reverseOn && isReverseHit(pos.side, price, pos.reverseLevel);
       // บัญชีจำลองไม่มีโบรกเกอร์ตัด SL ให้ เมื่อปิดกฎกลับฝั่งต้องตัดที่ SL กันเหนียวเอง
@@ -7522,7 +7527,8 @@ class AutoTradingEngine {
         const fill = await this.resolveMt5CloseFill(pos, price, mt5Auth);
         // ปิดเก็บกำไรแล้วหยุดดูท่าที รอเข้าสูตรรอบใหม่
         if (peakExit) startPeakHold(state, levels.barTime);
-        this.closePositionRecord(pos, fill.exitPx, peakExit ? (trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE') : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
+        const peakReason = trailOn ? 'BREAKOUT_SL_TRAIL' : (autoBe !== null && move <= autoBe ? 'BREAKOUT_AUTO_BE' : 'BREAKOUT_PEAK_RETRACE');
+        this.closePositionRecord(pos, fill.exitPx, peakExit ? peakReason : 'BREAKOUT_REVERSE', { exactPnlUsd: fill.exactPnl });
         this.pushActivity('BREAKOUT_CLOSE', marketId, peakExit
           ? `ปิดเก็บกำไร ${pos.side}: ราคาวิ่งเข้าทางสุด ${pos.peakMove.toFixed(spec.decimals)} ย่อเหลือ ${move.toFixed(spec.decimals)}`
           : `ปิด ${pos.side} กลับฝั่ง: ราคา ${price} ทะลุ ${pos.reverseLevel.toFixed(spec.decimals)}`);
@@ -7535,11 +7541,11 @@ class AutoTradingEngine {
         continue;
       }
 
-      const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals, minDist });
+      const stops = backstopStops({ side: pos.side, price, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: Number(pos.stopLoss || 0), tp: Number(pos.takeProfit || 0), digits: spec.decimals, minDist, marketId: autoBeOn ? marketId : '', capTp: autoBeOn });
       // เลื่อน SL ที่โบรกเกอร์มาที่ระดับล็อกด้วย เผื่อโปรแกรมล่ม เลื่อนเข้าหากำไรเท่านั้น
-      if (floor !== null) {
+      if (lockFloor !== null) {
         const dir = pos.side === 'BUY' ? 1 : -1;
-        const lock = Number((Number(pos.entryPrice) + dir * floor).toFixed(spec.decimals));
+        const lock = Number((Number(pos.entryPrice) + dir * lockFloor).toFixed(spec.decimals));
         if ((price - lock) * dir > minDist && (!(stops.sl > 0) || (lock - stops.sl) * dir > 0)) {
           stops.sl = lock;
           stops.changed = stops.changed || lock !== Number(pos.stopLoss || 0);
@@ -7665,7 +7671,8 @@ class AutoTradingEngine {
     // ไม้ตรงข้าม: จุดกลับฝั่งต้องห่างราคาอย่างน้อย 1 แท่ง M5 เพราะแนวเบรกอยู่ติดราคาเข้า
     const reverseLevel = fromLevel || inverted ? levelEntryReverse(side, price, levels) : nextReverseLevel(side, 0, levels);
     let entryPrice = Number(price.toFixed(spec.decimals));
-    let { sl, tp } = backstopStops({ side, price, reverseLevel, atr: levels.atr, digits: spec.decimals, minDist });
+    const autoCapOn = this.ledger.autoBrainEnabled !== false;
+    let { sl, tp } = backstopStops({ side, price, reverseLevel, atr: levels.atr, digits: spec.decimals, minDist, marketId: autoCapOn ? marketId : '', capTp: autoCapOn });
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
@@ -11238,7 +11245,7 @@ class AutoTradingEngine {
                     if (!chaseBlocked && !trendBlocked) {
                       usedLevels.push(hit.level);
                       if (usedLevels.length > 50) usedLevels.shift();
-                      const plan = microPlan(micro, { ...hit, side: finalSide }, spread);
+                      const plan = microPlan(micro, { ...hit, side: finalSide }, spread, undefined, mId);
                       pos = { mode, side: finalSide, entryPrice: hit.entry, sl: plan.sl, tp: plan.tp, peakMove: 0, initialStopLoss: plan.sl, openBarIdx: idx, openedAt: at };
                       // ราคาช่วงเดียวกันวิ่งเลย SL ต่อ นับเป็นแพ้ทันที
                       if ((to - pos.sl) * (pos.side === 'BUY' ? 1 : -1) <= 0) settle();
@@ -11296,15 +11303,18 @@ class AutoTradingEngine {
               pos.reverseLevel = followReverseLevel(pos, to, levels);
               const move = profitAt(to) / units;
               pos.peakMove = Math.max(pos.peakMove, move);
-              // RULE-28: ย่อ 30% หลังถึงเกณฑ์จับยอด และกลับฝั่งตามราคาอย่างเดียว เหมือนเทรดจริง
+              // RULE-28: ย่อ 30% หลังถึงเกณฑ์จับยอด + กันหน้าทุนอัตโนมัติ (Auto BE) และกลับฝั่งตามราคาอย่างเดียว เหมือนเทรดจริง
               const trailOn = this.ledger.slTrailEnabled === true;
+              const autoBeOn = this.ledger.autoBrainEnabled !== false;
               const floor = trailOn ? trailFloor(pos.peakMove, levels.atr) : null;
+              const autoBe = !trailOn && autoBeOn ? autoBreakEvenFloor(pos.peakMove, levels.atr) : null;
               const reverseOn = this.ledger.reverseFlipEnabled !== false;
-              // ปิดกฎกลับฝั่ง: เหลือ SL กันเหนียวระดับเดียวกับที่ตั้งไว้ที่โบรกเกอร์
-              if (!reverseOn) pos.sl = backstopStops({ side: pos.side, price: to, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: pos.sl || 0, digits: spec.decimals }).sl;
-              if (trailOn ? floor !== null && move <= floor : this.ledger.peakCloseEnabled !== false && isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) {
-                const keep = (trailOn ? floor : pos.peakMove * (1 - BREAKOUT_CONFIG.retrace)) + spread;
-                close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, trailOn ? 'BREAKOUT_SL_TRAIL' : 'BREAKOUT_PEAK_RETRACE', idx, at);
+              // ปิดกฎกลับฝั่ง: เหลือ SL กันเหนียวระดับเดียวกับที่ตั้งไว้ที่โบรกเกอร์ (จำกัดเพดาน SL ต่อคู่เงินเมื่อเปิด Auto Brain)
+              if (!reverseOn) pos.sl = backstopStops({ side: pos.side, price: to, reverseLevel: pos.reverseLevel, atr: levels.atr, sl: pos.sl || 0, digits: spec.decimals, marketId: autoBeOn ? mId : '', capTp: autoBeOn }).sl;
+              const btAutoBeHit = autoBe !== null && move <= autoBe;
+              if (trailOn ? floor !== null && move <= floor : (this.ledger.peakCloseEnabled !== false && isPeakExit(pos.peakMove, move, startMoveFor(mId, levels.atr))) || btAutoBeHit) {
+                const keep = (trailOn ? floor : (btAutoBeHit ? autoBe : pos.peakMove * (1 - BREAKOUT_CONFIG.retrace))) + spread;
+                close(pos.side === 'BUY' ? pos.entryPrice + keep : pos.entryPrice - keep, trailOn ? 'BREAKOUT_SL_TRAIL' : (btAutoBeHit ? 'BREAKOUT_AUTO_BE' : 'BREAKOUT_PEAK_RETRACE'), idx, at);
                 closedByPeak = true;
                 startPeakHold(cycle, key);
               } else if (!reverseOn && isReverseHit(pos.side, to, pos.sl)) {
