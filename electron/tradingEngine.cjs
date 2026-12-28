@@ -474,6 +474,8 @@ const {
 const { AI_PLAN_ID, AI_PLAN_CONFIG, parseAiPlan, aiPlanHit } = require('./aiPlan.cjs');
 const { FULL_BAR_PLAN_ID, FULL_BAR_CONFIG, fullBarSide, fullBarEntry, fullBarExit, fullBarExitHit } = require('./fullBar.cjs');
 const { MICRO_PLAN_ID, microLevels, microSignal, microPlan } = require('./microSr.cjs');
+// สมองเลือกกลยุทธ์อัตโนมัติตามช่วงเวลา + สภาวะตลาด + agent_brain_buckets (ใช้ร่วมกันทั้งเทรดจริงและ Backtest) (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+const { selectAutoBrainStrategy } = require('./autoBrainRouter.cjs');
 const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal } = require('./wickSweep.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
@@ -6260,7 +6262,8 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout, m1Engulf } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout, m1Engulf, autoBrain } = {}) {
+    if (typeof autoBrain === 'boolean') this.ledger.autoBrainEnabled = autoBrain;
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
     if (breakout === false) for (const a of Object.values(this.ledger.latestAnalyses || {})) { delete a.botStatus; delete a.botThinking; }
@@ -6476,11 +6479,27 @@ class AutoTradingEngine {
   }
 
   /**
-   * กลยุทธ์ที่เปิดอยู่ของคู่นี้ แต่ละปุ่มแยกกัน เปิดผสมได้ ไม่เปิดเลย = Hold (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
-   * M1 กินแท่งใช้ได้ทุกคู่ กลยุทธ์อื่นใช้ได้เฉพาะคู่ในกฎแท่ง 5 นาที
+   * กลยุทธ์ที่เปิดอยู่ของคู่นี้:
+   * - หากเปิดโหมด autoBrainEnabled = true บอทจะใช้สมอง (agent_brain_buckets) + สภาวะตลาด (Regime) + ช่วงเวลา ICT เลือกกลยุทธ์ที่ได้เปรียบที่สุดให้อัตโนมัติ (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
+   * - หากปิด autoBrainEnabled ใช้ตามปุ่มที่ผู้ใช้ติ๊กเอง ไม่เปิดเลย = Hold
    */
-  strategiesOn(marketId) {
+  strategiesOn(marketId, candles = null, nowMs = Date.now()) {
     const m5 = BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase());
+    if (this.ledger?.autoBrainEnabled === true) {
+      const bars = Array.isArray(candles) && candles.length > 0 ? candles : (this.historyCandles?.[marketId] || []);
+      const decision = selectAutoBrainStrategy({
+        marketId,
+        candles: bars,
+        brainBuckets: this.ledger?.brainBuckets || this.ledger?.brain?.buckets || [],
+        nowMs,
+        allowM5: m5
+      });
+      if (!this.ledger.autoBrainDecisions || typeof this.ledger.autoBrainDecisions !== 'object') {
+        this.ledger.autoBrainDecisions = {};
+      }
+      this.ledger.autoBrainDecisions[marketId] = decision;
+      return decision.strategiesMap;
+    }
     const on = (key) => this.ledger?.[key] === true;
     return {
       aiPlan: m5 && on('aiPlanEnabled'), fullBar: m5 && on('fullBarEnabled'), microSr: m5 && on('microSrEnabled'),
@@ -9246,7 +9265,8 @@ class AutoTradingEngine {
         })) continue;
         // ทุกกลยุทธ์ที่เปิดอยู่ทำงานร่วมกัน ใครมีสัญญาณก่อนได้เปิดไม้ (คู่ละ 1 ไม้) และดูแลเฉพาะไม้ของตัวเอง
         // ปิดสวิตช์แล้วแต่ยังถือไม้อยู่ ดูแลต่อจนปิดโดยไม่เปิดใหม่ ไม่เปิดสักปุ่ม = Hold (24 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
-        const strategies = this.strategiesOn(marketId);
+        const strategies = this.strategiesOn(marketId, candles, Date.now());
+        const autoDecision = this.ledger?.autoBrainEnabled === true ? this.ledger?.autoBrainDecisions?.[marketId] : null;
         const held = (this.ledger.openPositions || []).filter((p) => p.marketId === marketId);
         const args = { marketId, spec, candles, livePrice, brokerCap, mt5Auth, liveMt5Positions, mt5PositionsSynced, feedSource };
         const runs = [
@@ -9269,6 +9289,12 @@ class AutoTradingEngine {
         if (runs.length === 0) {
           // ยังวาดกราฟและราคาตามปกติ แต่ไม่เปิดไม้
           await this.runM1EngulfBounceCycle({ ...args, liveMt5PendingOrders, isMarketEnabled: false });
+        }
+        if (autoDecision && this.ledger.latestAnalyses?.[marketId]) {
+          const cur = this.ledger.latestAnalyses[marketId];
+          cur.autoBrain = autoDecision;
+          cur.botStatus = cur.botStatus ? `${autoDecision.reasonTh} | ${cur.botStatus}` : autoDecision.reasonTh;
+          cur.botThinking = [...(autoDecision.thoughtLines || []), ...(Array.isArray(cur.botThinking) ? cur.botThinking : [])];
         }
         if (!Object.values(strategies).some(Boolean) && this.ledger.latestAnalyses?.[marketId]) {
           Object.assign(this.ledger.latestAnalyses[marketId], {
@@ -10918,8 +10944,8 @@ class AutoTradingEngine {
       if (firstT && (!earliestBarTime || firstT < earliestBarTime)) earliestBarTime = firstT;
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
 
-      // กฎ BTC แท่ง 5 นาที ใช้ฟังก์ชันเดียวกับตอนเทรดจริง (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
-      const btStrategies = this.strategiesOn(mId);
+      // กฎ BTC แท่ง 5 นาที และ Auto Brain ใช้ฟังก์ชันเดียวกับตอนเทรดจริง (28 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
+      const btStrategies = this.strategiesOn(mId, valid, Date.now());
       const btM5 = btStrategies.breakout || btStrategies.fullBar || btStrategies.microSr || btStrategies.wickSweep;
       // ไม่ได้เปิดกลยุทธ์ที่จำลองได้ = ไม่มีไม้ เหมือนตอนเทรดจริง (AI ไม่มี Backtest) [RULE-28]
       if (!btM5 && !btStrategies.m1Engulf) return;
@@ -10936,10 +10962,10 @@ class AutoTradingEngine {
         let wins = 0;
         let losses = 0;
         let pnl = 0;
-        const fullOn = this.ledger.fullBarEnabled === true;
-        const microOn = !fullOn && this.ledger.microSrEnabled === true;
+        const fullOn = btStrategies.fullBar === true;
+        const microOn = !fullOn && btStrategies.microSr === true;
         const usedLevels = [];
-        const sweepOn = !fullOn && !microOn && this.ledger.wickSweepEnabled === true;
+        const sweepOn = !fullOn && !microOn && btStrategies.wickSweep === true;
         const profitAt = (p) => (pos.side === 'BUY' ? p - pos.entryPrice - spread : pos.entryPrice - p - spread) * units;
         const close = (exitPrice, closeReason, idx, at) => {
           const pnlUsd = Number(profitAt(exitPrice).toFixed(2));
