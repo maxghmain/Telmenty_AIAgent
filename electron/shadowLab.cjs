@@ -40,6 +40,7 @@ function ensureShadowState(ledger) {
   if (!ledger.shadowLab || typeof ledger.shadowLab !== 'object') {
     ledger.shadowLab = {
       openOrders: [],
+      recentClosed: [],
       totalSettled: 0,
       wins: 0,
       losses: 0,
@@ -50,6 +51,7 @@ function ensureShadowState(ledger) {
     };
   }
   if (!Array.isArray(ledger.shadowLab.openOrders)) ledger.shadowLab.openOrders = [];
+  if (!Array.isArray(ledger.shadowLab.recentClosed)) ledger.shadowLab.recentClosed = [];
   if (!Array.isArray(ledger.shadowLab.promotedChallengers)) ledger.shadowLab.promotedChallengers = [];
   if (!ledger.shadowLab.byMarket || typeof ledger.shadowLab.byMarket !== 'object') ledger.shadowLab.byMarket = {};
   return ledger.shadowLab;
@@ -114,7 +116,7 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd, 
  *   - ปิดไม้เงาที่ชน SL/TP แล้วบันทึกเข้าสมอง + ส่ง callback onSettled เพื่อซิงค์ขึ้น D1 agent_brain_buckets
  *   - เปิดไม้เงาใหม่ครบทั้ง 5 กลยุทธ์หลัก (M1_MICRO_SR, M1_ENGULF_BOUNCE, M5_FULL_BAR, M1_WICK_SWEEP, M5_BREAKOUT_TRAIL) + สูตรท้าชิง (Challenger)
  */
-function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, nowMs = Date.now(), onSettled = null, peakRetraceEnabled = false, slTrailEnabled = false } = {}) {
+function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, minStopDist = 0, nowMs = Date.now(), onSettled = null, peakRetraceEnabled = false, slTrailEnabled = false } = {}) {
   const mId = String(marketId || '').toUpperCase();
   const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
   if (!mId || !(price > 0) || candles.length < 30) return ensureShadowState(ledger);
@@ -160,12 +162,43 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
 
     if (hitSl || hitTp || hitAutoBe || hitTrail || hitPeakRetrace || hitColorFlip || expired) {
       const exitPrice = hitSl ? ord.sl : (hitTp ? ord.tp : price);
+      const closeReason = hitSl ? 'SHADOW_SL_HIT' : (hitTp ? 'SHADOW_TP_HIT' : (hitAutoBe ? 'SHADOW_AUTO_BE' : (hitTrail ? 'SHADOW_SL_TRAIL' : (hitPeakRetrace ? 'SHADOW_PEAK_RETRACE' : (hitColorFlip ? 'SHADOW_COLOR_FLIP' : 'SHADOW_EXPIRED')))));
       const rawPoints = (exitPrice - ord.entryPrice) * dir - Number(ord.spread || 0);
       // คำนวณ PnL เป็น USD จริงที่ 0.01 lot ตามมูลค่าจริงของแต่ละคู่เงิน (แก้ปัญหาสูตรเดิม * 2.5 ปั่นคะแนน AUDUSD/GBPUSD เกินจริง) (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
       const usdPerPoint = SHADOW_USD_PER_POINT_001[mId];
       const pnlUsd = Number.isFinite(usdPerPoint)
         ? Number((rawPoints * usdPerPoint).toFixed(2))
         : Number(((rawPoints / Math.max(ord.atr, 1e-6)) * 1.0).toFixed(2));
+      // เก็บประวัติไม้เงาที่ปิดล่าสุด (สูงสุด 30 ไม้) พร้อมแท่งเทียนย่อเพื่อกดดูกราฟ Replay บนหน้าเว็บเหมือนไม้จริง (28 ธ.ค. 2026 รอบที่ 11) [RULE-17, RULE-33]
+      const compactCandles = candles.slice(-36).map((c) => [
+        Math.floor((Date.parse(c.openTime || c.time || '') || nowMs) / 1000),
+        Number(c.open || 0),
+        Number(c.high || 0),
+        Number(c.low || 0),
+        Number(c.close || 0)
+      ]);
+      state.recentClosed.unshift({
+        id: ord.id,
+        marketId: mId,
+        planId: ord.planId,
+        side: ord.side,
+        entryPrice: ord.entryPrice,
+        exitPrice,
+        stopLoss: ord.sl,
+        takeProfit: ord.tp,
+        pnlUsd,
+        closeReason,
+        openedAt: ord.openedAt,
+        closedAt: nowMs,
+        holdSeconds: Math.max(1, Math.round((nowMs - Number(ord.openedAt || nowMs)) / 1000)),
+        chart: {
+          candles: compactCandles,
+          lines: { supports: [], resistances: [], trigger: null },
+          openedSec: Math.floor(Number(ord.openedAt || nowMs) / 1000),
+          closedSec: Math.floor(nowMs / 1000)
+        }
+      });
+      if (state.recentClosed.length > 30) state.recentClosed.length = 30;
       state.totalSettled += 1;
       mStat.settled += 1;
       if (pnlUsd >= 0) {
@@ -237,6 +270,8 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       for (const oldKey of barKeys.slice(0, barKeys.length - 250)) delete state.lastBar[oldKey];
     }
     const safeSl = clampSlToMarketCap(mId, price, sl, side);
+    const minDist = Math.max(0, Number(minStopDist || 0));
+    if (minDist > 0 && (Math.abs(price - safeSl) < minDist || Math.abs(tp - price) < minDist)) return;
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,
@@ -348,6 +383,7 @@ function getShadowSummary(ledger) {
     winRate: s.totalSettled > 0 ? Number(((s.wins / s.totalSettled) * 100).toFixed(1)) : 0,
     netPnlUsd: s.netPnlUsd,
     promotedChallengers: s.promotedChallengers.slice(-10),
+    recentClosed: (s.recentClosed || []).slice(0, 20),
     perMarket,
     lastUpdatedAt: s.lastUpdatedAt
   };

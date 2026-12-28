@@ -9566,6 +9566,7 @@ class AutoTradingEngine {
             candles,
             livePrice: Number(livePrice) > 0 ? Number(livePrice) : Number(candles[candles.length - 1]?.close || 0),
             spread: Number(brokerCap?.spread || 0),
+            minStopDist: Number(brokerCap?.minStopDist || 0),
             nowMs: Date.now(),
             peakRetraceEnabled: this.ledger?.peakRetraceEnabled === true || this.ledger?.autoBrainEnabled !== false,
             slTrailEnabled: this.ledger?.slTrailEnabled === true,
