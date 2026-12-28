@@ -5853,6 +5853,19 @@ class AutoTradingEngine {
   }
 
   closePositionRecord(pos, exitPrice, reason, { exactPnlUsd = null } = {}) {
+    // กันบันทึกปิดออเดอร์ซ้ำซ้อน (เช่น PROFIT_PROTECT_GUARD_CLOSE แล้ว MT5_CLOSED_SYNC ยิงซ้ำใน 20 วินาที) สำหรับตาราง agent_trade_orders และ agent_brain_buckets (28 ธ.ค. 2026 รอบที่ 10) [RULE-17, RULE-25]
+    if (!this._closedPosKeys) this._closedPosKeys = new Set();
+    const idKey = pos?.id ? `id:${pos.id}` : '';
+    const tkKey = pos?.mt5Ticket ? `tk:${Number(pos.mt5Ticket)}` : '';
+    if ((idKey && this._closedPosKeys.has(idKey)) || (tkKey && this._closedPosKeys.has(tkKey))) {
+      return (this.ledger.closedTrades || []).find((t) => (pos?.id && t.id === pos.id) || (pos?.mt5Ticket && Number(t.mt5Ticket) === Number(pos.mt5Ticket))) || null;
+    }
+    if (idKey) this._closedPosKeys.add(idKey);
+    if (tkKey) this._closedPosKeys.add(tkKey);
+    if (this._closedPosKeys.size > 400) {
+      const first = this._closedPosKeys.values().next().value;
+      if (first) this._closedPosKeys.delete(first);
+    }
     const diff = pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
     const pnlUsd = (exactPnlUsd !== null && Number.isFinite(Number(exactPnlUsd)))
       ? Number(Number(exactPnlUsd).toFixed(2))
@@ -7261,7 +7274,7 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await this.sendBotOrder({ symbol: marketId, side: sig.side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side: sig.side, lot, price, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         this.pushActivity('MT5_ERROR', marketId, `เปิด ${sig.side} (${planId}) ไม่สำเร็จ: ${res?.error || res?.code || 'MT5 error'}`);
