@@ -478,6 +478,8 @@ const { MICRO_PLAN_ID, microLevels, microSignal, microPlan } = require('./microS
 const { selectAutoBrainStrategy } = require('./autoBrainRouter.cjs');
 // ห้องทดลองเทรดเงาคู่ขนานทุกคู่เงิน + คิดสูตรท้าชิงเก็บคะแนนเข้าสมองตลอดเวลา (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19, RULE-23]
 const { stepShadowLab, getShadowSummary } = require('./shadowLab.cjs');
+const { writeJsonAtomic, writeJsonAtomicSync, backupCorrupt } = require('./safeStore.cjs');
+const { enqueueOrder, flushOrders } = require('./pendingOrderQueue.cjs');
 const { SWEEP_PLAN_ID, SWEEP_CONFIG, sweepAtr, sweepSignal } = require('./wickSweep.cjs');
 const { marketCloseGuard } = require('./marketSession.cjs');
 const BREAKOUT_PLAN_ID = 'M5_BREAKOUT_TRAIL';
@@ -4981,7 +4983,8 @@ class AutoTradingEngine {
     }
   }
 
-  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, fetchMarketIntel, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, askAiPlan, minScanIntervalMs = 0 }) {
+  constructor({ dataDir, onStateUpdate, logError, getMt5Auth, askAiAnalyst, askAiTrailingSl, askAiChartVision, onOrderIntent, isTradingPausedFn, isAuthorizedFn, onAuthPaused, fetchCloudBrain, fetchMarketIntel, pushCloudBrainOutcome, pushCloudTradeOrder, fetchCloudTradeOrders, seedCloudBrain, askAiPlan, getCloudOwnerId, minScanIntervalMs = 0 }) {
+    this.getCloudOwnerId = typeof getCloudOwnerId === 'function' ? getCloudOwnerId : () => '';
     this.dataDir = dataDir;
     this.minScanIntervalMs = Math.max(0, Number(minScanIntervalMs) || 0);
     this.ledgerPath = path.join(dataDir, 'trading', 'ledger.json');
@@ -5065,7 +5068,8 @@ class AutoTradingEngine {
           };
         }
         this.initialized = true;
-      } catch {
+      } catch (err) {
+        await this.keepUnreadableFile(this.ledgerPath, err);
         this.initialized = true;
         await this.saveLedger();
       }
@@ -5076,8 +5080,9 @@ class AutoTradingEngine {
       if (memParsed && typeof memParsed === 'object' && memParsed.buckets) {
         localMem = memParsed;
       }
-    } catch {
-      // ยังไม่มีไฟล์ Brain ในเครื่อง
+    } catch (err) {
+      // ENOENT = ยังไม่มีไฟล์ Brain ในเครื่อง
+      await this.keepUnreadableFile(this.aiMemoryPath, err);
     }
     // โหลด Brain ที่ฝังมากับโปรแกรม (data/brain/ai-memory.json) และอัปเดตลงทับเมื่อลง Version ใหม่ (4 ธ.ค. ผู้ใช้สั่ง)
     let bundledMem = null;
@@ -5188,16 +5193,37 @@ class AutoTradingEngine {
       compactAnalyses[k] = rest;
     }
     const payload = { ...this.ledger, latestAnalyses: compactAnalyses };
-    await fs.writeFile(this.ledgerPath, JSON.stringify(payload, null, 2), 'utf8');
+    await writeJsonAtomic(this.ledgerPath, payload);
+  }
+
+  /** ไฟล์มีอยู่แต่อ่านไม่ได้: สำรองไว้ก่อนและแจ้งลง Log (ไม่ขึ้น Console) [RULE-19, RULE-31] */
+  async keepUnreadableFile(file, err) {
+    if (err?.code === 'ENOENT') return;
+    const backup = await backupCorrupt(file).catch(() => '');
+    this.logError('trading:stateFileUnreadable', err, { file, backup });
+  }
+
+  /** ส่งประวัติ Order ขึ้นตาราง agent_trade_orders ถ้าไม่สำเร็จเก็บเข้าคิวใน .telmenty [RULE-19, RULE-25] */
+  async deliverTradeOrder(entry) {
+    const res = await Promise.resolve(this.pushCloudTradeOrder(entry)).catch(() => null);
+    if (res?.ok) return this.flushPendingOrders();
+    await enqueueOrder(this.dataDir, entry, this.getCloudOwnerId())
+      .catch((err) => this.logError('trading:orderQueue', err, { orderId: entry.id }));
+    return null;
+  }
+
+  async flushPendingOrders() {
+    if (!this.pushCloudTradeOrder) return null;
+    return flushOrders(this.dataDir, this.pushCloudTradeOrder, this.getCloudOwnerId())
+      .catch((err) => this.logError('trading:orderQueue', err));
   }
 
   /**
    * บันทึกหน่วยความจำการเรียนรู้ระยะยาวของ AI ลง .telmenty/trading/ai-memory.json (RULE-19, 2 ธ.ค. ผู้ใช้สั่ง)
    */
   async saveAiMemory() {
-    await fs.mkdir(path.dirname(this.aiMemoryPath), { recursive: true });
     this.aiMemory.updatedAt = new Date().toISOString();
-    await fs.writeFile(this.aiMemoryPath, JSON.stringify(this.aiMemory, null, 2), 'utf8');
+    await writeJsonAtomic(this.aiMemoryPath, this.aiMemory);
   }
 
   /**
@@ -5697,7 +5723,7 @@ class AutoTradingEngine {
     }
 
     if (typeof this.pushCloudTradeOrder === 'function') {
-      Promise.resolve(this.pushCloudTradeOrder(entry)).catch(() => {});
+      this.deliverTradeOrder(entry).catch(() => {});
     }
     return entry;
   }
@@ -5709,12 +5735,10 @@ class AutoTradingEngine {
     try {
       // แยกไฟล์ต่อหน้าเทรด (บัญชีหลัก dataDir = ~/.telmenty จึงเป็นไฟล์เดิม)
       const dir = this.dataDir || path.join(os.homedir(), '.telmenty');
-      if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
-      const filePath = path.join(dir, 'recovery-ledger.json');
-      fsSync.writeFileSync(filePath, JSON.stringify({
+      writeJsonAtomicSync(path.join(dir, 'recovery-ledger.json'), {
         updatedAt: new Date().toISOString(),
         markets: this.ledger?.recoveryLedger || {}
-      }, null, 2), 'utf8');
+      });
     } catch {
       // ไม่ให้การเขียนไฟล์สำรองขัดจังหวะลูปเทรด
     }
@@ -6500,15 +6524,24 @@ class AutoTradingEngine {
     return true;
   }
 
-  /** รวม Brain Buckets จากสมองจริง (this.aiMemory.buckets ที่ซิงค์จาก D1 agent_brain_buckets) + ผลเงาใน ledger (28 ธ.ค. 2026) [RULE-23, RULE-25] */
+  /**
+   * สมองแหล่งเดียว: this.aiMemory.buckets (ซิงค์กับตาราง agent_brain_buckets) ซึ่งมีผลเงา SHADOW: อยู่แล้ว
+   * เดิมต่อรวมกับ ledger.brainBuckets ของ Shadow Lab ทำให้ไม้เงาเดียวมีสองถังคนละสูตร (28 ธ.ค. 2026) [RULE-23, RULE-25]
+   */
   getMergedBrainBuckets() {
-    const memMap = this.aiMemory?.buckets && typeof this.aiMemory.buckets === 'object' ? Object.values(this.aiMemory.buckets) : [];
-    const ledgerList = Array.isArray(this.ledger?.brainBuckets)
-      ? this.ledger.brainBuckets
-      : (this.ledger?.brain?.buckets && typeof this.ledger.brain.buckets === 'object' ? Object.values(this.ledger.brain.buckets) : []);
-    if (!memMap.length) return ledgerList;
-    if (!ledgerList.length) return memMap;
-    return [...memMap, ...ledgerList];
+    return this.aiMemory?.buckets && typeof this.aiMemory.buckets === 'object' ? Object.values(this.aiMemory.buckets) : [];
+  }
+
+  /** ตัดสินใจของ Auto Brain ณ เวลาที่ระบุ ใช้ร่วมกันทั้งเทรดจริงและ Backtest [RULE-28] */
+  decideAutoBrain(marketId, candles, nowMs, marketIntel = null) {
+    return selectAutoBrainStrategy({
+      marketId,
+      candles,
+      brainBuckets: this.getMergedBrainBuckets(),
+      nowMs,
+      allowM5: BREAKOUT_CONFIG.markets.includes(String(marketId || '').toUpperCase()),
+      marketIntel
+    });
   }
 
   /**
@@ -6522,14 +6555,7 @@ class AutoTradingEngine {
     if (this.ledger?.autoBrainEnabled !== false) {
       const bars = Array.isArray(candles) && candles.length > 0 ? candles : (this.historyCandles?.[marketId] || []);
       const intelForMarket = this.marketIntelCache?.intel?.markets?.[normM] || null;
-      const decision = selectAutoBrainStrategy({
-        marketId,
-        candles: bars,
-        brainBuckets: this.getMergedBrainBuckets(),
-        nowMs,
-        allowM5: m5,
-        marketIntel: intelForMarket
-      });
+      const decision = this.decideAutoBrain(marketId, bars, nowMs, intelForMarket);
       if (!this.ledger.autoBrainDecisions || typeof this.ledger.autoBrainDecisions !== 'object') {
         this.ledger.autoBrainDecisions = {};
       }
@@ -10877,7 +10903,29 @@ class AutoTradingEngine {
     };
 
     // แต่ละคู่เป็น generator ที่หยุดรอทุกต้นแท่ง เพื่อให้ตัวจัดคิวด้านล่างเดินทุกคู่บนเส้นเวลาเดียวกัน
-    const runMarket = async function* runMarket(mId) {
+    // Auto Brain: เลือกกลยุทธ์ใหม่ทุกแท่ง M5 ตามเวลาของแท่งนั้น ไม่ใช่เวลาตอนกด Backtest (28 ธ.ค. 2026) [RULE-28]
+    // ข้อจำกัด: ใช้สมองปัจจุบัน และไม่มีข้อมูลข่าว AI ย้อนหลัง ผลจึงเป็นค่าประมาณ
+    const autoBrain = this.ledger.autoBrainEnabled !== false;
+    const heldByMarket = {};
+    const M5_KEYS = ['fullBar', 'microSr', 'wickSweep', 'breakout'];
+    const runMarket = async function* runMarket(mId, pass = 'all', countBars = true) {
+      const held = heldByMarket[mId] || (heldByMarket[mId] = { m5: false, m1: false });
+      let decidedKey = null;
+      let decided = null;
+      const decideAt = (rows, idx, ms) => {
+        const key = Math.floor(ms / BREAKOUT_CONFIG.barMs);
+        if (key !== decidedKey) {
+          decidedKey = key;
+          decided = this.decideAutoBrain(mId, rows.slice(Math.max(0, idx - 60), idx), ms).strategiesMap;
+        }
+        return decided;
+      };
+      const addStats = (stats) => {
+        const prev = perMarketStats[mId];
+        if (!prev) { perMarketStats[mId] = stats; return; }
+        for (const k of ['trades', 'wins', 'losses', 'pnlUsd']) stats[k] = Number((Number(stats[k] || 0) + Number(prev[k] || 0)).toFixed(2));
+        perMarketStats[mId] = { ...prev, ...stats };
+      };
       reportProgress({ phase: 'LOAD', marketId: mId });
       const spec = TRADING_MARKETS[mId];
       const slSettings = await this.loadOrderManagerSlSettings(mId);
@@ -10966,7 +11014,7 @@ class AutoTradingEngine {
         ? rawValid.filter((_, i) => i % Math.ceil(rawValid.length / maxBacktestBars) === 0 || i === rawValid.length - 1)
         : rawValid;
       if (valid.length < 30) {
-        perMarketStats[mId] = { bars: valid.length, trades: 0, wins: 0, losses: 0, pnlUsd: 0 };
+        addStats({ bars: valid.length, trades: 0, wins: 0, losses: 0, pnlUsd: 0 });
         replayCandlesByMarket[mId] = [];
         return;
       }
@@ -10991,17 +11039,18 @@ class AutoTradingEngine {
           ticks: sampledTicks.map((t) => [Number(t.bid), Number(t.ask)])
         };
       });
-      totalBars += valid.length;
+      if (countBars) totalBars += valid.length;
       const firstT = String(valid[0]?.openTime || '');
       const lastT = String(valid[valid.length - 1]?.openTime || '');
       if (firstT && (!earliestBarTime || firstT < earliestBarTime)) earliestBarTime = firstT;
       if (lastT && (!latestBarTime || lastT > latestBarTime)) latestBarTime = lastT;
 
-      // กฎ BTC แท่ง 5 นาที และ Auto Brain ใช้ฟังก์ชันเดียวกับตอนเทรดจริง (28 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
-      const btStrategies = this.strategiesOn(mId, valid, Date.now());
-      const btM5 = btStrategies.breakout || btStrategies.fullBar || btStrategies.microSr || btStrategies.wickSweep;
+      // โหมดเลือกปุ่มเองใช้สวิตช์ชุดเดียวกับเทรดจริง โหมด Auto ตัดสินรายแท่งด้วย decideAt [RULE-28]
+      if (autoBrain) approximate = true;
+      const btStrategies = autoBrain ? {} : this.strategiesOn(mId, valid, Date.now());
+      const btM5 = autoBrain ? pass === 'm5' : M5_KEYS.some((k) => btStrategies[k]);
       // ไม่ได้เปิดกลยุทธ์ที่จำลองได้ = ไม่มีไม้ เหมือนตอนเทรดจริง (AI ไม่มี Backtest) [RULE-28]
-      if (!btM5 && !btStrategies.m1Engulf) return;
+      if (!btM5 && !autoBrain && !btStrategies.m1Engulf) return;
       if (btM5) {
         const lot = Math.max(0.01, Number(backtestLot || this.ledger.minLot || 0.01));
         const units = computePositionUnits(mId, lot, false);
@@ -11015,10 +11064,10 @@ class AutoTradingEngine {
         let wins = 0;
         let losses = 0;
         let pnl = 0;
-        const fullOn = btStrategies.fullBar === true;
-        const microOn = !fullOn && btStrategies.microSr === true;
         const usedLevels = [];
-        const sweepOn = !fullOn && !microOn && btStrategies.wickSweep === true;
+        const modeOf = (on) => M5_KEYS.find((k) => on[k]) || null;
+        const fixedMode = autoBrain ? null : modeOf(btStrategies);
+        const PLAN_BY_MODE = { fullBar: FULL_BAR_PLAN_ID, microSr: MICRO_PLAN_ID, wickSweep: SWEEP_PLAN_ID, breakout: BREAKOUT_PLAN_ID };
         const profitAt = (p) => (pos.side === 'BUY' ? p - pos.entryPrice - spread : pos.entryPrice - p - spread) * units;
         const close = (exitPrice, closeReason, idx, at) => {
           const pnlUsd = Number(profitAt(exitPrice).toFixed(2));
@@ -11031,8 +11080,8 @@ class AutoTradingEngine {
           settleCycle(cycle, pnlUsd);
           if (this.ledger.levelWaitEnabled === false) cycle.wait = false;
           closedTrades.push({
-            marketId: mId, side: pos.side, planUsed: fullOn ? FULL_BAR_PLAN_ID : (microOn ? MICRO_PLAN_ID : (sweepOn ? SWEEP_PLAN_ID : BREAKOUT_PLAN_ID)), lot, entryPrice: pos.entryPrice,
-            initialStopLoss: pos.initialStopLoss, stopLoss: fullOn || microOn || sweepOn ? pos.sl : pos.reverseLevel, exitPrice: Number(exitPrice.toFixed(spec.decimals)), pnlUsd,
+            marketId: mId, side: pos.side, planUsed: PLAN_BY_MODE[pos.mode], lot, entryPrice: pos.entryPrice,
+            initialStopLoss: pos.initialStopLoss, stopLoss: pos.mode === 'breakout' ? pos.reverseLevel : pos.sl, exitPrice: Number(exitPrice.toFixed(spec.decimals)), pnlUsd,
             closeReason, slTrailCount: 0,
             openBarIdx: pos.openBarIdx >= replayOffset ? pos.openBarIdx - replayOffset : -1,
             closeBarIdx: idx >= replayOffset ? idx - replayOffset : -1,
@@ -11084,35 +11133,47 @@ class AutoTradingEngine {
           const guard = marketCloseGuard(mId, ms);
           if (guard.active && this.ledger.closeGuardEnabled !== false) {
             if (pos) close(o, guard.kind === 'WEEKEND' ? 'WEEKEND_CLOSE_GUARD' : 'DAILY_CLOSE_GUARD', idx, at);
+            held.m5 = false;
             continue;
           }
+          // ถือไม้อยู่ดูแลด้วยกลยุทธ์ที่เปิดไม้นั้นจนปิด เปิดใหม่ได้เฉพาะกลยุทธ์ที่ถูกเลือก ณ แท่งนี้และคู่นี้ยังว่าง
+          const wanted = autoBrain ? modeOf(decideAt(valid, idx, ms)) : fixedMode;
+          const mode = pos ? pos.mode : (held.m1 ? null : wanted);
+          if (!mode) {
+            yield ms;
+            doneBars += 1;
+            if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
+            continue;
+          }
+          const canEnter = () => mode === wanted && !held.m1;
           // โหมดกวาดไส้: เทรดจริงเข้าระหว่างแท่ง แต่ข้อมูล 1 นาทีไม่บอกลำดับราคาในแท่ง ถ้าจำลองเข้าระหว่างแท่งจะรู้อนาคต
           // จึงจำลองแบบช้ากว่าจริง: รอแท่งสัญญาณปิดแล้วเข้าที่ราคาเปิดแท่งถัดไป (ค่าประมาณ)
-          if (sweepOn) {
+          if (mode === 'wickSweep') {
             const signalBar = valid[idx - 1];
             const prior = valid[idx - 2];
             const atr = sweepAtr(valid.slice(Math.max(0, idx - 14), idx));
             const hit = prior && atr > 0 ? sweepSignal(prior, signalBar, Number(signalBar.close)) : null;
             if (pos && hit && hit.side !== pos.side) close(o, 'SWEEP_OPPOSITE', idx, at);
-            if (!pos && hit) {
+            if (!pos && hit && canEnter()) {
               const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
               const g = this.applyIndependentEntryGuards({ marketId: mId, side: hit.side, price: o, closedCandles: m1Closed, bears, trend });
               if (!g.blocked) {
                 const sl = o - (g.side === 'BUY' ? 1 : -1) * SWEEP_CONFIG.emergencyAtr * atr;
-                pos = { side: g.side, entryPrice: o, sl, initialStopLoss: sl, openBarIdx: idx, openedAt: at };
+                pos = { mode, side: g.side, entryPrice: o, sl, initialStopLoss: sl, openBarIdx: idx, openedAt: at };
               }
             }
             if (pos) {
               const dir = pos.side === 'BUY' ? 1 : -1;
               if ((dir > 0 ? l : -h) <= dir * pos.sl) close(dir > 0 ? Math.min(o, pos.sl) : Math.max(o, pos.sl), 'SWEEP_SL', idx, at);
             }
+            held.m5 = Boolean(pos);
             yield ms;
             doneBars += 1;
             if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
             continue;
           }
           // RULE-28: โหมดแนวย่อย M1 ใช้แนวจากแท่งที่ปิดแล้วและผสานปุ่มตัวกรองชุดเดียวกับเทรดจริง (26 ธ.ค. 2026 ผู้ใช้สั่ง)
-          if (microOn) {
+          if (mode === 'microSr') {
             const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
             const micro = microLevels(m1Closed);
             let from = o;
@@ -11130,7 +11191,7 @@ class AutoTradingEngine {
                 else if ((to - pos.tp) * dir >= 0) { close(pos.tp, 'MICRO_TP', idx, at); closedInBar = true; }
               };
               if (pos) settle();
-              else if (!closedInBar) {
+              else if (!closedInBar && canEnter()) {
                 const hit = microSignal(micro, from, to);
                 if (hit && !usedLevels.includes(hit.level)) {
                   const cloudBlocked = this.ledger.cloudGuardEnabled === true && evaluateCloudGuard({ marketId: mId, price: hit.entry, closedCandles: m1Closed })?.blocked;
@@ -11144,7 +11205,7 @@ class AutoTradingEngine {
                       usedLevels.push(hit.level);
                       if (usedLevels.length > 50) usedLevels.shift();
                       const plan = microPlan(micro, { ...hit, side: finalSide }, spread);
-                      pos = { side: finalSide, entryPrice: hit.entry, sl: plan.sl, tp: plan.tp, peakMove: 0, initialStopLoss: plan.sl, openBarIdx: idx, openedAt: at };
+                      pos = { mode, side: finalSide, entryPrice: hit.entry, sl: plan.sl, tp: plan.tp, peakMove: 0, initialStopLoss: plan.sl, openBarIdx: idx, openedAt: at };
                       // ราคาช่วงเดียวกันวิ่งเลย SL ต่อ นับเป็นแพ้ทันที
                       if ((to - pos.sl) * (pos.side === 'BUY' ? 1 : -1) <= 0) settle();
                     }
@@ -11153,13 +11214,14 @@ class AutoTradingEngine {
               }
               from = to;
             }
+            held.m5 = Boolean(pos);
             yield ms;
             doneBars += 1;
             if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
             continue;
           }
           // RULE-28: โหมดแท่งอิ่ม ใช้กฎชุดเดียวกับเทรดจริง ข้อมูล 1 นาทีไม่มีราคาวินาทีที่ 2 จึงใช้ราคาปิดนาทีแรกของแท่งแทน
-          if (fullOn) {
+          if (mode === 'fullBar') {
             if (pos) {
               const dir = pos.side === 'BUY' ? 1 : -1;
               const exit = fullBarExit(pos.side, cur, m5Closed, pos.entryBar === key);
@@ -11175,7 +11237,7 @@ class AutoTradingEngine {
             const previous = valid[idx - 1];
             const firstMinute = !previous || Math.floor(parseCandleTimeMs(String(previous.openTime || previous.time)) / BREAKOUT_CONFIG.barMs) * BREAKOUT_CONFIG.barMs !== key;
             const signalBar = m5Closed[m5Closed.length - 1];
-            const rawSide = !pos && firstMinute && entered.FULL !== key ? fullBarEntry(fullBarSide(signalBar, levels.atr), cur.open, c) : null;
+            const rawSide = !pos && canEnter() && firstMinute && entered.FULL !== key ? fullBarEntry(fullBarSide(signalBar, levels.atr), cur.open, c) : null;
             if (rawSide) {
               const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
               const g = this.applyIndependentEntryGuards({ marketId: mId, side: rawSide, price: c, closedCandles: m1Closed, bears, trend });
@@ -11183,9 +11245,10 @@ class AutoTradingEngine {
                 const side = g.side;
                 const stops = backstopStops({ side, price: c, reverseLevel: side === 'BUY' ? signalBar.low : signalBar.high, atr: levels.atr, digits: spec.decimals });
                 entered.FULL = key;
-                pos = { side, entryPrice: c, entryBar: key, sl: stops.sl, tp: stops.tp, initialStopLoss: stops.sl, openBarIdx: idx, openedAt: at };
+                pos = { mode, side, entryPrice: c, entryBar: key, sl: stops.sl, tp: stops.tp, initialStopLoss: stops.sl, openBarIdx: idx, openedAt: at };
               }
             }
+            held.m5 = Boolean(pos);
             yield ms;
             doneBars += 1;
             if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
@@ -11217,14 +11280,14 @@ class AutoTradingEngine {
                 const exit = pos.side === 'BUY' ? Math.min(from, pos.reverseLevel) : Math.max(from, pos.reverseLevel);
                 const side = pos.side === 'BUY' ? 'SELL' : 'BUY';
                 close(exit, 'BREAKOUT_REVERSE', idx, at);
-                if (this.ledger.inverseModeEnabled === true || this.ledger.confirmCloseEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears, mId)) closedByPeak = true;
+                if (!canEnter() || this.ledger.inverseModeEnabled === true || this.ledger.confirmCloseEnabled === true || (cycle.wait && side !== trendDir) || !wedgeAllows(side, exit, wedge) || !trendAllows(side, trend) || !bearSellAllows(side, bears, mId)) closedByPeak = true;
                 else {
-                  pos = { side, entryPrice: exit, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
+                  pos = { mode, side, entryPrice: exit, reverseLevel: nextReverseLevel(side, 0, levels), peakMove: 0, openBarIdx: idx, openedAt: at };
                   pos.initialStopLoss = pos.reverseLevel;
                 }
               }
             }
-            if (!pos && !closedByPeak) {
+            if (!pos && !closedByPeak && canEnter()) {
               const fromLevel = cycle.wait && !trendDir;
               // RULE-28: รอแท่ง 1 นาทีปิด ใช้แท่งก่อนหน้าที่ปิดแล้วในแท่ง M5 เดียวกัน เหมือนเทรดจริง
               const confirmOn = this.ledger.confirmCloseEnabled === true;
@@ -11265,19 +11328,21 @@ class AutoTradingEngine {
                 cycle.wait = false;
                 cycle.hold = null;
                 const reverseLevel = fromLevel || inverted ? levelEntryReverse(openSide, entryPrice, levels) : nextReverseLevel(openSide, 0, levels);
-                pos = { side: openSide, inverted: inverted && !toSell, entryPrice, reverseLevel, fromLevel, peakMove: 0, openBarIdx: idx, openedAt: at };
+                pos = { mode, side: openSide, inverted: inverted && !toSell, entryPrice, reverseLevel, fromLevel, peakMove: 0, openBarIdx: idx, openedAt: at };
                 pos.initialStopLoss = pos.reverseLevel;
               }
             }
             from = to;
           }
+          held.m5 = Boolean(pos);
           yield ms;
           doneBars += 1;
           if (doneBars % 150 === 0) await new Promise((resolve) => setImmediate(resolve));
         }
         tickSourceInfo.tickCount = tickSourceInfo.tickCount || valid.length * 4;
         tickSourceByMarket[mId] = tickSourceInfo;
-        perMarketStats[mId] = { bars: valid.length, trades: wins + losses, wins, losses, pnlUsd: pnl, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+        held.m5 = false;
+        addStats({ bars: valid.length, trades: wins + losses, wins, losses, pnlUsd: pnl, tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount });
         return;
       }
 
@@ -11301,7 +11366,7 @@ class AutoTradingEngine {
       let slCooldownUntilMs = 0;
       let lastBid = 0;
       let lastAsk = 0;
-      openBook.set(mId, () => (openPos
+      openBook.set(`${mId}|m1`, () => (openPos
         ? {
           margin: Number(openPos.marginUsed || 0),
           floating: (openPos.side === 'BUY' ? lastBid - openPos.entryPrice : openPos.entryPrice - lastAsk) * openPos.units
@@ -11314,8 +11379,9 @@ class AutoTradingEngine {
         const barTime = String(bar.openTime || bar.time || idx);
         const parsedBarMs = Date.parse(barTime);
         const barMs = Number.isFinite(parsedBarMs) ? parsedBarMs : idx * 60_000;
+        held.m1 = Boolean(openPos);
         yield barMs;
-        doneBars += 1;
+        if (countBars) doneBars += 1;
         if (doneBars % 150 === 0) {
           reportProgress({ phase: 'RUN', done: doneBars, total: totalBars });
           await new Promise((resolve) => setImmediate(resolve));
@@ -11661,6 +11727,8 @@ class AutoTradingEngine {
           });
           pendingSetup = m1Eval.activeSetup || null;
           if ((m1Eval.signal === 'BUY' || m1Eval.signal === 'SELL') && m1Eval.activeSetup) {
+            // Auto Brain: เข้าไม้กินแท่งเฉพาะแท่งที่สมองเลือกและคู่นี้ไม่มีไม้กลยุทธ์อื่นค้าง [RULE-28]
+            if (autoBrain && (held.m5 || !decideAt(valid, idx, barMs).m1Engulf)) continue;
             // แก้บัค Backtest 0 Order: evaluateM1HtfTrendBias() คืนค่า allowedSide (ไม่ใช่ allowedDirection) (15 ธ.ค. 2026 ผู้ใช้สั่ง [RULE-28])
             const htfAllowedSide = cachedHtfBias?.allowedSide || 'HOLD';
             // พัก 3 นาทีหลังโดน SL ขาดทุน เหมือน Live (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
@@ -11802,15 +11870,20 @@ class AutoTradingEngine {
         tickSourceInfo.tickCount = valid.length * 8;
       }
       tickSourceByMarket[mId] = tickSourceInfo;
-      perMarketStats[mId] = { bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, marginRejected: mMarginRejected, stopOuts: mStopOuts, maxMarginUsed: Number(mMaxMarginUsed.toFixed(2)), tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount };
+      held.m1 = false;
+      addStats({ bars: valid.length, trades: mWins + mLosses, wins: mWins, losses: mLosses, pnlUsd: mPnl, recoveryCloses: mRecoveryCloses, htfFiltered: mHtfFiltered, aiVetoBlocked: mAiVetoBlocked, marginRejected: mMarginRejected, stopOuts: mStopOuts, maxMarginUsed: Number(mMaxMarginUsed.toFixed(2)), tickSource: tickSourceInfo.source, tickCount: tickSourceInfo.tickCount });
     };
 
     // ตัวจัดคิว: โหลดข้อมูลทุกคู่ก่อน แล้วเดินคู่ที่แท่งถัดไปเก่าที่สุดเสมอ (17 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-28]
     const running = [];
     for (const mId of targetMarkets) {
-      const gen = runMarket.call(this, mId);
-      const first = await gen.next();
-      if (!first.done) running.push({ gen, t: first.value });
+      // Auto Brain สลับได้ทั้งกลุ่ม M5 และกินแท่ง M1 จึงเดินสองรอบคู่ขนานบนเส้นเวลาเดียวกัน
+      const passes = !autoBrain ? ['all'] : (BREAKOUT_CONFIG.markets.includes(mId) ? ['m5', 'm1'] : ['m1']);
+      for (const [i, pass] of passes.entries()) {
+        const gen = runMarket.call(this, mId, pass, i === 0);
+        const first = await gen.next();
+        if (!first.done) running.push({ gen, t: first.value });
+      }
     }
     if (totalBars === 0) {
       return { ok: false, error: 'ดึงข้อมูลราคาย้อนหลังไม่ได้ กรุณาตรวจการเชื่อมต่อ MT5 หรืออินเทอร์เน็ตแล้วลองใหม่ / Could not load price history.' };
@@ -12631,6 +12704,8 @@ AutoTradingEngine.prototype.reconcileMt5HistoryToCloud = async function reconcil
   try {
     const hours = Number(lookbackHours) > 0 ? Number(lookbackHours) : (this.reconcileDoneOnce ? 6 : 120);
     const mt5Auth = await Promise.resolve(this.getMt5Auth?.() || {}).catch(() => ({}));
+    // ส่งคิวค้างก่อนเทียบประวัติ ไม่งั้นจะเติมไม้เดียวกันจาก MT5 ซ้ำอีกแถว
+    await this.flushPendingOrders?.();
     const hist = await getMt5HistoryPositions(Math.floor(Date.now() / 1000) - hours * 3600, 0, mt5Auth || {}).catch(() => null);
     if (!hist?.ok || !Array.isArray(hist.positions)) return { ok: false, skipped: 'NO_HISTORY' };
     const cloud = await this.fetchCloudTradeOrders({ marketId: '', limit: 500 }).catch(() => null);

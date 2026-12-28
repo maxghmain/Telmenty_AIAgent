@@ -4034,6 +4034,7 @@ function ensureTradingEngine(profileId = activeTradingProfileId) {
       fetchCloudBrain: () => cloudClient.fetchBrain(),
       fetchMarketIntel: () => cloudClient.fetchMarketIntel(),
       pushCloudBrainOutcome: (outcome) => cloudClient.recordBrainOutcome(outcome),
+      getCloudOwnerId: () => String(cloudClient.getPublicState().user?.id || ''),
       pushCloudTradeOrder: (order) => cloudClient.recordTradeOrder({ ...order, appVersion: app.getVersion() }),
       fetchCloudTradeOrders: (opts) => cloudClient.listTradeOrders(opts),
       seedCloudBrain: (buckets) => cloudClient.seedBrain(buckets),

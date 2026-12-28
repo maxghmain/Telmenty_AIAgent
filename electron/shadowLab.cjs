@@ -93,7 +93,7 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd }
 /**
  * 1 รอบการทำงานของ Shadow Lab สำหรับ 1 คู่เงิน:
  *   - ปิดไม้เงาที่ชน SL/TP แล้วบันทึกเข้าสมอง + ส่ง callback onSettled เพื่อซิงค์ขึ้น D1 agent_brain_buckets
- *   - เปิดไม้เงาใหม่ครบทั้ง 5 กลยุทธ์หลัก (M1_MICRO_SR, M1_ENGULF_BOUNCE, M1_FULL_BAR, M1_WICK_SWEEP, M5_BREAKOUT_TRAIL) + สูตรท้าชิง (Challenger)
+ *   - เปิดไม้เงาใหม่ครบทั้ง 5 กลยุทธ์หลัก (M1_MICRO_SR, M1_ENGULF_BOUNCE, M5_FULL_BAR, M1_WICK_SWEEP, M5_BREAKOUT_TRAIL) + สูตรท้าชิง (Challenger)
  */
 function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, nowMs = Date.now(), onSettled = null } = {}) {
   const mId = String(marketId || '').toUpperCase();
@@ -184,8 +184,13 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
 
   // 2) เปิดไม้เงาใหม่ (จำกัด 1 ไม้เงาต่อคู่เงินต่อกลยุทธ์)
   const hasOpen = (planId) => state.openOrders.some((o) => o.marketId === mId && o.planId === planId);
+  // กลยุทธ์ละ 1 ไม้เงาต่อแท่ง: ปิดแล้วเปิดซ้ำในแท่งเดิมทำให้สัญญาณเดียวถูกนับหลายครั้งในสมอง (28 ธ.ค. 2026)
+  if (!state.lastBar || typeof state.lastBar !== 'object') state.lastBar = {};
+  const barKey = String(candles[candles.length - 1]?.openTime ?? candles[candles.length - 1]?.time ?? '');
   const openShadow = (planId, side, sl, tp) => {
     if (hasOpen(planId) || state.openOrders.length >= 48) return;
+    if (barKey && state.lastBar[`${mId}|${planId}`] === barKey) return;
+    state.lastBar[`${mId}|${planId}`] = barKey;
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,
@@ -209,7 +214,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     openShadow(MICRO_PLAN_ID, hit.side, plan.sl, plan.tp);
   }
 
-  // 2b) เงาของ M1_ENGULF_BOUNCE และ M1_FULL_BAR ตามทิศแท่งล่าสุด
+  // 2b) เงาของ M1_ENGULF_BOUNCE และ M5_FULL_BAR ตามทิศแท่งล่าสุด
   const last = candles[candles.length - 1];
   const prev = candles[candles.length - 2];
   if (last && prev) {
@@ -223,7 +228,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       const side = lastBody > 0 ? 'BUY' : 'SELL';
       const dir = side === 'BUY' ? 1 : -1;
       openShadow('M1_ENGULF_BOUNCE', side, price - dir * 1.5 * atr, price + dir * 2.0 * atr);
-      openShadow('M1_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
+      openShadow('M5_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
 
       // 2c) เปิดเงาสูตรท้าชิง (Challenger) 1 ตัวแบบหมุนเวียนเพื่อค้นหา R:R ที่ดีที่สุดของตลาดช่วงนี้
       const variant = CHALLENGER_VARIANTS[state.totalSettled % CHALLENGER_VARIANTS.length];

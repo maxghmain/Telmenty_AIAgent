@@ -14,12 +14,16 @@
  */
 'use strict';
 
+const QUARANTINE_MS = 60 * 60_000;
+const EDGE_MIN_TRADES = 5;
+const EDGE_MIN_WIN_RATE = 55;
+
 const STRATEGY_META = {
   m1Engulf: { planId: 'M1_ENGULF_BOUNCE', labelTh: '🕯 M1 กินแท่ง', style: 'REVERSAL_HYBRID' },
   microSr: { planId: 'M1_MICRO_SR', labelTh: '📶 แนวย่อย M1', style: 'SIDEWAY_ONLY' },
   wickSweep: { planId: 'M1_WICK_SWEEP', labelTh: '🧹 กวาดไส้ M1', style: 'SWEEP_REVERSAL' },
   breakout: { planId: 'M5_BREAKOUT_TRAIL', labelTh: '🚀 ทะลุกรอบ', style: 'TREND_BREAKOUT' },
-  fullBar: { planId: 'M1_FULL_BAR', labelTh: '🟩 แท่งอิ่ม', style: 'TREND_MOMENTUM' }
+  fullBar: { planId: 'M5_FULL_BAR', labelTh: '🟩 แท่งอิ่ม', style: 'TREND_MOMENTUM' }
 };
 
 /** แปลงเวลา Unix ms เป็นช่วงเวลาตลาด ICT 4 ชั่วโมงให้ตรงกับคอลัมน์ session_window ในตาราง agent_brain_buckets */
@@ -91,7 +95,11 @@ function detectMarketRegime(candles = []) {
   return { regime: 'SIDEWAY', atr, slopeRatio: emaDiffAtr, labelTh: 'กรอบแคบ (Sideway)' };
 }
 
-/** หา Bucket ของแผนจาก agent_brain_buckets (รองรับทั้ง Array และ Object Map รวมถึง fallback SHADOW: เมื่อสถิติจริงยังน้อย) */
+/**
+ * หา Bucket ของแผนจากตาราง agent_brain_buckets (คอลัมน์ market_id, plan_id, session_window) เฉพาะช่วงเวลาปัจจุบันเท่านั้น
+ * 28 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ: ไม่ยืมสถิติช่วงเวลาอื่น (ข้อความบนจอบอกว่าชนะ "ช่วงนี้")
+ * และไม่อ่านถัง HUB: ของ User ตามมติ 25 ธ.ค. [RULE-25, RULE-28]
+ */
 function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
   const m = String(marketId || '').toUpperCase();
   const p = String(planId || '').toUpperCase();
@@ -104,12 +112,9 @@ function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
   const matchPlan = (targetPlan) =>
     list.find((b) => String(b?.marketId || b?.market_id || '').toUpperCase() === m &&
       String(b?.planId || b?.plan_id || '').toUpperCase() === targetPlan &&
-      String(b?.sessionWindow || b?.session_window || '') === s) ||
-    list.find((b) => String(b?.marketId || b?.market_id || '').toUpperCase() === m &&
-      String(b?.planId || b?.plan_id || '').toUpperCase() === targetPlan) ||
-    null;
+      String(b?.sessionWindow || b?.session_window || '') === s) || null;
 
-  const liveBucket = matchPlan(p) || matchPlan(`HUB:${p}`);
+  const liveBucket = matchPlan(p);
   if (liveBucket && Number(liveBucket.trades || 0) >= 3) return liveBucket;
   const shadowBucket = matchPlan(shadowP);
   if (!liveBucket) return shadowBucket;
@@ -125,6 +130,23 @@ function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
     winRate: trades > 0 ? Number(((wins / trades) * 100).toFixed(1)) : 50,
     netPnlUsd: Number((Number(liveBucket.netPnlUsd ?? liveBucket.net_pnl_usd ?? 0) + Number(shadowBucket.netPnlUsd ?? shadowBucket.net_pnl_usd ?? 0) * 0.5).toFixed(2))
   };
+}
+
+/**
+ * พักกลยุทธ์ 60 นาทีตามคอลัมน์ quarantined_until ของตาราง agent_brain_buckets
+ * 28 ธ.ค. 2026: เดิมดูแค่ quarantined / แพ้ติด ทำให้พักถาวร เพราะโดนพักแล้วไม่มีไม้ใหม่มาล้างสถิติ
+ * นับเฉพาะในช่วง 60 นาทีนั้น เพื่อให้ Backtest แท่งก่อนหน้าไม่ถูกบล็อกด้วยเหตุที่ยังไม่เกิด
+ */
+function isQuarantineActive(bucket, nowMs) {
+  const streak = Number(bucket?.consecutiveLosses ?? bucket?.consecutive_losses ?? 0);
+  if (!bucket?.quarantined && streak < 3) return false;
+  const raw = bucket.updatedAt ?? bucket.updated_at;
+  const updatedMs = typeof raw === 'number' ? raw : Date.parse(raw || '');
+  const until = Number(bucket.quarantinedUntil ?? bucket.quarantined_until ?? 0)
+    || (Number.isFinite(updatedMs) ? updatedMs + QUARANTINE_MS : 0);
+  if (!until) return true;
+  // เผื่อนาฬิกาต่างเครื่องคลาดกัน 5 นาที
+  return nowMs < until && nowMs >= until - QUARANTINE_MS - 5 * 60_000;
 }
 
 /**
@@ -151,10 +173,9 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     const winRate = Number(bucket?.winRate ?? bucket?.win_rate ?? 50);
     const netPnl = Number(bucket?.netPnlUsd ?? bucket?.net_pnl_usd ?? 0);
     const streak = Number(bucket?.consecutiveLosses ?? bucket?.consecutive_losses ?? 0);
-    const quarantined = Boolean(bucket?.quarantined);
 
     // 1) Circuit Breaker: บล็อกแผนที่โดน Quarantine หรือแพ้ติดกัน >= 3 ไม้
-    if (quarantined || streak >= 3) {
+    if (isQuarantineActive(bucket, nowMs)) {
       scored.push({ key, meta, score: -999, blocked: true, note: `พักชั่วคราว (แพ้ติด ${streak} ไม้)` });
       continue;
     }
@@ -214,22 +235,15 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const best = scored.find((s) => !s.blocked) || scored[0];
+  // ต้องคัดตัวที่พิสูจน์แล้วก่อนเรียงคะแนน ไม่งั้นตัวที่ยังไม่มีสถิติแต่ได้โบนัสสภาวะตลาดจะบังตัวที่ชนะจริง (28 ธ.ค. 2026)
+  const proven = scored.find((c) => !c.blocked && c.trades >= EDGE_MIN_TRADES && c.winRate >= EDGE_MIN_WIN_RATE && c.netPnl > 0);
+  const best = proven || scored.find((c) => !c.blocked) || scored[0];
 
   // เกณฑ์ No-Edge = Hold และ AI Shock Veto Gate:
   // 1) หาก AI Market Intel เตือนความเสี่ยงข่าวแรง/ผันผวนสุดโต่ง (shockRisk >= 80) -> สั่งพักเงินจริงชั่วคราวทันที
   // 2) ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 5, WR >= 55%, Net PnL > 0) จึงอนุญาตให้เทรดเงินจริง (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
   const shockVeto = shockRisk >= 80;
-  const minTrades = 5;
-  const minWinRate = 55;
-  const hasProvenEdge = Boolean(
-    !shockVeto &&
-    best &&
-    !best.blocked &&
-    Number(best.trades || 0) >= minTrades &&
-    Number(best.winRate || 0) >= minWinRate &&
-    Number(best.netPnl || 0) > 0
-  );
+  const hasProvenEdge = Boolean(!shockVeto && proven);
 
   const strategiesMap = {
     aiPlan: false,
@@ -252,7 +266,7 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     ? `🚨 AI Market Gate ระงับชั่วคราว (${normMarket}) — ความเสี่ยงข่าวแรง ${shockRisk}/100 • ${marketIntel?.summaryTh || 'รอตลาดนิ่ง'}`
     : (hasProvenEdge
       ? `สมองเลือก ${activeLabel} • ตลาด: ${regimeInfo.labelTh} • ช่วง ${sessionWindow} • ${best.note}`
-      : `🛡️ พักเงินจริง (${normMarket}) — ยังไม่มีกลยุทธ์ที่ชนะเยอะช่วง ${sessionWindow} (ต้อง ≥${minTrades} ไม้, WR ≥${minWinRate}%, กำไร > $0) • กำลังเทรดเงาเก็บสถิติ`);
+      : `🛡️ พักเงินจริง (${normMarket}) — ยังไม่มีกลยุทธ์ที่ชนะเยอะช่วง ${sessionWindow} (ต้อง ≥${EDGE_MIN_TRADES} ไม้, WR ≥${EDGE_MIN_WIN_RATE}%, กำไร > $0) • กำลังเทรดเงาเก็บสถิติ`);
 
   return {
     marketId: normMarket,
@@ -287,7 +301,7 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
         ? `🚨 AI Gate: พักชั่วคราว (Shock Risk ${shockRisk}/100)`
         : (hasProvenEdge
           ? `🎯 กลยุทธ์ที่เลือก: ${activeLabel} (${best?.note || '-'})`
-          : `🛡️ โหมดเก็บข้อมูลเงา: งดเทรดเงินจริงจนกว่าจะมีกลยุทธ์ชนะ ≥${minWinRate}% และกำไรเป็นบวก`)
+          : `🛡️ โหมดเก็บข้อมูลเงา: งดเทรดเงินจริงจนกว่าจะมีกลยุทธ์ชนะ ≥${EDGE_MIN_WIN_RATE}% และกำไรเป็นบวก`)
     ],
     strategiesMap
   };
