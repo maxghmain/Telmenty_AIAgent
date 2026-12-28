@@ -24,7 +24,11 @@ const GLOBAL_STRATEGY_META = {
   globalBbRevert: { planId: 'GLOBAL_BB_REVERT', labelTh: '🎯 BB(20,2) ดีดกรอบ', style: 'MEAN_REVERSION', regimes: ['SIDEWAY'] },
   globalVwapRevert: { planId: 'GLOBAL_VWAP_REVERT', labelTh: '⚖️ VWAP ดึงกลับ', style: 'MEAN_REVERSION', regimes: ['SIDEWAY', 'HIGH_VOL'] },
   globalDonchian: { planId: 'GLOBAL_DONCHIAN_BREAK', labelTh: '🐢 Donchian 20 เต่า', style: 'BREAKOUT', regimes: ['TREND_UP', 'TREND_DOWN', 'HIGH_VOL'] },
-  globalBbSqueeze: { planId: 'GLOBAL_BB_SQUEEZE', labelTh: '💥 BB Squeeze ระเบิด', style: 'VOL_BREAKOUT', regimes: ['SIDEWAY', 'HIGH_VOL', 'TREND_UP', 'TREND_DOWN'] }
+  globalBbSqueeze: { planId: 'GLOBAL_BB_SQUEEZE', labelTh: '💥 BB Squeeze ระเบิด', style: 'VOL_BREAKOUT', regimes: ['SIDEWAY', 'HIGH_VOL', 'TREND_UP', 'TREND_DOWN'] },
+  // เพิ่ม 3 กลยุทธ์รอบที่ 12: M15 Trend Pullback, ICT Liquidity Sweep + FVG, และ Bounded Sideway Grid (ไม่เบิ้ล Martingale) (28 ธ.ค. 2026 รอบที่ 12) [RULE-17, RULE-28]
+  globalM15Pullback: { planId: 'GLOBAL_M15_PULLBACK', labelTh: '🌊 M15 Trend Pullback', style: 'MTF_PULLBACK', regimes: ['TREND_UP', 'TREND_DOWN'] },
+  globalIctSweepFvg: { planId: 'GLOBAL_ICT_SWEEP_FVG', labelTh: '🧲 ICT Sweep + FVG', style: 'LIQUIDITY_RECLAIM', regimes: ['SIDEWAY', 'HIGH_VOL', 'TREND_UP', 'TREND_DOWN'] },
+  globalBoundedGrid: { planId: 'GLOBAL_BOUNDED_GRID', labelTh: '🧱 Bounded Sideway Grid', style: 'SIDEWAY_GRID', regimes: ['SIDEWAY'] }
 };
 
 const GLOBAL_PLAN_IDS = Object.values(GLOBAL_STRATEGY_META).map((m) => m.planId);
@@ -256,6 +260,64 @@ function evaluateGlobalStrategy(planId, { marketId, candles = [], livePrice = 0,
     if (squeezed && price < bbPrev.lower && lastBody < -atr * 0.35) {
       const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: 1.35, tpAtr: 2.3, spread });
       return { planId, side: 'SELL', ...stops, reason: 'BB Squeeze ระเบิดทะลุล่าง' };
+    }
+    return null;
+  }
+
+  // 9) GLOBAL_M15_PULLBACK: เทรนด์ภาพใหญ่ (EMA20 vs EMA50) ชัดเจน + แท่ง M1 ย่อแตะ EMA9 แล้วดีดกลับตามเทรนด์ใหญ่ (28 ธ.ค. 2026 รอบที่ 12) [RULE-17, RULE-28]
+  if (planId === 'GLOBAL_M15_PULLBACK') {
+    const e9 = emaSeries(closes, 9);
+    const e20 = emaSeries(closes, 20);
+    const e50 = emaSeries(closes, 50);
+    const cur9 = e9[e9.length - 1];
+    const cur20 = e20[e20.length - 1];
+    const cur50 = e50[e50.length - 1];
+    if (cur20 > cur50 + atr * 0.35 && Number(last.low) <= cur9 + atr * 0.1 && lastBody > atr * 0.25 && price > cur9) {
+      const stops = buildSafeStops({ marketId, side: 'BUY', price, atr, slAtr: 1.25, tpAtr: 2.2, spread });
+      return { planId, side: 'BUY', ...stops, reason: 'M15 เทรนด์ขาขึ้นชัด + M1 ย่อแตะ EMA9 ดีดกลับ' };
+    }
+    if (cur20 < cur50 - atr * 0.35 && Number(last.high) >= cur9 - atr * 0.1 && lastBody < -atr * 0.25 && price < cur9) {
+      const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: 1.25, tpAtr: 2.2, spread });
+      return { planId, side: 'SELL', ...stops, reason: 'M15 เทรนด์ขาลงชัด + M1 เด้งแตะ EMA9 ทุบต่อ' };
+    }
+    return null;
+  }
+
+  // 10) GLOBAL_ICT_SWEEP_FVG: กวาดสภาพคล่องทะลุ High/Low 15 แท่งก่อนหน้าแล้วดึงปิดกลับเข้ากรอบพร้อมแรงปฏิเสธ (28 ธ.ค. 2026 รอบที่ 12) [RULE-17, RULE-28]
+  if (planId === 'GLOBAL_ICT_SWEEP_FVG') {
+    const prev15 = bars.slice(-16, -1);
+    if (prev15.length < 15) return null;
+    const hi15 = Math.max(...prev15.map((c) => Number(c.high || 0)));
+    const lo15 = Math.min(...prev15.map((c) => Number(c.low || 0)));
+    if (Number(last.low) < lo15 && price > lo15 && lastBody > atr * 0.2) {
+      const stops = buildSafeStops({ marketId, side: 'BUY', price, atr, slAtr: 1.3, tpAtr: 2.3, spread });
+      return { planId, side: 'BUY', ...stops, reason: 'ICT กวาด Low 15 แท่งแล้วดึงกลับเข้ากรอบ (Sweep BUY)' };
+    }
+    if (Number(last.high) > hi15 && price < hi15 && lastBody < -atr * 0.2) {
+      const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: 1.3, tpAtr: 2.3, spread });
+      return { planId, side: 'SELL', ...stops, reason: 'ICT กวาด High 15 แท่งแล้วดึงกลับเข้ากรอบ (Sweep SELL)' };
+    }
+    return null;
+  }
+
+  // 11) GLOBAL_BOUNDED_GRID: กริดปลอดภัยเฉพาะตลาด Sideway (EMA9-EMA21 แคบ < 0.45 ATR) เก็บสั้นกรอบ 20 แท่ง + SL ตายตัว ไม่เบิ้ล Martingale (28 ธ.ค. 2026 รอบที่ 12) [RULE-17, RULE-28]
+  if (planId === 'GLOBAL_BOUNDED_GRID') {
+    const e9 = emaSeries(closes, 9);
+    const e21 = emaSeries(closes, 21);
+    const flatTrend = Math.abs(e9[e9.length - 1] - e21[e21.length - 1]) <= atr * 0.45;
+    if (!flatTrend) return null;
+    const prev20 = bars.slice(-21, -1);
+    const hi20 = Math.max(...prev20.map((c) => Number(c.high || 0)));
+    const lo20 = Math.min(...prev20.map((c) => Number(c.low || 0)));
+    const range20 = Math.max(1e-6, hi20 - lo20);
+    const posInRange = (price - lo20) / range20;
+    if (posInRange <= 0.22 && lastBody > 0) {
+      const stops = buildSafeStops({ marketId, side: 'BUY', price, atr, slAtr: 1.35, tpAtr: 1.35, spread });
+      return { planId, side: 'BUY', ...stops, reason: 'Bounded Sideway Grid โซนล่างกรอบ 20 แท่ง (ไม่เบิ้ล Lot)' };
+    }
+    if (posInRange >= 0.78 && lastBody < 0) {
+      const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: 1.35, tpAtr: 1.35, spread });
+      return { planId, side: 'SELL', ...stops, reason: 'Bounded Sideway Grid โซนบนกรอบ 20 แท่ง (ไม่เบิ้ล Lot)' };
     }
     return null;
   }

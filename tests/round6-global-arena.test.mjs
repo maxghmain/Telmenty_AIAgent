@@ -37,9 +37,9 @@ function makeTrendCandles(n = 60, start = 3600, step = 0.6) {
   return out;
 }
 
-test('Round 6: GLOBAL_STRATEGY_META has 8 world-standard strategies', () => {
-  assert.equal(GLOBAL_PLAN_IDS.length, 8);
-  assert.equal(Object.keys(GLOBAL_STRATEGY_META).length, 8);
+test('Round 6: GLOBAL_STRATEGY_META has 11 world-standard strategies (8 + 3 Round 12)', () => {
+  assert.equal(GLOBAL_PLAN_IDS.length, 11);
+  assert.equal(Object.keys(GLOBAL_STRATEGY_META).length, 11);
   assert.ok(GLOBAL_PLAN_IDS.includes('GLOBAL_EMA_PULLBACK'));
   assert.ok(GLOBAL_PLAN_IDS.includes('GLOBAL_DONCHIAN_BREAK'));
   assert.ok(GLOBAL_PLAN_IDS.includes('GLOBAL_RSI_REVERSAL'));
@@ -93,7 +93,7 @@ test('Round 6: Auto Brain scores all 13 strategies and promotes winning global s
     nowMs,
     allowM5: true
   });
-  assert.equal(decision.candidates.length, 13, 'Expected 5 core + 8 global strategies');
+  assert.equal(decision.candidates.length, 16, 'Expected 5 core + 11 global strategies');
   assert.equal(decision.activePlanId, 'GLOBAL_DONCHIAN_BREAK');
   assert.equal(decision.strategiesMap.globalDonchian, true);
   assert.equal(decision.hasProvenEdge, true);
