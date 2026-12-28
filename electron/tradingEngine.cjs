@@ -9311,7 +9311,7 @@ class AutoTradingEngine {
             nowMs: Date.now(),
             onSettled: ({ marketId: sMarket, planId: sPlan, sessionWindow: sWin, pnlUsd: sPnl, closedMs }) => {
               // บันทึกผลเทรดเงาเข้าสมองถาวร (.telmenty/trading/ai-memory.json) และซิงค์ขึ้นตาราง D1 agent_brain_buckets ใต้ prefix SHADOW: (28 ธ.ค. 2026) [RULE-19, RULE-23, RULE-25]
-              this.recordAiMemoryOutcome({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });
+              this.recordTradeExperience({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });
             }
           });
           this.ledger.shadowSummary = getShadowSummary(this.ledger);

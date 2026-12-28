@@ -109,7 +109,7 @@ function findBrainBucket(brainBuckets, marketId, planId, sessionWindow) {
       String(b?.planId || b?.plan_id || '').toUpperCase() === targetPlan) ||
     null;
 
-  const liveBucket = matchPlan(p);
+  const liveBucket = matchPlan(p) || matchPlan(`HUB:${p}`);
   if (liveBucket && Number(liveBucket.trades || 0) >= 3) return liveBucket;
   const shadowBucket = matchPlan(shadowP);
   if (!liveBucket) return shadowBucket;

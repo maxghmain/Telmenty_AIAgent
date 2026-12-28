@@ -162,7 +162,30 @@ function buildDashboard(st = {}) {
     activity: (Array.isArray(st.activityLog) ? st.activityLog : []).slice(0, 15).map((x) => ({
       at: text(x.at, 30), market: text(x.marketId, 12), message: text(x.message, 240)
     })),
-    stats: { wins: num(st.wins), losses: num(st.losses), winRate: num(st.winRate), pnl: num(st.totalPnlUsd) }
+    stats: { wins: num(st.wins), losses: num(st.losses), winRate: num(st.winRate), pnl: num(st.totalPnlUsd) },
+    // ซิงค์สถานะ Auto Brain และผล Shadow Lab ขึ้น snapshot_json ให้หน้าเว็บและหน้า Admin แสดงตรงกับบอทจริง 100% (28 ธ.ค. 2026) [RULE-17, RULE-33]
+    autoBrainEnabled: st.autoBrainEnabled !== false,
+    autoBrainDecisions: Object.fromEntries(
+      Object.entries(st.autoBrainDecisions || {}).slice(0, 12).map(([mId, dec]) => [
+        mId,
+        {
+          marketId: text(dec?.marketId || mId, 16),
+          activeKey: text(dec?.activeKey || 'HOLD', 24),
+          activePlanId: text(dec?.activePlanId || 'HOLD', 40),
+          activeLabel: text(dec?.activeLabel || '', 80),
+          shadowLearning: Boolean(dec?.shadowLearning),
+          reasonTh: text(dec?.reasonTh || '', 240),
+          sessionWindow: text(dec?.sessionWindow || '', 32)
+        }
+      ])
+    ),
+    shadowSummary: st.shadowSummary ? {
+      activeShadowOrders: num(st.shadowSummary.activeShadowOrders),
+      totalSettled: num(st.shadowSummary.totalSettled),
+      winRate: num(st.shadowSummary.winRate),
+      netPnlUsd: num(st.shadowSummary.netPnlUsd),
+      promotedChallengers: Array.isArray(st.shadowSummary.promotedChallengers) ? st.shadowSummary.promotedChallengers.slice(-6) : []
+    } : null
   };
   // ข้อมูลใหญ่เกิน ทิ้งกรอบเวลาเสริมก่อน แล้วค่อยกราฟ M1 (เพดานฝั่งเว็บ MAX_SNAPSHOT_CHARS = 200,000)
   for (const key of ['charts15', 'charts5', 'charts']) {
