@@ -57,15 +57,16 @@ test('Round 9: Shadow Lab blocks M1_ENGULF_BOUNCE BUY during TREND_DOWN (matches
   assert.equal(engulfBuy, undefined, 'M1_ENGULF_BOUNCE BUY must be blocked in TREND_DOWN');
 });
 
-test('Round 9: sendBotOrder rejects trade whose SL risk exceeds 15% of account balance', async () => {
+test('Round 9/20: sendBotOrder rejects trade whose SL risk exceeds 60% of account balance', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-r9-'));
   try {
     const eng = new AutoTradingEngine({ dataDir: tmpDir });
     eng.ledger = {
-      mt5Status: { balance: 10, currency: 'USD' },
+      mt5Status: { balance: 5, currency: 'USD' },
       latestAnalyses: { XAUUSD: { currentPrice: 3600 } },
       activityLog: []
     };
+    // balance $5 -> 60% = $3.00, SL risk $3.50 > $3.00 -> ต้องถูกบล็อก RISK_CAP_EXCEEDED
     const res = await eng.sendBotOrder({ symbol: 'XAUUSD', side: 'BUY', lot: 0.01, sl: 3596.5, tp: 3606 });
     assert.equal(res.ok, false);
     assert.equal(res.code, 'RISK_CAP_EXCEEDED');

@@ -4968,9 +4968,9 @@ function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
 }
 
 class AutoTradingEngine {
-  /** ส่งคำสั่งเปิดไม้ของบอท พร้อมตรวจเพดานความเสี่ยงต่อไม้ (15% ของ Balance ขั้นต่ำ $1.50) และแจ้งโหมดสัญญาณกลาง (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-19] */
+  /** ส่งคำสั่งเปิดไม้ของบอท พร้อมตรวจเพดานความเสี่ยงต่อไม้ (60% ของ Balance ขั้นต่ำ $1.50 — ปรับจาก 15% ตามมติ 29 ธ.ค. 2026 รอบที่ 20 Thanaphon Phetsuwan สั่ง เพื่อให้พอร์ตเล็กออกไม้ได้จริง) และแจ้งโหมดสัญญาณกลาง [RULE-17, RULE-19, RULE-34] */
   async sendBotOrder(params) {
-    // เพดานความเสี่ยงต่อไม้ตาม Balance จริงของบัญชี MT5 (ป้องกันพอร์ตเล็ก $10 โดนลาก 35% ในไม้เดียว)
+    // เพดานความเสี่ยงต่อไม้ตาม Balance จริงของบัญชี MT5 (ไม่เกิน 60% ของพอร์ต ขั้นต่ำ $1.50) — ซิงค์ตรงกับ Shadow Lab 100%
     const bal = Number(this.ledger?.mt5Status?.balance || 0);
     const isCent = (this.ledger?.mt5Status?.currency || this.ledger?.accountCurrency) === 'USC';
     const slPx = Number(params?.sl || 0);
@@ -4979,9 +4979,9 @@ class AutoTradingEngine {
       const lot = Math.max(0.01, Number(params?.lot || 0.01));
       const units = computePositionUnits(params.symbol, lot, isCent, refPx);
       const estRisk = Math.abs(refPx - slPx) * units;
-      const maxRisk = Math.max(isCent ? 150 : 1.5, bal * 0.15);
+      const maxRisk = Math.max(isCent ? 150 : 1.5, bal * 0.60);
       if (estRisk > maxRisk) {
-        const msg = `ข้ามไม้ ${params.symbol} (${params.side}): ความเสี่ยง SL ประมาณ ${estRisk.toFixed(2)} เกินเพดาน 15% ของพอร์ต (${maxRisk.toFixed(2)})`;
+        const msg = `ข้ามไม้ ${params.symbol} (${params.side}): ความเสี่ยง SL ประมาณ ${estRisk.toFixed(2)} เกินเพดาน 60% ของพอร์ต (${maxRisk.toFixed(2)})`;
         this.pushActivity('RISK_CAP_SKIP', params.symbol, msg);
         return { ok: false, code: 'RISK_CAP_EXCEEDED', error: msg };
       }
@@ -9626,6 +9626,8 @@ class AutoTradingEngine {
             nowMs: Date.now(),
             peakRetraceEnabled: this.ledger?.peakRetraceEnabled === true || this.ledger?.autoBrainEnabled !== false,
             slTrailEnabled: this.ledger?.slTrailEnabled === true,
+            balance: Number(this.ledger?.mt5Status?.balance || 0),
+            isCent: (this.ledger?.mt5Status?.currency || this.ledger?.accountCurrency) === 'USC',
             onSettled: ({ marketId: sMarket, planId: sPlan, sessionWindow: sWin, pnlUsd: sPnl, closedMs }) => {
               // บันทึกผลเทรดเงาเข้าสมองถาวร (.telmenty/trading/ai-memory.json) และซิงค์ขึ้นตาราง D1 agent_brain_buckets ใต้ prefix SHADOW: (28 ธ.ค. 2026) [RULE-19, RULE-23, RULE-25]
               this.recordTradeExperience({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });

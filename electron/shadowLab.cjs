@@ -116,7 +116,7 @@ function recordShadowToBrain(ledger, { marketId, planId, sessionWindow, pnlUsd, 
  *   - ปิดไม้เงาที่ชน SL/TP แล้วบันทึกเข้าสมอง + ส่ง callback onSettled เพื่อซิงค์ขึ้น D1 agent_brain_buckets
  *   - เปิดไม้เงาใหม่ครบทั้ง 5 กลยุทธ์หลัก (M1_MICRO_SR, M1_ENGULF_BOUNCE, M5_FULL_BAR, M1_WICK_SWEEP, M5_BREAKOUT_TRAIL) + สูตรท้าชิง (Challenger)
  */
-function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, minStopDist = 0, nowMs = Date.now(), onSettled = null, peakRetraceEnabled = false, slTrailEnabled = false } = {}) {
+function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread = 0, minStopDist = 0, nowMs = Date.now(), onSettled = null, peakRetraceEnabled = false, slTrailEnabled = false, balance = 0, isCent = false } = {}) {
   const mId = String(marketId || '').toUpperCase();
   const price = Number(livePrice || candles[candles.length - 1]?.close || 0);
   if (!mId || !(price > 0) || candles.length < 30) return ensureShadowState(ledger);
@@ -310,6 +310,14 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     const safeSl = clampSlToMarketCap(mId, price, sl, side);
     const minDist = Math.max(0, Number(minStopDist || 0));
     if (minDist > 0 && (Math.abs(price - safeSl) < minDist || Math.abs(tp - price) < minDist)) return;
+    // ซิงค์เพดานความเสี่ยง 60% ของ Balance ให้ตรงกับ sendBotOrder ของจริง 100% (29 ธ.ค. 2026 รอบที่ 20 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-34]
+    const safeBal = Number(balance || 0);
+    if (safeBal > 0) {
+      const usdPerPt = SHADOW_USD_PER_POINT_001[mId];
+      const estRisk = Number.isFinite(usdPerPt) ? Math.abs(price - safeSl) * usdPerPt : 0;
+      const maxRisk = Math.max(isCent ? 150 : 1.5, safeBal * 0.60);
+      if (estRisk > maxRisk) return;
+    }
     state.openOrders.push({
       id: `${mId}_${planId}_${nowMs}`,
       marketId: mId,
