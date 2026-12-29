@@ -136,6 +136,14 @@ function createEaTrader({
     const res = await mt5Profile.provisionProfileMt5({ home, profileId: pid, sourceExe });
     if (!res.ok) throw new Error(res.error);
     await killProfile(pid);
+    // คัดลอก config/servers.dat จาก MT5 ต้นฉบับ (ถ้ายังไม่มี) เพื่อให้โหมด /portable รู้จัก Server โบรกเกอร์ตอน Login ครั้งแรก (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    const srcServers = path.join(path.dirname(sourceExe), 'config', 'servers.dat');
+    const dstConfigDir = path.join(rootOf(pid), 'config');
+    const dstServers = path.join(dstConfigDir, 'servers.dat');
+    if (fs.existsSync(srcServers) && !fs.existsSync(dstServers)) {
+      await fsp.mkdir(dstConfigDir, { recursive: true }).catch(() => {});
+      await fsp.copyFile(srcServers, dstServers).catch(() => {});
+    }
     // กราฟเก่ามี EA ติดอยู่ MT5 จะเปิดคืนเอง ต้องล้างก่อนเปิดทุกครั้ง
     await fsp.rm(path.join(rootOf(pid), 'MQL5', 'Profiles', 'charts'), { recursive: true, force: true });
   }
@@ -165,10 +173,13 @@ function createEaTrader({
 
   const removeIni = (pid) => fsp.rm(path.join(rootOf(pid), 'telmenty-start.ini'), { force: true }).catch(() => {});
 
+  /** รอจน check() คืนค่าจริง โดยคุมทั้งจำนวนรอบและเวลาจริง (deadline) กันค้างเกินกำหนดเมื่อ IPC ใช้เวลาหลายวินาที (29 ธ.ค. 2026) [RULE-17] */
   async function waitFor(check, seconds) {
+    const deadline = Date.now() + Math.max(1, seconds) * 1000;
     for (let i = 0; i < seconds; i += 1) {
       const value = await check();
       if (value) return value;
+      if (Date.now() >= deadline) break;
       await wait(1000);
     }
     return null;
@@ -237,8 +248,12 @@ function createEaTrader({
     const source = anySourceExe();
     await prepare(pid, source);
     // ไม่ได้ Login จึงต้องมีข้อมูลคู่เงินตั้งต้น ไม่เช่นนั้นกราฟจะว่างและสคริปต์ไม่ทำงาน
+    // กัน EBUSY/EPERM กรณี MT5 ต้นฉบับเปิดไฟล์ Bases ค้างอยู่ (29 ธ.ค. 2026) [RULE-17]
     const bases = path.join(path.dirname(source), 'Bases');
-    if (fs.existsSync(bases)) await fsp.cp(bases, path.join(rootOf(pid), 'Bases'), { recursive: true });
+    const dstBases = path.join(rootOf(pid), 'Bases');
+    if (fs.existsSync(bases) && !fs.existsSync(dstBases)) {
+      await fsp.cp(bases, dstBases, { recursive: true }).catch((err) => logError('eaTrader:copyBases', err));
+    }
     const inspectSymbol = findInspectSymbol(bases);
     const mql = path.join(rootOf(pid), 'MQL5');
     await installEa(pid, fileId, sha256);
@@ -281,11 +296,20 @@ function createEaTrader({
     }
   }
 
-  const authOf = (pid) => ({ profileId: pid, path: exeOf(pid), allowLaunch: false, autoLaunch: false });
+  /** ส่ง login/password/server ให้ mt5Bridge เมื่อมี cred เพื่อใช้หลักการ mt5.initialize() เดียวกับ hubTrader (ไม่เก็บลง Log/ดิสก์) (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  const authOf = (pid, cred = null) => ({
+    profileId: pid,
+    path: exeOf(pid),
+    allowLaunch: false,
+    autoLaunch: false,
+    ...(cred?.login ? { login: cred.login, password: cred.password || '', server: cred.server || '' } : {})
+  });
 
-  async function connected(pid, login, seconds) {
+  async function connected(pid, credOrLogin, seconds) {
+    const cred = typeof credOrLogin === 'object' && credOrLogin ? credOrLogin : { login: String(credOrLogin || '') };
+    const login = String(cred.login || '');
     return waitFor(async () => {
-      const snap = await bridge.snapshot(authOf(pid)).catch(() => null);
+      const snap = await bridge.snapshot(authOf(pid, cred)).catch(() => null);
       return snap?.ok && String(snap.login) === login ? snap : null;
     }, seconds);
   }
@@ -296,15 +320,20 @@ function createEaTrader({
     return cred;
   }
 
-  const journalHas = async (pid, needle) => {
-    const logs = path.join(rootOf(pid), 'logs');
-    for (const name of await fsp.readdir(logs).catch(() => [])) {
-      if (decodeMt5Text(await fsp.readFile(path.join(logs, name))).includes(needle)) return true;
+  const journalHas = async (pid, matcher) => {
+    // ตรวจทั้งโฟลเดอร์ logs (Journal) และ MQL5/Logs (Experts) และรองรับทั้ง string และ RegExp (29 ธ.ค. 2026) [RULE-17]
+    const dirs = [path.join(rootOf(pid), 'logs'), path.join(rootOf(pid), 'MQL5', 'Logs')];
+    for (const dirPath of dirs) {
+      for (const name of await fsp.readdir(dirPath).catch(() => [])) {
+        if (!name.endsWith('.log')) continue;
+        const text = decodeMt5Text(await fsp.readFile(path.join(dirPath, name)).catch(() => Buffer.alloc(0)));
+        if (matcher instanceof RegExp ? matcher.test(text) : text.includes(matcher)) return true;
+      }
     }
     return false;
   };
 
-  /** เข้าบัญชีโดยยังไม่โหลด EA ก่อน เพื่อตรวจว่าเป็นบัญชีจริงหรือเดโม แล้วจึงเปิดใหม่พร้อม EA */
+  /** เข้าบัญชีโดยยังไม่โหลด EA ก่อน (เฉพาะกรณีไม่อนุญาตบัญชีจริง) เพื่อตรวจว่าเป็นบัญชีจริงหรือเดโม แล้วจึงเปิดใหม่พร้อม EA */
   async function startSession(id, job) {
     const pid = profileId(id);
     const cred = credOf(job);
@@ -320,17 +349,32 @@ function createEaTrader({
         `\ufeff${Object.entries(values).map(([k, v]) => `${oneLine(k, 'Input')}=${oneLine(v, k)}`).join('\r\n')}\r\n`, 'utf16le');
     }
     try {
-      await launch(pid, buildStartIni({ cred }));
-      const account = await connected(pid, cred.login, 120);
-      if (!account) throw new Error('เข้าบัญชี MT5 ไม่ได้ ตรวจเลขบัญชี รหัสผ่าน และชื่อ Server');
-      if (account.tradeMode !== 0 && !job.allowReal) throw new Error('บัญชีเงินจริง แต่ยังไม่ได้รับสิทธิ์ ใช้บัญชีเดโมหรือติดต่อแอดมิน');
-      await killProfile(pid);
-      await fsp.rm(path.join(rootOf(pid), 'MQL5', 'Profiles', 'charts'), { recursive: true, force: true });
+      // ถ้าบัญชีได้รับสิทธิ์เทรดเงินจริงแล้ว (เช่น Admin) ไม่ต้องเปิด MT5 สองรอบ ลดเวลาค้างหน้า STARTING (29 ธ.ค. 2026) [RULE-17]
+      if (!job.allowReal) {
+        await launch(pid, buildStartIni({ cred }));
+        await wait(3000);
+        const account = await connected(pid, cred, 120);
+        if (!account) throw new Error('เข้าบัญชี MT5 ไม่ได้ ตรวจเลขบัญชี รหัสผ่าน และชื่อ Server');
+        if (account.tradeMode !== 0) throw new Error('บัญชีเงินจริง แต่ยังไม่ได้รับสิทธิ์ ใช้บัญชีเดโมหรือติดต่อแอดมิน');
+        await killProfile(pid);
+        await fsp.rm(path.join(rootOf(pid), 'MQL5', 'Profiles', 'charts'), { recursive: true, force: true });
+      }
       await fsp.rm(path.join(rootOf(pid), 'logs'), { recursive: true, force: true });
+      // โหมด Standby (PAUSE): เปิด MT5 เชื่อมต่อบัญชีแบบยังไม่โหลด EA เพื่อดูพอร์ต/กราฟ/ปรับแต่งก่อนกดเริ่มรัน (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+      if (job.desired === 'PAUSE') {
+        await launch(pid, buildStartIni({ cred, symbol, timeframe, trading: false }));
+        await wait(3000);
+        if (!(await connected(pid, cred, 120))) throw new Error('เปิด MT5 (Standby) แล้วแต่เชื่อมต่อบัญชีไม่ได้');
+        return;
+      }
       // ส่ง ExpertParameters เฉพาะเมื่อมีค่า Input ที่ตั้งไว้ ถ้าว่างให้ MT5 ใช้ค่า Default ในไฟล์ .ex5 โดยตรง (26 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17]
       await launch(pid, buildStartIni({ cred, expert: 'telmenty\\ea', preset: hasPresetValues ? 'telmenty.set' : '', symbol, timeframe, trading: true }));
-      if (!(await connected(pid, cred.login, 90))) throw new Error('เปิด MT5 พร้อม EA แล้วแต่เชื่อมต่อบัญชีไม่ได้');
-      if (!(await waitFor(() => journalHas(pid, `expert ea (${symbol},${timeframe}) loaded successfully`), 60))) {
+      // รอให้ terminal64.exe เปิด IPC ก่อนเรียก mt5Bridge เพื่อลดโอกาส Python initialize() ค้างจนโดน TIMEOUT_KILL (29 ธ.ค. 2026) [RULE-17]
+      await wait(3000);
+      if (!(await connected(pid, cred, 120))) throw new Error('เปิด MT5 พร้อม EA แล้วแต่เชื่อมต่อบัญชีไม่ได้');
+      const escapedSym = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const loadedRe = new RegExp(`expert\\s+(?:telmenty\\\\)?ea\\s*\\(${escapedSym},${timeframe}\\)\\s+loaded successfully`, 'i');
+      if (!(await waitFor(() => journalHas(pid, loadedRe), 60))) {
         throw new Error(`โหลด EA บน ${symbol} ${timeframe} ไม่ได้ ตรวจชื่อคู่เงินของโบรกเกอร์`);
       }
     } catch (err) {
@@ -350,7 +394,8 @@ function createEaTrader({
       await fsp.rm(path.join(rootOf(pid), 'MQL5', 'Profiles', 'charts'), { recursive: true, force: true });
       try {
         await launch(pid, buildStartIni({ cred, trading: true }));
-        const snap = await connected(pid, cred.login, 90);
+        await wait(3000);
+        const snap = await connected(pid, cred, 90);
         if (!snap) throw new Error('เชื่อมต่อบัญชีเพื่อปิดไม้ไม่ได้');
         for (const o of snap.pendingOrders || []) await bridge.cancel(o.ticket, authOf(pid));
         for (const p of snap.positions || []) await bridge.close(p.ticket, authOf(pid));
@@ -364,6 +409,30 @@ function createEaTrader({
     await fsp.rm(path.dirname(rootOf(pid)), { recursive: true, force: true }).catch((err) => logError('eaTrader:cleanup', err));
   }
 
+  /** อ่าน Log ล่าสุดจากทั้ง MQL5/Logs (Experts) และ logs/ (MT5 Journal) เพื่อเก็บกระบวนการคิดและพฤติกรรมการเทรดของ EA ส่งขึ้นตาราง agent_ea_thought_logs (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25] */
+  async function readEaLogs(pid) {
+    const dirs = [
+      { dir: path.join(rootOf(pid), 'MQL5', 'Logs'), tag: 'EA' },
+      { dir: path.join(rootOf(pid), 'logs'), tag: 'MT5' }
+    ];
+    const lines = [];
+    for (const { dir, tag } of dirs) {
+      const names = (await fsp.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.log')).sort().reverse().slice(0, 1);
+      if (!names.length) continue;
+      const text = decodeMt5Text(await fsp.readFile(path.join(dir, names[0])).catch(() => Buffer.alloc(0)));
+      const recent = text.split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l && !/mcp\s+bind error|ping|authorized on|network scanning/i.test(l))
+        .slice(-20)
+        .map((l) => `[${tag}] ${l}`);
+      lines.push(...recent);
+    }
+    return lines.slice(-30);
+  }
+
+  // เก็บสถานะ Incremental History Sync ต่อ Session เพื่อไม่ดึงประวัติ 365 วันซ้ำทุก 5 วินาที (Optimize CPU/RAM/Network — 29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+  const historySyncState = new Map();
+
   async function snapshotOf(id, job) {
     const pid = profileId(id);
     const cred = credOf(job);
@@ -373,11 +442,61 @@ function createEaTrader({
     if (snap.tradeMode !== 0 && !job.allowReal) throw new Error('REAL_NOT_ALLOWED');
     const symbol = job.config.symbol;
     const bars = await bridge.candles(symbol, job.config.timeframe, 100, authOf(pid)).catch(() => null);
+    const eaLogs = await readEaLogs(pid).catch(() => []);
+
+    // Incremental History Sync: รอบแรกดึงย้อนหลัง 365 วันเพื่อเก็บช่วงพอร์ตแตกทั้งหมด แล้วส่งขึ้นทีละ 100 ไม้/รอบ
+    // รอบถัดไปดึงเฉพาะเมื่อครบ 60 วินาที หรือจำนวนไม้เปิดลดลง (เพิ่งปิดไม้) โดยดึงแค่ 5 นาทีล่าสุด ไม่หน่วง MT5 (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const openCount = (snap.positions || []).length;
+    let hState = historySyncState.get(id);
+    if (!hState) {
+      hState = { lastFetchMs: 0, maxClosedSec: 0, lastOpenCount: openCount, sentTickets: new Set(), queue: [] };
+      historySyncState.set(id, hState);
+    }
+    const positionClosed = openCount < hState.lastOpenCount;
+    hState.lastOpenCount = openCount;
+    const needFetch = typeof bridge.historyPositions === 'function' && (
+      hState.lastFetchMs === 0 || positionClosed || (nowMs - hState.lastFetchMs >= 60_000)
+    );
+    if (needFetch) {
+      const fromTs = hState.maxClosedSec > 0 ? Math.max(0, hState.maxClosedSec - 300) : (nowSec - 365 * 86400);
+      const histRes = await bridge.historyPositions(fromTs, nowSec + 86400, authOf(pid)).catch(() => null);
+      hState.lastFetchMs = nowMs;
+      if (Array.isArray(histRes?.positions)) {
+        for (const d of histRes.positions) {
+          const tk = String(d.ticket || d.order || d.positionId || '');
+          if (!tk || hState.sentTickets.has(tk)) continue;
+          hState.sentTickets.add(tk);
+          const cSec = Number(d.closeTime || 0);
+          if (cSec > hState.maxClosedSec) hState.maxClosedSec = cSec;
+          hState.queue.push(d);
+        }
+      }
+    }
+    // ส่งทีละ 100 รายการต่อรอบ Sync เพื่อไม่ให้ Payload ใหญ่หรือหน่วง Server
+    const batchHistory = hState.queue.length > 0 ? hState.queue.splice(0, 100) : [];
+
     return {
       login: String(snap.login), server: snap.server, real: snap.tradeMode !== 0, balance: snap.balance, equity: snap.equity, currency: snap.currency,
       positions: (snap.positions || []).slice(0, 50).map((p) => ({
         ticket: p.ticket, market: p.symbol, side: p.side, lot: p.volume, profit: p.profit, entry: p.priceOpen, stopLoss: p.sl, takeProfit: p.tp
       })),
+      history: batchHistory.map((d) => ({
+        ticket: String(d.ticket || d.order || d.positionId || ''),
+        symbol: String(d.symbol || symbol),
+        side: String(d.side || d.type || ''),
+        lot: Number(d.volume || d.lot || 0),
+        entry: Number(d.openPrice || d.entryPrice || d.priceOpen || d.price || 0),
+        exit: Number(d.closePrice || d.exitPrice || d.priceClose || d.price || 0),
+        sl: Number(d.sl || 0),
+        tp: Number(d.tp || 0),
+        profit: Number(d.netProfit ?? d.profit ?? 0),
+        openedAt: d.openTime ? Number(d.openTime) * 1000 : Number(d.openedAt || d.openTimeMs || 0),
+        closedAt: d.closeTime ? Number(d.closeTime) * 1000 : Number(d.closedAt || d.closeTimeMs || Date.now()),
+        comment: String(d.comment || '')
+      })).filter((d) => d.ticket),
+      eaLogs,
       charts: { [symbol]: (bars?.candles || []).map((c) => [Math.floor(Date.parse(c.openTime) / 1000), c.open, c.high, c.low, c.close]) }
     };
   }
@@ -386,23 +505,26 @@ function createEaTrader({
   function drive(job) {
     const rt = runtime.get(job.id) || { status: 'STARTING', error: '', snapshot: {}, busy: false };
     runtime.set(job.id, rt);
+    const isActive = job.desired === 'RUN' || job.desired === 'PAUSE';
     // หยุดสำเร็จแล้วแต่เว็บยังไม่รับรายงาน ห้ามสั่งหยุด/ปิดไม้ซ้ำ
-    if (rt.busy || (rt.status === 'STOPPED' && job.desired !== 'RUN')) return;
+    if (rt.busy || (rt.status === 'STOPPED' && !isActive)) return;
     const saved = cfg.sessions[job.id];
-    const next = { ...saved, ...job, credEnc: job.credEnc || saved?.credEnc || '', running: saved?.running === true, runningRevision: saved?.runningRevision };
+    const next = { ...saved, ...job, credEnc: job.credEnc || saved?.credEnc || '', running: saved?.running === true, runningRevision: saved?.runningRevision, runningDesired: saved?.runningDesired };
     cfg.sessions[job.id] = next;
     save();
     const work = async () => {
-      if (job.desired !== 'RUN') {
+      if (!isActive) {
         await stopSession(job.id, next, job.desired === 'CLOSE_ALL');
         rt.status = 'STOPPED';
         rt.error = '';
         next.running = false;
-      } else if (!next.running || next.runningRevision !== job.revision) {
+      } else if (!next.running || next.runningRevision !== job.revision || next.runningDesired !== job.desired) {
         rt.status = 'STARTING';
         await startSession(job.id, next);
-        Object.assign(next, { running: true, runningRevision: job.revision });
+        Object.assign(next, { running: true, runningRevision: job.revision, runningDesired: job.desired });
         save();
+        // ดึงข้อมูลบัญชีและกราฟทันทีหลังเปิด MT5 สำเร็จ หน้าเว็บจะได้ไม่ค้าง 0.00 (29 ธ.ค. 2026) [RULE-17]
+        rt.snapshot = await snapshotOf(job.id, next).catch(() => rt.snapshot);
         rt.status = 'RUNNING';
         rt.error = '';
       } else if (!(await listPids(exeOf(profileId(job.id)))).length) {
@@ -418,7 +540,7 @@ function createEaTrader({
       rt.error = err.message;
       logError('eaTrader:session', err);
       // ปิดไม้ไม่สำเร็จหรืออ่านข้อมูลพลาดชั่วคราวให้ลองใหม่ ส่วนเปิดไม่ได้หรือใช้บัญชีจริงโดยไม่มีสิทธิ์ให้จบ
-      if (job.desired === 'RUN' && (rt.status === 'STARTING' || err.message === 'REAL_NOT_ALLOWED')) {
+      if (isActive && (rt.status === 'STARTING' || err.message === 'REAL_NOT_ALLOWED')) {
         await killProfile(profileId(job.id)).catch(() => {});
         rt.status = 'FAILED';
         next.running = false;

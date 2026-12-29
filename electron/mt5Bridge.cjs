@@ -926,9 +926,12 @@ function pumpMt5DaemonQueue(daemonKey = 'default') {
   }
 }
 
-/** Daemon ที่เพิ่งเกิดต้อง mt5.initialize() ก่อน (ได้ถึง ~40 วิ) จึงให้เวลาคำสั่งแรกอย่างน้อย 45 วิ */
+/**
+ * Daemon ที่เพิ่งเกิดต้อง mt5.initialize() ก่อน (default timeout ของ MetaTrader5 Python คือ 60 วิ)
+ * จึงต้องให้เวลาคำสั่งแรกอย่างน้อย 65 วิ เพื่อไม่ให้ Node ยิง SIGTERM/TIMEOUT_KILL ตัดหน้า Python (29 ธ.ค. 2026) [RULE-17]
+ */
 function resolveMt5ExecTimeoutMs(timeoutMs, warm) {
-  return warm ? timeoutMs : Math.max(timeoutMs, 45_000);
+  return warm ? timeoutMs : Math.max(timeoutMs, 65_000);
 }
 
 function runMt5BridgeCommand(payload = {}, timeoutMs = 10_000) {

@@ -4196,6 +4196,8 @@ function ensureHubTrader() {
     },
     bridge: {
       snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
+      // ดึงประวัติไม้ที่ปิดแล้วจาก MT5 ส่งขึ้นตาราง agent_ea_trade_history (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+      historyPositions: (fromTs, toTs, auth) => mt5BridgeApi.getMt5HistoryPositions(fromTs, toTs, auth),
       close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),
       cancel: (ticket, auth) => mt5BridgeApi.cancelMt5PendingOrder(ticket, auth),
       setSl: (ticket, price, auth) => mt5BridgeApi.modifyMt5PositionStrict(ticket, price, auth),
@@ -4249,6 +4251,8 @@ function ensureEaTrader() {
     },
     bridge: {
       snapshot: (auth) => mt5BridgeApi.getMt5OrderManagerSnapshot(auth),
+      // ดึงประวัติไม้ที่ปิดแล้วจาก MT5 ส่งขึ้นตาราง agent_ea_trade_history (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+      historyPositions: (fromTs, toTs, auth) => mt5BridgeApi.getMt5HistoryPositions(fromTs, toTs, auth),
       close: (ticket, auth) => mt5BridgeApi.closeMt5Position(ticket, auth),
       cancel: (ticket, auth) => mt5BridgeApi.cancelMt5PendingOrder(ticket, auth),
       candles: (symbol, tf, count, auth) => mt5BridgeApi.getMt5Candles(symbol, tf, count, auth)
@@ -5168,31 +5172,33 @@ ipcMain.handle('app:prepareForUpdate', async () => {
 // ไฟล์จำสถานะ Server (EA Telment / EA For You) ที่เปิดอยู่ก่อนกดอัปเดต เพื่อปิดชั่วคราวแล้วเปิดกลับอัตโนมัติหลังอัปเดต (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19]
 const UPDATE_SERVER_RESUME_FILE = path.join(os.homedir(), '.telmenty', 'update-server-resume.json');
 
-/** ปิด Server ที่เปิดอยู่ (Hub Trader / EA For You) ชั่วคราวก่อนติดตั้งอัปเดต พร้อมบันทึกสถานะลง ~/.telmenty (21 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-19] */
+/** ปิด Hub Trader ชั่วคราวก่อนติดตั้งอัปเดต แต่ปล่อย EA ของลูกค้า (auto-your-trade) รันต่อใน MT5 โดยหยุดแค่ Timer Sync (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17, RULE-19] */
 async function suspendServersForUpdate() {
   const hub = ensureHubTrader();
   const ea = ensureEaTrader();
   const hubState = hub.getState();
-  const eaState = ea.getState();
   const hubWasOn = Boolean(hub.isEnabled());
   const eaWasOn = Boolean(ea.isEnabled());
-  if (!hubWasOn && !eaWasOn) return { hubWasOn: false, eaWasOn: false };
+  if (!hubWasOn && !eaWasOn) return { hubWasOn: false, eaWasOn: false, eaPausedSync: false };
+
+  // สำหรับ auto-your-trade (eaTrader): ห้ามปิด MT5 ของลูกค้าตอนอัปเดต ให้หยุดแค่ Timer Sync เพื่อไม่ให้ EA ลูกค้าสะดุด
+  // เมื่อโปรแกรมเปิดใหม่หลังอัปเดต ensureEaTrader().start() จะอ่าน state.json เดิมแล้วกลับมา Sync ต่อทันที
+  if (eaWasOn) {
+    try { ea.stop(); } catch (err) { logAppError('update:pauseEaSync', err); }
+  }
 
   const payload = {
     hubTrader: hubWasOn,
     hubServerName: hubState?.serverName || '',
-    eaTrader: eaWasOn,
-    eaServerName: eaState?.serverName || '',
+    eaTrader: false,
+    eaPausedSync: eaWasOn,
     savedAt: Date.now()
   };
-  await fs.mkdir(path.dirname(UPDATE_SERVER_RESUME_FILE), { recursive: true });
-  await fs.writeFile(UPDATE_SERVER_RESUME_FILE, JSON.stringify(payload, null, 2), 'utf8');
 
   if (hubWasOn) {
+    await fs.mkdir(path.dirname(UPDATE_SERVER_RESUME_FILE), { recursive: true });
+    await fs.writeFile(UPDATE_SERVER_RESUME_FILE, JSON.stringify(payload, null, 2), 'utf8');
     await hub.setEnabled(false).catch((err) => logAppError('update:suspendHubTrader', err));
-  }
-  if (eaWasOn) {
-    await ea.setEnabled(false).catch((err) => logAppError('update:suspendEaTrader', err));
   }
   return payload;
 }
@@ -5252,16 +5258,29 @@ ipcMain.handle('app:installUpdate', async (_event, { downloadUrl = '', fileName 
     return { ok: true, external: true };
   }
   if (res.filePath) {
-    // ปิด Server ที่เปิดอยู่ (EA Telment / EA For You) อัตโนมัติก่อนเปิดไฟล์ติดตั้ง และจำสถานะไว้เปิดกลับหลังอัปเดต (21 ธ.ค. 2026 ผู้ใช้สั่ง)
-    const suspended = await suspendServersForUpdate().catch((err) => {
-      logAppError('update:suspendServers', err);
-      return { hubTrader: false, eaTrader: false };
-    });
+    const sendStage = (stage) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed()) w.webContents.send('app:updateProgress', { pct: 100, stage });
+      }
+    };
+    sendStage('ดาวน์โหลดเสร็จแล้ว กำลังหยุด EA Server...');
+    // ปิด Server ที่เปิดอยู่ (EA Telment / EA For You) อัตโนมัติก่อนเปิดไฟล์ติดตั้ง พร้อม Timeout 8 วินาทีกันค้างหน้า 100% (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17]
+    const suspended = await Promise.race([
+      suspendServersForUpdate().catch((err) => {
+        logAppError('update:suspendServers', err);
+        return { hubTrader: false, eaTrader: false };
+      }),
+      new Promise((resolve) => setTimeout(() => resolve({ hubTrader: false, eaTrader: false, timedOut: true }), 8000))
+    ]);
+    sendStage('กำลังเปิดไฟล์ติดตั้ง...');
     const openErr = await shell.openPath(res.filePath);
     if (openErr) {
-      // เปิดไฟล์ติดตั้งไม่สำเร็จ → เปิด Server กลับคืนให้ทำงานต่อทันที
+      // เปิดไฟล์ติดตั้งไม่สำเร็จ → เปิด Server และ Timer Sync กลับคืนให้ทำงานต่อทันที
       if (suspended?.hubTrader || suspended?.eaTrader) {
         await resumeServersAfterUpdate().catch(() => {});
+      }
+      if (suspended?.eaPausedSync) {
+        try { ensureEaTrader().start(); } catch { /* ignore */ }
       }
       return { ok: false, error: openErr };
     }

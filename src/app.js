@@ -4385,11 +4385,12 @@ function initCloudAuthUi() {
     }
   };
   api.onAppUpdateProgress?.((p) => {
-    if (updateBtn && p?.pct) updateBtn.dataset.tip = `กำลังดาวน์โหลดอัปเดต ${p.pct}%`;
+    const text = p?.stage ? p.stage : (p?.pct ? `กำลังดาวน์โหลดอัปเดต ${p.pct}% ...` : '');
+    if (updateBtn && text) updateBtn.dataset.tip = text;
     const fProg = $('force-update-progress');
-    if (fProg && p?.pct) {
+    if (fProg && text) {
       fProg.classList.remove('hidden');
-      fProg.textContent = `กำลังดาวน์โหลดอัปเดต ${p.pct}% ...`;
+      fProg.textContent = text;
     }
   });
   updateBtn?.addEventListener('click', () => runAppUpdateCheck(true));

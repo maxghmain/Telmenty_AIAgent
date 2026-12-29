@@ -473,11 +473,14 @@ function createHubTrader({ adminLogins = async () => [],
   });
   const copyOn = () => hubOptions?.copySignals === true;
 
-  /** ต้นทางสัญญาณ = Session ของ User Admin บนเว็บ (ชื่อ admin ก่อน ไม่มีก็คนที่เข้ามาก่อน) (20 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17] */
+  /** ต้นทางสัญญาณ = Session ของ User ที่ Admin เลือกใน agent_hub_signal (signalSourceUserId) หรือ Admin คนแรกที่พร้อม (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17][RULE-25] */
   function masterId() {
+    // Admin เลือกต้นทางไว้ในตาราง agent_hub_signal: จับคู่จาก userId โดยตรงไม่ต้องรอ r.isAdmin ป้องกัน Admin บัญชีจริงโดนจับเข้า copyMode คัดลอกตัวเอง
+    if (signalSourceUserId) {
+      const picked = Object.entries(cfg.sessions).find(([, r]) => r.ready && String(r.userId || '') === String(signalSourceUserId));
+      return picked?.[0] || '';
+    }
     const admins = Object.entries(cfg.sessions).filter(([, r]) => r.isAdmin === true && r.ready);
-    // Admin เลือกต้นทางไว้: ใช้เฉพาะบัญชีนั้น ถ้าไม่ได้อยู่เครื่องนี้ = คืนว่าง แล้ว readMaster จะอ่านภาพจากเว็บแทน
-    if (signalSourceUserId) return admins.find(([, r]) => r.userId === signalSourceUserId)?.[0] || '';
     admins.sort(([, a], [, b]) => (b.username === 'admin') - (a.username === 'admin') || (a.createdAt || 0) - (b.createdAt || 0));
     return admins[0]?.[0] || '';
   }
