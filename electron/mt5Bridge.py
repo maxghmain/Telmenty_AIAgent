@@ -1156,6 +1156,9 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 eff_tp_dist = max(req_tp_dist, min_stop_dist)
                 tp = round(price + eff_tp_dist if side == "BUY" else price - eff_tp_dist, digits)
             filling_modes = _get_supported_filling_modes(mt5, sym_info)
+            # กรอง Order Comment ประจำบัญชี (ASCII ไม่เกิน 31 ตัวอักษรตามข้อกำหนด MT5) (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-6, RULE-17]
+            raw_comment = str(payload.get("comment") or "").strip()
+            safe_comment = "".join(ch for ch in raw_comment if 32 <= ord(ch) <= 126)[:31] or "TelmentyAI"
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": sym,
@@ -1166,7 +1169,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "tp": tp,
                 "deviation": 30,
                 "magic": 20261130,
-                "comment": "TelmentyAI",
+                "comment": safe_comment,
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": filling_modes[0],
             }
@@ -1321,7 +1324,7 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                 "tp": tp,
                 "deviation": 30,
                 "magic": 20261130,
-                "comment": "TelmentyAI_Pending",
+                "comment": "".join(ch for ch in str(payload.get("comment") or "").strip() if 32 <= ord(ch) <= 126)[:31] or "TelmentyAI_Pending",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_RETURN,
             })

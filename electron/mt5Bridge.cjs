@@ -1012,14 +1012,14 @@ async function checkMt5Status(auth = {}, { allowLaunch = true } = {}) {
   };
 }
 
-async function sendMt5Order({ symbol, side, lot = 0.01, sl = 0, tp = 0, ...auth }) {
+async function sendMt5Order({ symbol, side, lot = 0.01, sl = 0, tp = 0, comment = '', ...auth }) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
-  return await runMt5BridgeCommand({ action: 'order_send', symbol, side, lot, sl, tp, ...auth }, timeoutMs);
+  return await runMt5BridgeCommand({ action: 'order_send', symbol, side, lot, sl, tp, comment, ...auth }, timeoutMs);
 }
 
-async function sendMt5PendingOrder({ symbol, orderType = 'BUY_LIMIT', lot = 0.01, price = 0, sl = 0, tp = 0, ...auth }) {
+async function sendMt5PendingOrder({ symbol, orderType = 'BUY_LIMIT', lot = 0.01, price = 0, sl = 0, tp = 0, comment = '', ...auth }) {
   const timeoutMs = (auth && auth.login) ? 35_000 : 18_000;
-  return await runMt5BridgeCommand({ action: 'send_pending_order', symbol, orderType, lot, price, sl, tp, ...auth }, timeoutMs);
+  return await runMt5BridgeCommand({ action: 'send_pending_order', symbol, orderType, lot, price, sl, tp, comment, ...auth }, timeoutMs);
 }
 
 async function cancelMt5PendingOrder(ticket, auth = {}) {

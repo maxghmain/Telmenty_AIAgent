@@ -647,6 +647,7 @@ function createHubTrader({ adminLogins = async () => [],
       markets: shownMarkets(st),
       lotCap: normalizeMaxLot(rec?.maxLot),
       minLot: Number(st.minLot || 0.01),
+      orderComment: String(st.orderComment || ''),
       maxLot: Number(st.maxLot || 0.01),
       note: rec?.sharedAccount ? SHARED_NOTE : !res?.ok ? String(res?.error || 'ติดต่อ MT5 ไม่ได้')
         : rec?.copyMode && !copier.status().ok ? 'รอสัญญาณกลาง: เครื่อง Server ยังอ่านบัญชี Admin ไม่ได้' : '',
@@ -824,7 +825,7 @@ function createHubTrader({ adminLogins = async () => [],
       if (prefs) {
         const cap = cfg.sessions[id].maxLot;
         const minLot = Math.min(cap, normalizeMaxLot(prefs.minLot));
-        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot });
+        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, normalizeMaxLot(prefs.maxLot)), lotSize: minLot, ...(typeof prefs.orderComment === 'string' ? { orderComment: prefs.orderComment } : {}) });
         if (Array.isArray(prefs.markets) && prefs.markets.length) await eng.setEnabledMarkets(prefs.markets.map(String));
       }
       await applyOptions(eng, id);
@@ -961,7 +962,7 @@ function createHubTrader({ adminLogins = async () => [],
         const cap = normalizeMaxLot(cfg.sessions[id].maxLot);
         const minLot = Math.min(cap, Number(p.minLot));
         await eng.setEnabledMarkets(Array.isArray(p.markets) ? p.markets : []);
-        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, Number(p.maxLot)), lotSize: minLot });
+        await eng.setStrategyConfig({ minLot, maxLot: Math.min(cap, Number(p.maxLot)), lotSize: minLot, ...(typeof p.orderComment === 'string' ? { orderComment: p.orderComment } : {}) });
         return;
       }
       case 'SET_SL': {

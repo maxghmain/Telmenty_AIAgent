@@ -4994,7 +4994,10 @@ class AutoTradingEngine {
     }
     let res = null;
     try {
-      res = await sendMt5Order(params);
+      // แนบ Order Comment ประจำบัญชี (เช่น TFX-RS2TR) เข้า MT5 ทุกออเดอร์ (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19]
+      const accountComment = String(this.ledger?.orderComment || '').replace(/[^\x20-\x7E]/g, '').trim().slice(0, 31);
+      const effectiveParams = accountComment && !params?.comment ? { ...params, comment: accountComment } : params;
+      res = await sendMt5Order(effectiveParams);
       return res;
     } finally {
       settle?.(res);
@@ -6366,7 +6369,11 @@ class AutoTradingEngine {
   /**
    * ตั้งค่า Fractals Period และช่วงขนาด Lot (Min Lot – Max Lot) บนกรอบเวลา 5M (2 ธ.ค. ผู้ใช้สั่ง)
    */
-  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout, m1Engulf, autoBrain } = {}) {
+  async setStrategyConfig({ lotSize, minLot, maxLot, fractalPeriod, minProfitTarget, scanIntervalMs, chaseGuard, slReverse, cloudGuard, srStop, peakRetrace, wedgeWait, trendLine, trendMode, inverseMode, bearSell, confirmClose, slTrail, aiPlan, peakClose, reverseFlip, levelWait, closeGuard, fullBar, microSr, wickSweep, breakout, m1Engulf, autoBrain, orderComment } = {}) {
+    if (typeof orderComment === 'string') {
+      // บันทึก Order Comment ประจำบัญชีลง .telmenty (ASCII สูงสุด 31 ตัวอักษรตามข้อกำหนด MT5) (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19]
+      this.ledger.orderComment = orderComment.replace(/[^\x20-\x7E]/g, '').trim().slice(0, 31);
+    }
     if (typeof autoBrain === 'boolean') this.ledger.autoBrainEnabled = autoBrain;
     if (typeof peakRetrace === 'boolean') this.ledger.peakRetraceEnabled = peakRetrace;
     if (typeof breakout === 'boolean') this.ledger.breakoutEnabled = breakout;
