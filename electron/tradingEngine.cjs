@@ -4970,6 +4970,15 @@ function buildAiComparisonTag(aiDisplayEntry, tradeSide = '', stage = 'ENTRY') {
 class AutoTradingEngine {
   /** ส่งคำสั่งเปิดไม้ของบอท พร้อมตรวจเพดานความเสี่ยงต่อไม้ (60% ของ Balance ขั้นต่ำ $1.50 — ปรับจาก 15% ตามมติ 29 ธ.ค. 2026 รอบที่ 20 Thanaphon Phetsuwan สั่ง เพื่อให้พอร์ตเล็กออกไม้ได้จริง) และแจ้งโหมดสัญญาณกลาง [RULE-17, RULE-19, RULE-34] */
   async sendBotOrder(params) {
+    // พักคู่เงินนั้น 1 นาที (60s) หลังเพิ่งโดน SL กันเปิดสวนใน 2 วินาทีตอนตลาดสะบัด Whipsaw (29 ธ.ค. 2026 รอบที่ 23 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-34]
+    const symKey = String(params?.symbol || '').toUpperCase();
+    const lastSlAt = Number(this.ledger?.lastSlAtByMarket?.[symKey] || 0);
+    if (symKey && lastSlAt > 0 && (Date.now() - lastSlAt) < 60_000) {
+      const waitSec = Math.max(1, Math.ceil((60_000 - (Date.now() - lastSlAt)) / 1000));
+      const msg = `พัก ${symKey} หลังโดน SL อีก ${waitSec} วินาที (กันตลาดสะบัด)`;
+      this.pushActivity('POST_SL_COOLDOWN', symKey, msg);
+      return { ok: false, code: 'POST_SL_COOLDOWN', error: msg };
+    }
     // เพดานความเสี่ยงต่อไม้ตาม Balance จริงของบัญชี MT5 (ไม่เกิน 60% ของพอร์ต ขั้นต่ำ $1.50) — ซิงค์ตรงกับ Shadow Lab 100%
     const bal = Number(this.ledger?.mt5Status?.balance || 0);
     const isCent = (this.ledger?.mt5Status?.currency || this.ledger?.accountCurrency) === 'USC';
@@ -5233,6 +5242,12 @@ class AutoTradingEngine {
 
   /** ส่งประวัติ Order ขึ้นตาราง agent_trade_orders ถ้าไม่สำเร็จเก็บเข้าคิวใน .telmenty [RULE-19, RULE-25] */
   async deliverTradeOrder(entry) {
+    const closeReason = String(entry?.closeReason || '');
+    const mKey = String(entry?.marketId || entry?.symbol || '').toUpperCase();
+    if (mKey && (closeReason === 'MT5_SL_HIT' || closeReason === 'MT5_STOP_OUT_HIT')) {
+      if (!this.ledger.lastSlAtByMarket || typeof this.ledger.lastSlAtByMarket !== 'object') this.ledger.lastSlAtByMarket = {};
+      this.ledger.lastSlAtByMarket[mKey] = Date.now();
+    }
     const res = await Promise.resolve(this.pushCloudTradeOrder(entry)).catch(() => null);
     if (res?.ok) return this.flushPendingOrders();
     await enqueueOrder(this.dataDir, entry, this.getCloudOwnerId())

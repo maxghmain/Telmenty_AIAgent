@@ -178,6 +178,11 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
 
     if (hitSl || hitTp || hitAutoBe || hitTrail || hitPeakRetrace || hitColorFlip || expired) {
       // แก้บั๊ก SHADOW_AUTO_BE ติดลบ -$1.02 (29 ธ.ค. 2026 รอบที่ 19): ใช้ราคาจุด SL กันทุน (entryPrice + dir * beFloorDist) เหมือน MT5 Server-side SL จริง [RULE-17, RULE-28]
+      if (hitSl) {
+        // พักคู่เงินนั้น 1 นาที (60s) หลังโดน SL กันตลาดสะบัด Whipsaw ซิงค์ตรงกับ Live 100% (29 ธ.ค. 2026 รอบที่ 23 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-34]
+        if (!state.lastSlAtByMarket || typeof state.lastSlAtByMarket !== 'object') state.lastSlAtByMarket = {};
+        state.lastSlAtByMarket[mId] = nowMs;
+      }
       const exitPrice = hitSl
         ? ord.sl
         : (hitTp
@@ -288,6 +293,8 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   const openShadow = (planId, side, sl, tp) => {
     // ขยายเพดาน openOrders เป็น 150 และ lastBar เป็น 250 เพื่อรองรับ Global Strategy Arena (16 กลยุทธ์ x 6 คู่เงิน) พร้อมกัน (28 ธ.ค. 2026 รอบที่ 13) [RULE-17]
     if (state.openOrders.length >= 150) return;
+    // พักคู่เงินนั้น 1 นาทีหลังโดน SL (ซิงค์ตรงกับ sendBotOrder ของจริง 100%) (29 ธ.ค. 2026 รอบที่ 23) [RULE-34]
+    if (nowMs - Number(state.lastSlAtByMarket?.[mId] || 0) < 60_000) return;
     if (planId === 'GLOBAL_BOUNDED_GRID') {
       // ปลดล็อกเฉพาะ GLOBAL_BOUNDED_GRID ให้เปิดซ้อนได้สูงสุด 3 ไม้ต่อคู่เงิน (ห่างกันขั้นละ 0.8 ATR ฝั่งเดียวกัน) (28 ธ.ค. 2026 รอบที่ 13) [RULE-17, RULE-28]
       const gridOpen = state.openOrders.filter((o) => o.marketId === mId && o.planId === planId);
