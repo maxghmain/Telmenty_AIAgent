@@ -7882,7 +7882,10 @@ class AutoTradingEngine {
       const chaseRes = evaluateChaseGuard({ marketId, side, price, closedCandles: candles.slice(0, -1) });
       if (chaseRes?.blocked) return say(chaseRes.reason || `ข้าม ${side}: กันไล่ราคา`);
     }
-    if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) return say('ส่งคำสั่งไม่สำเร็จเมื่อครู่ รอลองใหม่');
+    if (nowMs - Number(this.breakoutErrAt[marketId] || 0) < M1_ENGULF_BOUNCE_CONFIG.errorCooldownMs) {
+      const lastReason = this.breakoutErrMsg?.[marketId];
+      return say(lastReason ? `งดเข้าชั่วคราว: ${lastReason}` : 'ส่งคำสั่งไม่สำเร็จเมื่อครู่ รอลองใหม่');
+    }
     if (!this.tradableMarkets().includes(marketId)) return say('คู่นี้ยังเทรดไม่ได้ตอนนี้');
 
     const lot = Math.max(0.01, Number(this.ledger.minLot || 0.01));
@@ -7895,11 +7898,13 @@ class AutoTradingEngine {
     let mt5Ticket = null;
     let brokerSymbol = marketId;
     if (isMt5) {
-      const res = await this.sendBotOrder({ symbol: marketId, side, lot, sl, tp, ...(mt5Auth || {}) })
+      const res = await this.sendBotOrder({ symbol: marketId, side, lot, price: entryPrice, sl, tp, ...(mt5Auth || {}) })
         .catch((e) => ({ ok: false, error: e?.message || 'MT5 order failed' }));
       if (!res?.ok) {
         this.breakoutErrAt[marketId] = nowMs;
         const msg = String(res?.error || res?.code || 'MT5 error');
+        if (!this.breakoutErrMsg) this.breakoutErrMsg = {};
+        this.breakoutErrMsg[marketId] = msg.slice(0, 100);
         this.pushActivity('MT5_ERROR', marketId, `เปิด ${side} (M5 Breakout) ไม่สำเร็จ: ${msg}`);
         this.logError('trading:breakoutOrder', new Error(msg), { marketId, side, lot });
         return say(`เปิด ${side} ไม่สำเร็จ: ${msg.slice(0, 120)}`);
@@ -8206,8 +8211,8 @@ class AutoTradingEngine {
         }
       }
 
-      // Universal Auto Break-Even & Software Profit-Protection Guard (29 ธ.ค. 2026 รอบที่ 15 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]:
-      // 1) Universal Auto-BE: เมื่อราคาวิ่งบวกถึง >= 60% ของระยะ SL ให้เลื่อน SL มาที่ Entry + Spread (be_reached = 1) เพื่อกันไม้ที่บวกแรงแล้วกลับไปโดน SL เต็มๆ
+      // Universal Auto Break-Even & Software Profit-Protection Guard (29 ธ.ค. 2026 รอบที่ 15 & 17 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]:
+      // 1) Universal Auto-BE: ทำงานกับทุกกลยุทธ์ 100% (ไม่เว้น srManaged) เมื่อราคาวิ่งบวก >= 60% ของระยะ SL หรือกำไรสูงสุด >= $1.00 -> เลื่อน SL มาที่ Entry + Spread (be_reached = 1)
       // 2) Profit-Protection Guard: ล็อกกำไรขั้นต่ำไม่ต่ำกว่า 35% ของ MFE สูงสุด (ไม่ปิดทิ้งตอนเหลือแค่ +$0.09 หลังเคยบวก +$2.59)
       const guardTrailDist = Number(slSettings?.trailDistance || 0);
       const guardPipSize = Number(slSettings?.pipSize || Math.pow(10, -spec.decimals));
@@ -8216,7 +8221,9 @@ class AutoTradingEngine {
       const curSlInLoss = pos.side === 'BUY'
         ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
         : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
-      if (!pos.srManaged && curSlInLoss && guardSlDist > 0 && Number(pos.mfePoints || 0) >= guardSlDist * 0.60) {
+      const mfeUsdNow = Number(pos.mfePoints || 0) * Number(pos.lot || 0.01) * getValuePerLotPerPoint(marketId);
+      const hitBeTrigger = (guardSlDist > 0 && Number(pos.mfePoints || 0) >= guardSlDist * 0.60) || mfeUsdNow >= 1.0;
+      if (curSlInLoss && hitBeTrigger) {
         const beBuf = Math.max(guardPipSize * 2, guardSpread * 1.2);
         const beSl = Number((pos.side === 'BUY'
           ? (Number(pos.entryPrice) + beBuf)
@@ -11814,8 +11821,9 @@ class AutoTradingEngine {
             const btCurSlInLoss = openPos.side === 'BUY'
               ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
               : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
-            // ซิงค์ Universal Auto Break-Even (60% ของระยะ SL) ให้ตรง Live 100% (29 ธ.ค. 2026 รอบที่ 15) [RULE-17, RULE-28]
-            if (!openPos.srManaged && btCurSlInLoss && btGuardSlDist > 0 && openPos.mfePoints >= btGuardSlDist * 0.60) {
+            // ซิงค์ Universal Auto Break-Even (60% ของระยะ SL หรือ MFE >= $1.00 สำหรับทุกกลยุทธ์ไม่เว้น srManaged) ให้ตรง Live 100% (29 ธ.ค. 2026 รอบที่ 17) [RULE-17, RULE-28]
+            const btMfeUsd = Number(openPos.mfePoints || 0) * Number(openPos.units || 0);
+            if (btCurSlInLoss && ((btGuardSlDist > 0 && openPos.mfePoints >= btGuardSlDist * 0.60) || btMfeUsd >= 1.0)) {
               const btBeBuf = Math.max(btPipSize * 2, btSpread * 1.2);
               openPos.stopLoss = Number((openPos.side === 'BUY'
                 ? (Number(openPos.entryPrice) + btBeBuf)
