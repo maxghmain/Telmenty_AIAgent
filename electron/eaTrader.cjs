@@ -18,6 +18,8 @@ const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** MT5 เขียนไฟล์เป็น UTF-16 LE มี BOM บ้าง เป็น ANSI บ้าง */
+const DEAL_REASON_EXPERT = 3; // MT5: Deal ที่เปิดโดย Expert Advisor
+
 function decodeMt5Text(buf) {
   return buf[0] === 0xff && buf[1] === 0xfe ? buf.subarray(2).toString('utf16le') : buf.toString('utf8');
 }
@@ -444,32 +446,36 @@ function createEaTrader({
     const bars = await bridge.candles(symbol, job.config.timeframe, 100, authOf(pid)).catch(() => null);
     const eaLogs = await readEaLogs(pid).catch(() => []);
 
-    // Incremental History Sync: รอบแรกดึงย้อนหลัง 365 วันเพื่อเก็บช่วงพอร์ตแตกทั้งหมด แล้วส่งขึ้นทีละ 100 ไม้/รอบ
-    // รอบถัดไปดึงเฉพาะเมื่อครบ 60 วินาที หรือจำนวนไม้เปิดลดลง (เพิ่งปิดไม้) โดยดึงแค่ 5 นาทีล่าสุด ไม่หน่วง MT5 (29 ธ.ค. 2026 ผู้ใช้สั่ง) [RULE-17][RULE-25]
+    // ประวัติเก็บเฉพาะไม้ที่ EA เปิดหลังเริ่มรัน ไม่เอาประวัติเก่าหรือไม้เปิดมือมานับเป็นผลของ EA (29 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ)
+    // ดึงเมื่อครบ 60 วินาทีหรือจำนวนไม้เปิดลดลง ส่งขึ้นตาราง agent_ea_trade_history ทีละ 100 ไม้/รอบ [RULE-17][RULE-25]
     const nowMs = Date.now();
     const nowSec = Math.floor(nowMs / 1000);
     const openCount = (snap.positions || []).length;
     let hState = historySyncState.get(id);
     if (!hState) {
-      hState = { lastFetchMs: 0, maxClosedSec: 0, lastOpenCount: openCount, sentTickets: new Set(), queue: [] };
+      hState = { lastFetchMs: 0, lastOpenCount: openCount, sentTickets: new Set(), queue: [] };
       historySyncState.set(id, hState);
     }
     const positionClosed = openCount < hState.lastOpenCount;
     hState.lastOpenCount = openCount;
-    const needFetch = typeof bridge.historyPositions === 'function' && (
+    const needFetch = Boolean(job.startedSec) && typeof bridge.historyPositions === 'function' && (
       hState.lastFetchMs === 0 || positionClosed || (nowMs - hState.lastFetchMs >= 60_000)
     );
     if (needFetch) {
-      const fromTs = hState.maxClosedSec > 0 ? Math.max(0, hState.maxClosedSec - 300) : (nowSec - 365 * 86400);
-      const histRes = await bridge.historyPositions(fromTs, nowSec + 86400, authOf(pid)).catch(() => null);
+      // เผื่อ 1 วันสำหรับเขตเวลา Server แล้วกรองด้วยเวลาเปิดจริงอีกชั้น
+      const histRes = await bridge.historyPositions(job.startedSec - 86400, nowSec + 86400, { ...authOf(pid), offsetSymbol: symbol }).catch(() => null);
       hState.lastFetchMs = nowMs;
-      if (Array.isArray(histRes?.positions)) {
+      if (Number.isFinite(histRes?.serverOffsetSec) && job.serverOffsetSec !== histRes.serverOffsetSec) {
+        job.serverOffsetSec = histRes.serverOffsetSec;
+        save();
+      }
+      // ยังไม่รู้เขตเวลาของโบรกเกอร์ (ตลาดปิด) รอรอบถัดไป ไม่ส่งเวลาที่ผิด
+      if (Array.isArray(histRes?.positions) && Number.isFinite(job.serverOffsetSec)) {
         for (const d of histRes.positions) {
           const tk = String(d.ticket || d.order || d.positionId || '');
           if (!tk || hState.sentTickets.has(tk)) continue;
+          if (d.openReason !== DEAL_REASON_EXPERT || Number(d.openTime || 0) - job.serverOffsetSec < job.startedSec - 5) continue;
           hState.sentTickets.add(tk);
-          const cSec = Number(d.closeTime || 0);
-          if (cSec > hState.maxClosedSec) hState.maxClosedSec = cSec;
           hState.queue.push(d);
         }
       }
@@ -492,8 +498,10 @@ function createEaTrader({
         sl: Number(d.sl || 0),
         tp: Number(d.tp || 0),
         profit: Number(d.netProfit ?? d.profit ?? 0),
-        openedAt: d.openTime ? Number(d.openTime) * 1000 : Number(d.openedAt || d.openTimeMs || 0),
-        closedAt: d.closeTime ? Number(d.closeTime) * 1000 : Number(d.closedAt || d.closeTimeMs || Date.now()),
+        openedAt: (Number(d.openTime) - job.serverOffsetSec) * 1000,
+        closedAt: (Number(d.closeTime) - job.serverOffsetSec) * 1000,
+        magic: Number(d.magic || 0),
+        verified: true,
         comment: String(d.comment || '')
       })).filter((d) => d.ticket),
       eaLogs,
@@ -520,6 +528,8 @@ function createEaTrader({
         next.running = false;
       } else if (!next.running || next.runningRevision !== job.revision || next.runningDesired !== job.desired) {
         rt.status = 'STARTING';
+        // จุดเริ่มนับผลของ EA ตั้งครั้งแรกที่สั่งรันจริง (โหมดพักยังไม่โหลด EA)
+        if (job.desired === 'RUN' && !next.startedSec) next.startedSec = Math.floor(Date.now() / 1000);
         await startSession(job.id, next);
         Object.assign(next, { running: true, runningRevision: job.revision, runningDesired: job.desired });
         save();
@@ -530,6 +540,8 @@ function createEaTrader({
       } else if (!(await listPids(exeOf(profileId(job.id)))).length) {
         next.running = false; // MT5 ดับ รอบหน้าเปิดใหม่
       } else {
+        // Session ที่รันค้างมาจากเวอร์ชันก่อน เริ่มนับตั้งแต่ตอนนี้
+        if (job.desired === 'RUN' && !next.startedSec) { next.startedSec = Math.floor(Date.now() / 1000); save(); }
         rt.snapshot = await snapshotOf(job.id, next);
         rt.status = 'RUNNING';
         rt.error = '';

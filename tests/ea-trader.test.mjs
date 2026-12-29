@@ -37,7 +37,7 @@ test('start config always blocks DLLs and rejects injected lines', () => {
   assert.throws(() => buildStartIni({ expert: 'e', symbol: 'A\r\nB', timeframe: 'M5' }));
 });
 
-async function scenario({ tradeMode = 0, allowReal = false } = {}) {
+async function scenario({ tradeMode = 0, allowReal = false, history = null } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'telmenty-ea-'));
   const source = path.join(home, 'src', 'terminal64.exe');
   fs.mkdirSync(path.dirname(source), { recursive: true });
@@ -51,7 +51,7 @@ async function scenario({ tradeMode = 0, allowReal = false } = {}) {
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString() },
     listBrokers: () => ['XM'], sourceExeForBroker: () => source, anySourceExe: () => source,
     fetchFile: async () => ({ ok: true, base64: ea.toString('base64') }),
-    fetchSync: async (body) => { pair.publicKey = body.publicKey; return { ok: true, sessions: pair.job ? [pair.job] : [], inspect: [] }; },
+    fetchSync: async (body) => { pair.publicKey = body.publicKey; (pair.sessions ||= []).push(...(body.sessions || [])); return { ok: true, sessions: pair.job ? [pair.job] : [], inspect: [] }; },
     stopDaemon: async () => {}, listPids: async () => (running ? [999_999] : []), wait: async () => { running = false; },
     spawn: (exe, args) => {
       const ini = fs.readFileSync(args[1].slice('/config:"'.length, -1), 'utf16le');
@@ -64,7 +64,8 @@ async function scenario({ tradeMode = 0, allowReal = false } = {}) {
     },
     bridge: {
       snapshot: async () => ({ ok: true, login: 555, tradeMode, balance: 1, equity: 1, positions: [], pendingOrders: [] }),
-      close: async () => {}, cancel: async () => {}, candles: async () => ({ candles: [] })
+      close: async () => {}, cancel: async () => {}, candles: async () => ({ candles: [] }),
+      ...(history ? { historyPositions: async () => history() } : {})
     }
   });
   await trader.setEnabled(true, {});
@@ -81,9 +82,10 @@ async function scenario({ tradeMode = 0, allowReal = false } = {}) {
   };
   await trader.tick();
   await trader.idle();
+  if (history) { await trader.tick(); await trader.idle(); }
   const state = trader.getState();
   await trader.setEnabled(false);
-  return { launches, state, home };
+  return { launches, state, home, reported: () => pair.sessions };
 }
 
 test('account is checked before the EA is loaded, then it runs', async () => {
@@ -99,4 +101,16 @@ test('a real account without permission never gets the EA', async () => {
   const { launches, state } = await scenario({ tradeMode: 2 });
   assert.equal(state.sessions[0].status, 'FAILED');
   assert.equal(launches.length, 1);
+});
+
+// 29 ธ.ค. 2026 Thanaphon Phetsuwan อนุมัติ: นับเฉพาะไม้ที่ EA เปิดหลังเริ่มรัน และแปลงเวลา Server เป็น UTC
+test('only trades the EA opened after it started are reported, in UTC', async () => {
+  const offset = 7200;
+  const now = Math.floor(Date.now() / 1000);
+  const deal = (ticket, openReason, openedUtc) => ({ ticket, symbol: 'XAUUSD', side: 'BUY', volume: 0.01, openTime: openedUtc + offset, closeTime: openedUtc + offset + 60, netProfit: 1, openReason, magic: 7 });
+  const { reported } = await scenario({ history: () => ({ positions: [deal(1, 3, now - 86000), deal(2, 0, now + 1), deal(3, 3, now + 1)], serverOffsetSec: offset }) });
+  const sent = reported().flatMap((s) => s.snapshot?.history || []);
+  assert.deepEqual(sent.map((h) => h.ticket), ['3']);
+  assert.equal(sent[0].openedAt, (now + 1) * 1000);
+  assert.equal(sent[0].verified, true);
 });

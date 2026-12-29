@@ -1496,9 +1496,22 @@ def handle_command(payload: Dict[str, Any], keep_alive: bool = False) -> Dict[st
                     "closeTime": int(last_out.time),
                     "netProfit": round(net, 2),
                     "reason": int(getattr(last_out, "reason", -1)),
+                    # ใช้แยกไม้ที่ EA เปิดออกจากไม้เปิดมือ (DEAL_REASON_EXPERT = 3)
+                    "openReason": int(getattr(first_in, "reason", -1)),
+                    "magic": int(getattr(first_in, "magic", 0) or 0),
+                    "comment": str(getattr(first_in, "comment", "") or ""),
                 })
             positions.sort(key=lambda p: p["closeTime"])
-            return {"ok": True, "positions": positions, "count": len(positions)}
+            # เวลาใน MT5 เป็นเวลา Server ของโบรกเกอร์ หาส่วนต่างจาก UTC จากราคาล่าสุด (ราคาเก่าเกิน 2 นาทีถือว่าหาไม่ได้)
+            offset_sec = None
+            offset_symbol = str(payload.get("offsetSymbol") or "")
+            tick = mt5.symbol_info_tick(offset_symbol) if offset_symbol else None
+            if tick and getattr(tick, "time", 0):
+                diff = int(tick.time) - int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+                rounded = int(round(diff / 1800.0)) * 1800
+                if abs(diff - rounded) < 120 and abs(rounded) <= 14 * 3600:
+                    offset_sec = rounded
+            return {"ok": True, "positions": positions, "count": len(positions), "serverOffsetSec": offset_sec}
 
         if action == "daily_pnl":
             # ดึงสรุปผลกำไรขาดทุนรายวันจาก MT5 Deal History จริง (รวม profit+swap+commission+fee) ย้อนหลัง N วัน
