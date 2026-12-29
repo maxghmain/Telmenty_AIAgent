@@ -28,7 +28,10 @@ const GLOBAL_STRATEGY_META = {
   // เพิ่ม 3 กลยุทธ์รอบที่ 12: M15 Trend Pullback, ICT Liquidity Sweep + FVG, และ Bounded Sideway Grid (ไม่เบิ้ล Martingale) (28 ธ.ค. 2026 รอบที่ 12) [RULE-17, RULE-28]
   globalM15Pullback: { planId: 'GLOBAL_M15_PULLBACK', labelTh: '🌊 M15 Trend Pullback', style: 'MTF_PULLBACK', regimes: ['TREND_UP', 'TREND_DOWN'] },
   globalIctSweepFvg: { planId: 'GLOBAL_ICT_SWEEP_FVG', labelTh: '🧲 ICT Sweep + FVG', style: 'LIQUIDITY_RECLAIM', regimes: ['SIDEWAY', 'HIGH_VOL', 'TREND_UP', 'TREND_DOWN'] },
-  globalBoundedGrid: { planId: 'GLOBAL_BOUNDED_GRID', labelTh: '🧱 Bounded Sideway Grid', style: 'SIDEWAY_GRID', regimes: ['SIDEWAY'] }
+  globalBoundedGrid: { planId: 'GLOBAL_BOUNDED_GRID', labelTh: '🧱 Bounded Sideway Grid', style: 'SIDEWAY_GRID', regimes: ['SIDEWAY'] },
+  // เพิ่ม 2 กลยุทธ์ลูกผสมรอบที่ 22 จากสถิติ Top 5 D1 + Momentum Guard + Spread-to-SL Guard (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28, RULE-34]
+  hybridBbSweepRr2: { planId: 'HYBRID_BB_SWEEP_RR2', labelTh: '💎 Hybrid BB + Sweep RR2', style: 'CONFLUENCE_REVERSAL', regimes: ['SIDEWAY', 'HIGH_VOL'] },
+  hybridSrSweepFvg: { planId: 'HYBRID_SR_SWEEP_FVG', labelTh: '🛡️ Hybrid S/R + Sweep FVG', style: 'CONFLUENCE_REVERSAL', regimes: ['SIDEWAY', 'HIGH_VOL', 'TREND_UP', 'TREND_DOWN'] }
 };
 
 const GLOBAL_PLAN_IDS = Object.values(GLOBAL_STRATEGY_META).map((m) => m.planId);
@@ -318,6 +321,64 @@ function evaluateGlobalStrategy(planId, { marketId, candles = [], livePrice = 0,
     if (posInRange >= 0.78 && lastBody < 0) {
       const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: 1.35, tpAtr: 1.35, spread });
       return { planId, side: 'SELL', ...stops, reason: 'Bounded Sideway Grid โซนบนกรอบ 20 แท่ง (ไม่เบิ้ล Lot)' };
+    }
+    return null;
+  }
+
+  // 12) HYBRID_BB_SWEEP_RR2: ขอบ BB(20,2) + ไส้กวาดกลับตัว >= 45% + RR 2.0 + Momentum Guard + Spread-to-SL Guard (29 ธ.ค. 2026 รอบที่ 22) [RULE-17, RULE-28, RULE-34]
+  if (planId === 'HYBRID_BB_SWEEP_RR2') {
+    const bb = calcBollinger(closes, 20, 2);
+    if (!bb || bars.length < 5) return null;
+    const h = Number(last.high || price);
+    const l = Number(last.low || price);
+    const o = Number(last.open || price);
+    const c = Number(last.close || price);
+    const barRange = Math.max(1e-6, h - l);
+    const lowerWick = Math.min(o, c) - l;
+    const upperWick = h - Math.max(o, c);
+    // Momentum Guard: ห้ามสวนถ้า 3 แท่งล่าสุดพุ่งทางเดียวกันแรงเกิน 2.5 ATR
+    const disp3 = c - Number(bars[bars.length - 4]?.open || o);
+    if (l <= bb.lower && price > bb.lower && (lowerWick / barRange) >= 0.45 && disp3 > -atr * 2.5) {
+      const rawSlDist = Math.max(atr * 0.6, (price - l) + atr * 0.2);
+      if (spread > 0 && spread > rawSlDist * 0.25) return null;
+      const stops = buildSafeStops({ marketId, side: 'BUY', price, atr, slAtr: rawSlDist / atr, tpAtr: (rawSlDist * 2.0) / atr, spread });
+      if (spread > 0 && spread > Math.abs(price - stops.sl) * 0.25) return null;
+      return { planId, side: 'BUY', ...stops, reason: 'Hybrid BB ล่าง + ไส้กวาดกลับตัว >= 45% (RR 2.0)' };
+    }
+    if (h >= bb.upper && price < bb.upper && (upperWick / barRange) >= 0.45 && disp3 < atr * 2.5) {
+      const rawSlDist = Math.max(atr * 0.6, (h - price) + atr * 0.2);
+      if (spread > 0 && spread > rawSlDist * 0.25) return null;
+      const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: rawSlDist / atr, tpAtr: (rawSlDist * 2.0) / atr, spread });
+      if (spread > 0 && spread > Math.abs(price - stops.sl) * 0.25) return null;
+      return { planId, side: 'SELL', ...stops, reason: 'Hybrid BB บน + ไส้กวาดกลับตัว >= 45% (RR 2.0)' };
+    }
+    return null;
+  }
+
+  // 13) HYBRID_SR_SWEEP_FVG: ไส้กวาดหลุดแนวรับ/ต้านย่อย 12 แท่งแล้วปิดกลับเข้ากรอบพร้อมแรงส่ง + RR 2.0 + Momentum/Spread Guard (29 ธ.ค. 2026 รอบที่ 22) [RULE-17, RULE-28, RULE-34]
+  if (planId === 'HYBRID_SR_SWEEP_FVG') {
+    const prev12 = bars.slice(-13, -1);
+    if (prev12.length < 12) return null;
+    const res12 = Math.max(...prev12.map((x) => Number(x.high || 0)));
+    const sup12 = Math.min(...prev12.map((x) => Number(x.low || 0)));
+    const h = Number(last.high || price);
+    const l = Number(last.low || price);
+    const o = Number(last.open || price);
+    const c = Number(last.close || price);
+    const disp3 = c - Number(bars[bars.length - 4]?.open || o);
+    if (l < sup12 && price > sup12 && lastBody > atr * 0.25 && disp3 > -atr * 2.5) {
+      const rawSlDist = Math.max(atr * 0.65, (price - l) + atr * 0.2);
+      if (spread > 0 && spread > rawSlDist * 0.25) return null;
+      const stops = buildSafeStops({ marketId, side: 'BUY', price, atr, slAtr: rawSlDist / atr, tpAtr: (rawSlDist * 2.0) / atr, spread });
+      if (spread > 0 && spread > Math.abs(price - stops.sl) * 0.25) return null;
+      return { planId, side: 'BUY', ...stops, reason: 'Hybrid กวาดแนวรับย่อย 12 แท่ง + แรงส่งกลับตัว (RR 2.0)' };
+    }
+    if (h > res12 && price < res12 && lastBody < -atr * 0.25 && disp3 < atr * 2.5) {
+      const rawSlDist = Math.max(atr * 0.65, (h - price) + atr * 0.2);
+      if (spread > 0 && spread > rawSlDist * 0.25) return null;
+      const stops = buildSafeStops({ marketId, side: 'SELL', price, atr, slAtr: rawSlDist / atr, tpAtr: (rawSlDist * 2.0) / atr, spread });
+      if (spread > 0 && spread > Math.abs(price - stops.sl) * 0.25) return null;
+      return { planId, side: 'SELL', ...stops, reason: 'Hybrid กวาดแนวต้านย่อย 12 แท่ง + แรงส่งกลับตัว (RR 2.0)' };
     }
     return null;
   }
