@@ -17,9 +17,10 @@
 const { GLOBAL_STRATEGY_META } = require('./globalStrategies.cjs');
 
 const QUARANTINE_MS = 60 * 60_000;
-// ปรับเกณฑ์คัดจากเงาขึ้นเทรดจริงเป็น 8 ไม้ WR >= 58% เพื่อกันสูตรฟลุ๊คชนะ 5 ไม้แล้วมาแตกตาที่ 6 (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
+// ปรับเกณฑ์คัดจากเงาขึ้นเทรดจริงเป็น 8 ไม้ WR >= 58% และกำไรเฉลี่ย >= $0.15/ไม้ เพื่อกันสูตรฟลุ๊คหรือสูตรกำไรจิ๋วแต่โดน SL หนัก (29 ธ.ค. 2026 รอบที่ 15) [RULE-17, RULE-28]
 const EDGE_MIN_TRADES = 8;
 const EDGE_MIN_WIN_RATE = 58;
+const EDGE_MIN_AVG_PNL_USD = 0.15;
 
 const STRATEGY_META = {
   m1Engulf: { planId: 'M1_ENGULF_BOUNCE', labelTh: '🕯 M1 กินแท่ง', style: 'REVERSAL_HYBRID' },
@@ -245,8 +246,12 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
   }
 
   scored.sort((a, b) => b.score - a.score);
-  // ต้องคัดตัวที่พิสูจน์แล้วก่อนเรียงคะแนน ไม่งั้นตัวที่ยังไม่มีสถิติแต่ได้โบนัสสภาวะตลาดจะบังตัวที่ชนะจริง (28 ธ.ค. 2026)
-  const proven = scored.find((c) => !c.blocked && c.trades >= EDGE_MIN_TRADES && c.winRate >= EDGE_MIN_WIN_RATE && c.netPnl > 0);
+  // ต้องคัดตัวที่พิสูจน์แล้วก่อนเรียงคะแนน + ต้องมี Expectancy เฉลี่ย >= $0.15/ไม้ เพื่อกันสูตร WR สูงแต่กำไรจิ๋วเดียว (29 ธ.ค. 2026 รอบที่ 15) [RULE-17, RULE-28]
+  const proven = scored.find((c) => !c.blocked
+    && c.trades >= EDGE_MIN_TRADES
+    && c.winRate >= EDGE_MIN_WIN_RATE
+    && c.netPnl > 0
+    && (c.netPnl / Math.max(1, c.trades)) >= EDGE_MIN_AVG_PNL_USD);
   const best = proven || scored.find((c) => !c.blocked) || scored[0];
 
   // เกณฑ์ No-Edge = Hold และ AI Shock Veto Gate:

@@ -147,9 +147,12 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     const bestBarMove = ((dir > 0 ? barHigh : barLow) - ord.entryPrice) * dir;
     ord.peakMove = Math.max(Number(ord.peakMove || 0), move, bestBarMove);
     const ordAtr = Math.max(Number(ord.atr || atr), 1e-6);
-    // ใช้ Auto Break-Even เฉพาะกลยุทธ์ที่เทรดจริงมี (M5_BREAKOUT_TRAIL และ GLOBAL_*) เพื่อความตรงกัน 100% (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
-    const hasAutoBe = ord.planId === 'M5_BREAKOUT_TRAIL' || ord.planId.startsWith('GLOBAL_');
-    const beFloorDist = hasAutoBe ? autoBreakEvenFloor(ord.peakMove, ordAtr) : null;
+    // Universal Auto Break-Even (29 ธ.ค. 2026 รอบที่ 15): ซิงค์ให้ตรงกับ Live 100% — เมื่อวิ่งบวก >= 60% ของระยะ SL ให้กันทุนทันที (ทุกกลยุทธ์หลักและ GLOBAL_*) [RULE-17, RULE-28]
+    const slDist = Math.abs(Number(ord.entryPrice || 0) - Number(ord.sl || 0));
+    const hasAutoBe = ord.planId !== 'M5_FULL_BAR' && ord.planId !== 'M1_WICK_SWEEP';
+    const beFloorDist = hasAutoBe
+      ? (slDist > 0 && ord.peakMove >= slDist * 0.60 ? Math.max(Number(ord.spread || 0) * 1.2, ordAtr * 0.05) : autoBreakEvenFloor(ord.peakMove, ordAtr))
+      : null;
     const hitAutoBe = beFloorDist !== null && move <= beFloorDist;
     const trailFloorDist = slTrailEnabled ? trailFloor(ord.peakMove, ordAtr) : null;
     const hitTrail = slTrailEnabled && trailFloorDist !== null && move <= trailFloorDist;

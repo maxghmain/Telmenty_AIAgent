@@ -6842,7 +6842,10 @@ class AutoTradingEngine {
       if (isMt5 && !live) { kept.push(pos); continue; }
       if (live && Number.isFinite(Number(live.profit))) pos.mt5Profit = Number(live.profit);
       const dir = pos.side === 'BUY' ? 1 : -1;
-      const flip = Boolean(hit) && hit.side !== pos.side;
+      const holdSec = Math.max(0, (nowMs - Date.parse(pos.openedAt || '')) / 1000);
+      const inProfit = (price - Number(pos.entryPrice || 0)) * dir > 0;
+      // ลด Whipsaw ของ SWEEP_OPPOSITE (29 ธ.ค. 2026 รอบที่ 15 Thanaphon Phetsuwan สั่ง): ปิดสลับฝั่งเฉพาะเมื่อถือเกิน 180 วินาที หรือกำไรเป็นบวกแล้วเท่านั้น [RULE-17, RULE-28]
+      const flip = Boolean(hit) && hit.side !== pos.side && (holdSec >= 180 || inProfit);
       // บัญชีจำลองไม่มีโบรกเกอร์ตัด SL ฉุกเฉินให้
       const stop = !isMt5 && (price - pos.stopLoss) * dir <= 0;
       if (!flip && !stop) { kept.push(pos); continue; }
@@ -8203,17 +8206,40 @@ class AutoTradingEngine {
         }
       }
 
-      // Software Profit-Protection Guard (v2.365.0): ต้องเคยบวกอย่างน้อย 50% ของระยะ SL (ไม่ปิดเร็วที่ +$0.11 ขณะ SL -$2.04) (28 ธ.ค. 2026 รอบที่ 9) [RULE-17, RULE-28]
+      // Universal Auto Break-Even & Software Profit-Protection Guard (29 ธ.ค. 2026 รอบที่ 15 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]:
+      // 1) Universal Auto-BE: เมื่อราคาวิ่งบวกถึง >= 60% ของระยะ SL ให้เลื่อน SL มาที่ Entry + Spread (be_reached = 1) เพื่อกันไม้ที่บวกแรงแล้วกลับไปโดน SL เต็มๆ
+      // 2) Profit-Protection Guard: ล็อกกำไรขั้นต่ำไม่ต่ำกว่า 35% ของ MFE สูงสุด (ไม่ปิดทิ้งตอนเหลือแค่ +$0.09 หลังเคยบวก +$2.59)
       const guardTrailDist = Number(slSettings?.trailDistance || 0);
       const guardPipSize = Number(slSettings?.pipSize || Math.pow(10, -spec.decimals));
       const guardSpread = Math.max(0, Number(pos.spreadAtEntry || 0), Number(brokerCap?.spread || 0));
       const guardSlDist = Math.abs(Number(pos.entryPrice || 0) - Number(pos.initialStopLoss || pos.stopLoss || 0));
-      const guardFloor = Math.max(guardPipSize * 2, guardTrailDist * 0.08, guardSpread * 1.5);
-      const guardTrigger = Math.max(guardTrailDist * 0.50, guardSlDist * 0.50, guardPipSize * 2, guardFloor + guardPipSize * 2);
       const curSlInLoss = pos.side === 'BUY'
         ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
         : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
-      if (!pos.srManaged && guardTrailDist > 0 && curSlInLoss && Number(pos.mfePoints || 0) >= guardTrigger && favDist <= guardFloor && favDist >= 0) {
+      if (!pos.srManaged && curSlInLoss && guardSlDist > 0 && Number(pos.mfePoints || 0) >= guardSlDist * 0.60) {
+        const beBuf = Math.max(guardPipSize * 2, guardSpread * 1.2);
+        const beSl = Number((pos.side === 'BUY'
+          ? (Number(pos.entryPrice) + beBuf)
+          : (Number(pos.entryPrice) - beBuf)).toFixed(spec.decimals));
+        let beApplied = true;
+        if (isMt5 && pos.mt5Ticket) {
+          const beRes = await modifyMt5PositionSl(pos.mt5Ticket, beSl, Number(pos.takeProfit || 0), mt5Auth || {}).catch(() => ({ ok: false }));
+          beApplied = Boolean(beRes?.ok);
+        }
+        if (beApplied) {
+          pos.stopLoss = beSl;
+          pos.breakEvenActivated = true;
+          pos.beReached = true;
+          pos.slTrailCount = Number(pos.slTrailCount || 0) + 1;
+          this.pushActivity('AUTO_BE', marketId, `เลื่อน SL กันทุนอัตโนมัติ (${pos.side} @ ${beSl}) หลังวิ่งบวก >= 60% ของระยะ SL`);
+        }
+      }
+      const guardFloor = Math.max(guardPipSize * 2, guardTrailDist * 0.08, guardSpread * 1.5, Number(pos.mfePoints || 0) * 0.35);
+      const guardTrigger = Math.max(guardTrailDist * 0.50, guardSlDist * 0.50, guardPipSize * 2, guardFloor + guardPipSize * 2);
+      const stillSlInLoss = pos.side === 'BUY'
+        ? (Number(pos.stopLoss || 0) < Number(pos.entryPrice || 0))
+        : (Number(pos.stopLoss || 0) > Number(pos.entryPrice || 0));
+      if (!pos.srManaged && guardTrailDist > 0 && stillSlInLoss && Number(pos.mfePoints || 0) >= guardTrigger && favDist <= guardFloor && favDist >= 0) {
         let closedOk = true;
         if (isMt5 && pos.mt5Ticket) {
           const closeRes = await closeMt5Position(pos.mt5Ticket, mt5Auth || {}).catch(() => ({ ok: false }));
@@ -11461,7 +11487,11 @@ class AutoTradingEngine {
             const prior = valid[idx - 2];
             const atr = sweepAtr(valid.slice(Math.max(0, idx - 14), idx));
             const hit = prior && atr > 0 ? sweepSignal(prior, signalBar, Number(signalBar.close)) : null;
-            if (pos && hit && hit.side !== pos.side) close(o, 'SWEEP_OPPOSITE', idx, at);
+            if (pos && hit && hit.side !== pos.side) {
+              const btHoldSec = Math.max(0, (Date.parse(at || '') - Date.parse(pos.openedAt || '')) / 1000);
+              const btInProfit = (o - Number(pos.entryPrice || 0)) * (pos.side === 'BUY' ? 1 : -1) > 0;
+              if (btHoldSec >= 180 || btInProfit) close(o, 'SWEEP_OPPOSITE', idx, at);
+            }
             if (!pos && hit && canEnter()) {
               const m1Closed = valid.slice(Math.max(0, idx - 121), idx);
               const g = this.applyIndependentEntryGuards({ marketId: mId, side: hit.side, price: o, closedCandles: m1Closed, bears, trend });
@@ -11781,14 +11811,26 @@ class AutoTradingEngine {
             const btPipSize = Number(slSettings?.pipSize || Math.pow(10, -(spec?.decimals || 2)));
             const btSpread = Math.max(0, Number(curCap.ask || 0) - Number(curCap.bid || 0));
             const btGuardSlDist = Math.abs(Number(openPos.entryPrice || 0) - Number(openPos.initialStopLoss || openPos.stopLoss || 0));
-            const btGuardFloor = Math.max(btPipSize * 2, btTrailDist * 0.08, btSpread * 1.5);
-            const btGuardTrigger = Math.max(btTrailDist * 0.50, btGuardSlDist * 0.50, btPipSize * 2, btGuardFloor + btPipSize * 2);
             const btCurSlInLoss = openPos.side === 'BUY'
+              ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
+              : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
+            // ซิงค์ Universal Auto Break-Even (60% ของระยะ SL) ให้ตรง Live 100% (29 ธ.ค. 2026 รอบที่ 15) [RULE-17, RULE-28]
+            if (!openPos.srManaged && btCurSlInLoss && btGuardSlDist > 0 && openPos.mfePoints >= btGuardSlDist * 0.60) {
+              const btBeBuf = Math.max(btPipSize * 2, btSpread * 1.2);
+              openPos.stopLoss = Number((openPos.side === 'BUY'
+                ? (Number(openPos.entryPrice) + btBeBuf)
+                : (Number(openPos.entryPrice) - btBeBuf)).toFixed(spec?.decimals || 2));
+              openPos.breakEvenActivated = true;
+              openPos.beReached = true;
+            }
+            const btGuardFloor = Math.max(btPipSize * 2, btTrailDist * 0.08, btSpread * 1.5, Number(openPos.mfePoints || 0) * 0.35);
+            const btGuardTrigger = Math.max(btTrailDist * 0.50, btGuardSlDist * 0.50, btPipSize * 2, btGuardFloor + btPipSize * 2);
+            const btStillSlInLoss = openPos.side === 'BUY'
               ? (Number(openPos.stopLoss || 0) < Number(openPos.entryPrice || 0))
               : (Number(openPos.stopLoss || 0) > Number(openPos.entryPrice || 0));
             const btProfitProtectHit = !openPos.srManaged
               && btTrailDist > 0
-              && btCurSlInLoss
+              && btStillSlInLoss
               && openPos.mfePoints >= btGuardTrigger
               && btFavDist <= btGuardFloor
               && btFavDist >= 0;
