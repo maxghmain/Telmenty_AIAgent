@@ -157,6 +157,21 @@ function isQuarantineActive(bucket, nowMs) {
 }
 
 /**
+ * ตรวจช่วงเวลาข่าวแดง USD (High-Impact News Blackout ±15 นาที) วันจันทร์-ศุกร์
+ * ครอบคลุมช่วงข่าวหลัก US CPI/NFP/PPI/Jobless/ISM (19:15-19:45, 20:15-20:45, 20:45-21:15 ICT = 12:15-12:45, 13:15-14:15 UTC)
+ * เพื่อหยุดเปิดไม้ใหม่ช่วงไส้ข่าวกวาด SL (29 ธ.ค. 2026 รอบที่ 16 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-28]
+ */
+function isUsNewsBlackoutWindow(nowMs = Date.now()) {
+  const ict = new Date(Number(nowMs || Date.now()) + 7 * 3600 * 1000);
+  const dow = ict.getUTCDay(); // 0=Sun, 6=Sat
+  if (dow === 0 || dow === 6) return false;
+  const mins = ict.getUTCHours() * 60 + ict.getUTCMinutes();
+  const in1930 = mins >= (19 * 60 + 15) && mins <= (19 * 60 + 45);
+  const in2030to2100 = mins >= (20 * 60 + 15) && mins <= (21 * 60 + 15);
+  return in1930 || in2030to2100;
+}
+
+/**
  * เลือกกลยุทธ์ที่ได้เปรียบที่สุดอัตโนมัติ (ใช้ร่วมกันทั้ง Live Trading และ Backtest [RULE-28])
  * รองรับ marketIntel (AI Market Intelligence Gate) สำหรับ Shock Veto และ Sentiment Boost
  */
@@ -195,6 +210,18 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
         score: -500,
         blocked: true,
         note: sundayRisk ? 'งดแนวย่อยช่วงอาทิตย์-จันทร์เช้า (เสี่ยง Sweep)' : `ตลาดเป็น ${regimeInfo.regime} งดสวนแนว`
+      });
+      continue;
+    }
+
+    // 2b) Regime Gate: ห้ามใช้ M5_FULL_BAR ตอนตลาดเป็น SIDEWAY (ป้องกันเปิด-ปิดรัว 96 ไม้เสีย Spread สะสม) (29 ธ.ค. 2026 รอบที่ 16) [RULE-17, RULE-28]
+    if (key === 'fullBar' && regimeInfo.regime === 'SIDEWAY') {
+      scored.push({
+        key,
+        meta,
+        score: -500,
+        blocked: true,
+        note: 'ตลาดกรอบแคบ (Sideway) งดแท่งอิ่มกันเสีย Spread'
       });
       continue;
     }
@@ -254,10 +281,11 @@ function selectAutoBrainStrategy({ marketId, candles = [], brainBuckets = [], no
     && (c.netPnl / Math.max(1, c.trades)) >= EDGE_MIN_AVG_PNL_USD);
   const best = proven || scored.find((c) => !c.blocked) || scored[0];
 
-  // เกณฑ์ No-Edge = Hold และ AI Shock Veto Gate:
-  // 1) หาก AI Market Intel เตือนความเสี่ยงข่าวแรง/ผันผวนสุดโต่ง (shockRisk >= 80) -> สั่งพักเงินจริงชั่วคราวทันที
-  // 2) ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 5, WR >= 55%, Net PnL > 0) จึงอนุญาตให้เทรดเงินจริง (28 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-23, RULE-28]
-  const shockVeto = shockRisk >= 80;
+  // เกณฑ์ No-Edge = Hold, AI Shock Veto Gate และ US News Blackout ±15 นาที:
+  // 1) หาก AI Market Intel เตือนความเสี่ยงข่าวแรง (shockRisk >= 80) หรืออยู่ในช่วง News Blackout ±15 นาที -> สั่งพักเงินจริงชั่วคราวทันที
+  // 2) ต้องมีสถิติยืนยันว่าชนะเยอะในช่วงเวลานี้ (trades >= 8, WR >= 58%, avgPnL >= $0.15) จึงอนุญาตให้เทรดเงินจริง (29 ธ.ค. 2026 รอบที่ 16) [RULE-17, RULE-23, RULE-28]
+  const newsBlackoutVeto = isUsNewsBlackoutWindow(nowMs);
+  const shockVeto = shockRisk >= 80 || newsBlackoutVeto;
   const hasProvenEdge = Boolean(!shockVeto && proven);
 
   const strategiesMap = {

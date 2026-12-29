@@ -2645,11 +2645,21 @@ function emitTurnStatus(text, detail = {}) {
   }
 }
 
+// Cloud Proxy Circuit Breaker (29 ธ.ค. 2026 รอบที่ 16 Thanaphon Phetsuwan สั่ง):
+// หาก Cloud Proxy เกิด Timeout ติดกัน >= 2 ครั้ง ให้ข้ามไปใช้ Local Key Pool ทันที 5 นาที เพื่อไม่ให้บอทสะดุดรอ Timeout 3 รอบทุกครั้ง [RULE-17]
+let _proxyConsecutiveTimeouts = 0;
+let _proxyCooldownUntilMs = 0;
+const PROXY_TIMEOUT_TRIP_THRESHOLD = 2;
+const PROXY_COOLDOWN_MS = 5 * 60_000;
+
 /**
  * เรียก Cloud AI Proxy พร้อม Retry อัตโนมัติ (สูงสุด 3 รอบ) เมื่อเจอ 503/429/400/404/500 หรือได้ค่าว่าง (EMPTY_RESPONSE)
  * และไม่ throw ทิ้งทันทีเพื่อให้ Fallback ลง Local Key Pool ได้ (8 ธ.ค. 2026 ผู้ใช้สั่ง)
  */
 async function callCloudAiProxyWithRetry({ messages, systemPrompt = '', purpose = 'AGENT_CHAT', cloudState = {}, taskTier = 'medium', maxAttempts = 3 }) {
+  if (Date.now() < _proxyCooldownUntilMs) {
+    return { ok: false, error: 'CLOUD_PROXY_COOLDOWN: ข้ามไปใช้ Local Pool ชั่วคราวหลัง Timeout ติดกัน', skippedByCircuitBreaker: true };
+  }
   const isRetryableError = (msg) => /503|429|502|504|500|404|402|400|empty|high demand|overloaded|unavailable|rate limit|quota|credit|insufficient|เครดิต|ครบ.*token|timeout|temporarily|fetch failed|network|econnreset/i.test(String(msg || ''));
   let lastError = '';
   let lastMeta = {};
@@ -2668,6 +2678,8 @@ async function callCloudAiProxyWithRetry({ messages, systemPrompt = '', purpose 
     const cleanedText = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
     if (proxyRes?.ok && cleanedText) {
+      _proxyConsecutiveTimeouts = 0;
+      _proxyCooldownUntilMs = 0;
       emitCloudTelemetry(purpose, proxyRes.telemetry || null);
       return {
         ok: true,
@@ -2696,6 +2708,13 @@ async function callCloudAiProxyWithRetry({ messages, systemPrompt = '', purpose 
     };
 
     logAppWarn('cloud:proxyAttemptFailed', `Cloud Proxy attempt ${attempt}/${maxAttempts} failed: ${lastError}`, lastMeta);
+    if (/timeout|aborted/i.test(lastError)) {
+      _proxyConsecutiveTimeouts += 1;
+      if (_proxyConsecutiveTimeouts >= PROXY_TIMEOUT_TRIP_THRESHOLD) {
+        _proxyCooldownUntilMs = Date.now() + PROXY_COOLDOWN_MS;
+        break;
+      }
+    }
 
     const shouldRetry = attempt < maxAttempts && (Boolean(emptyReason) || isRetryableError(lastError));
     if (!shouldRetry) break;

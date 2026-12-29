@@ -330,7 +330,10 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
       if (!htfBlocksEngulf) {
         openShadow('M1_ENGULF_BOUNCE', side, price - dir * 1.5 * atr, price + dir * 2.0 * atr);
       }
-      openShadow('M5_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
+      // บล็อก M5_FULL_BAR ตอนตลาด SIDEWAY ให้ตรงกับ Auto Brain (กันเปิด-ปิดรัว 96 ไม้เสีย Spread สะสม) (29 ธ.ค. 2026 รอบที่ 16) [RULE-17, RULE-28]
+      if (regime.regime !== 'SIDEWAY') {
+        openShadow('M5_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
+      }
 
       // 2c) เปิดเงาสูตรท้าชิง (Challenger) 1 ตัวแบบหมุนเวียนเพื่อค้นหา R:R ที่ดีที่สุดของตลาดช่วงนี้
       const variant = CHALLENGER_VARIANTS[state.totalSettled % CHALLENGER_VARIANTS.length];
