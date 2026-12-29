@@ -9655,7 +9655,7 @@ class AutoTradingEngine {
               this.recordTradeExperience({ marketId: sMarket, planUsed: sPlan, pnlUsd: sPnl, closedAt: new Date(closedMs).toISOString(), sessionWindow: sWin });
             }
           });
-          this.ledger.shadowSummary = getShadowSummary(this.ledger);
+          this.ledger.shadowSummary = getShadowSummary(this.ledger, this.aiMemory);
         } catch {
           // ไม่ให้ Shadow Lab ขัดขวางรอบสแกนหลัก
         }

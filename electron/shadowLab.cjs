@@ -291,8 +291,8 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   if (!state.lastBar || typeof state.lastBar !== 'object') state.lastBar = {};
   const barKey = String(candles[candles.length - 1]?.openTime ?? candles[candles.length - 1]?.time ?? '');
   const openShadow = (planId, side, sl, tp) => {
-    // ขยายเพดาน openOrders เป็น 150 และ lastBar เป็น 250 เพื่อรองรับ Global Strategy Arena (16 กลยุทธ์ x 6 คู่เงิน) พร้อมกัน (28 ธ.ค. 2026 รอบที่ 13) [RULE-17]
-    if (state.openOrders.length >= 150) return;
+    // ขยายเพดาน openOrders เป็น 250 และ lastBar เป็น 400 เพื่อรองรับทุกกลยุทธ์ + ทุก Challenger รันพร้อมกัน (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-34]
+    if (state.openOrders.length >= 250) return;
     // พักคู่เงินนั้น 1 นาทีหลังโดน SL (ซิงค์ตรงกับ sendBotOrder ของจริง 100%) (29 ธ.ค. 2026 รอบที่ 23) [RULE-34]
     if (nowMs - Number(state.lastSlAtByMarket?.[mId] || 0) < 60_000) return;
     if (planId === 'GLOBAL_BOUNDED_GRID') {
@@ -311,8 +311,8 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     if (barKey && state.lastBar[`${mId}|${planId}`] === barKey) return;
     state.lastBar[`${mId}|${planId}`] = barKey;
     const barKeys = Object.keys(state.lastBar);
-    if (barKeys.length > 250) {
-      for (const oldKey of barKeys.slice(0, barKeys.length - 250)) delete state.lastBar[oldKey];
+    if (barKeys.length > 400) {
+      for (const oldKey of barKeys.slice(0, barKeys.length - 400)) delete state.lastBar[oldKey];
     }
     const safeSl = clampSlToMarketCap(mId, price, sl, side);
     const minDist = Math.max(0, Number(minStopDist || 0));
@@ -372,9 +372,10 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
         openShadow('M5_FULL_BAR', side, price - dir * 1.2 * atr, price + dir * 1.8 * atr);
       }
 
-      // 2c) เปิดเงาสูตรท้าชิง (Challenger) 1 ตัวแบบหมุนเวียนเพื่อค้นหา R:R ที่ดีที่สุดของตลาดช่วงนี้
-      const variant = CHALLENGER_VARIANTS[state.totalSettled % CHALLENGER_VARIANTS.length];
-      openShadow(variant.id, side, price - dir * variant.slAtr * atr, price + dir * variant.tpAtr * atr);
+      // 2c) เปิดเงาสูตรท้าชิง (Challenger) ทุกตัวพร้อมกันภายใต้เกณฑ์ความปลอดภัยเดียวกับของจริง เพื่อเก็บสถิติเร็วขึ้น (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-34]
+      for (const variant of CHALLENGER_VARIANTS) {
+        openShadow(variant.id, side, price - dir * variant.slAtr * atr, price + dir * variant.tpAtr * atr);
+      }
     }
 
     // 2d) เงาของ M1_WICK_SWEEP: ไส้ยาวกวาดสภาพคล่อง >= 55% ของแท่ง
@@ -407,7 +408,11 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
   return state;
 }
 
-function getShadowSummary(ledger) {
+/**
+ * สรุปผล Shadow Lab โดยผสานยอด SHADOW:* จาก aiMemory.buckets (ซิงค์จากตาราง agent_brain_buckets)
+ * เพื่อไม่ให้ยอดแสดงผลบนหน้าเว็บรีเซ็ตเป็น 0 ไม้เมื่อเปลี่ยนบัญชีหรือเปิด Session ใหม่ (29 ธ.ค. 2026 Thanaphon Phetsuwan สั่ง) [RULE-17, RULE-19, RULE-23, RULE-25]
+ */
+function getShadowSummary(ledger, aiMemory = null) {
   const s = ensureShadowState(ledger);
   const perMarket = {};
   for (const [mId, st] of Object.entries(s.byMarket || {})) {
@@ -431,13 +436,44 @@ function getShadowSummary(ledger) {
       }))
     };
   }
+  let totalSettled = Number(s.totalSettled || 0);
+  let totalWins = Number(s.wins || 0);
+  let totalLosses = Number(s.losses || 0);
+  let totalPnl = Number(s.netPnlUsd || 0);
+  let winRate = totalSettled > 0 ? Number(((totalWins / totalSettled) * 100).toFixed(1)) : 0;
+
+  // ผสานยอด SHADOW:* จากตาราง agent_brain_buckets (aiMemory.buckets) เมื่อยอด local ของ Session ใหม่ยังน้อยกว่ายอดสะสมบน Cloud Brain
+  const buckets = aiMemory?.buckets && typeof aiMemory.buckets === 'object' ? Object.values(aiMemory.buckets) : [];
+  if (buckets.length > 0) {
+    let brainTrades = 0;
+    let brainW = 0;
+    let brainL = 0;
+    let brainPnl = 0;
+    for (const b of buckets) {
+      const pId = String(b?.planId || b?.plan_id || '');
+      if (!pId.startsWith('SHADOW:')) continue;
+      brainTrades += Number(b?.trades || 0);
+      brainW += Number(b?.wins || 0);
+      brainL += Number(b?.losses || 0);
+      brainPnl += Number(b?.netPnlUsd ?? b?.net_pnl_usd ?? 0);
+    }
+    if (brainTrades > totalSettled) {
+      totalSettled = Math.round(brainTrades);
+      const effTotal = brainW + brainL;
+      winRate = effTotal > 0 ? Number(((brainW / effTotal) * 100).toFixed(1)) : 0;
+      totalWins = Math.round(totalSettled * (winRate / 100));
+      totalLosses = Math.max(0, totalSettled - totalWins);
+      totalPnl = Number(brainPnl.toFixed(2));
+    }
+  }
+
   return {
     activeShadowOrders: s.openOrders.length,
-    totalSettled: s.totalSettled,
-    wins: s.wins,
-    losses: s.losses,
-    winRate: s.totalSettled > 0 ? Number(((s.wins / s.totalSettled) * 100).toFixed(1)) : 0,
-    netPnlUsd: s.netPnlUsd,
+    totalSettled,
+    wins: totalWins,
+    losses: totalLosses,
+    winRate,
+    netPnlUsd: totalPnl,
     promotedChallengers: s.promotedChallengers.slice(-10),
     recentClosed: (s.recentClosed || []).slice(0, 20),
     perMarket,
