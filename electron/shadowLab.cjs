@@ -147,12 +147,17 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     const bestBarMove = ((dir > 0 ? barHigh : barLow) - ord.entryPrice) * dir;
     ord.peakMove = Math.max(Number(ord.peakMove || 0), move, bestBarMove);
     const ordAtr = Math.max(Number(ord.atr || atr), 1e-6);
-    // Universal Auto Break-Even (29 ธ.ค. 2026 รอบที่ 15): ซิงค์ให้ตรงกับ Live 100% — เมื่อวิ่งบวก >= 60% ของระยะ SL ให้กันทุนทันที (ทุกกลยุทธ์หลักและ GLOBAL_*) [RULE-17, RULE-28]
+    // Universal Auto Break-Even (29 ธ.ค. 2026 รอบที่ 18 Thanaphon Phetsuwan สั่ง):
+    // ซิงค์ให้ตรงกับ Live & Backtest 100% ทุกกลยุทธ์ (ไม่มียกเว้น) — เมื่อวิ่งบวก >= 60% ของระยะ SL หรือกำไรสูงสุด >= $1.00 ให้กันทุนที่ Entry + Spread ทันที [RULE-17, RULE-28]
     const slDist = Math.abs(Number(ord.entryPrice || 0) - Number(ord.sl || 0));
-    const hasAutoBe = ord.planId !== 'M5_FULL_BAR' && ord.planId !== 'M1_WICK_SWEEP';
-    const beFloorDist = hasAutoBe
-      ? (slDist > 0 && ord.peakMove >= slDist * 0.60 ? Math.max(Number(ord.spread || 0) * 1.2, ordAtr * 0.05) : autoBreakEvenFloor(ord.peakMove, ordAtr))
-      : null;
+    const usdPerPointBe = SHADOW_USD_PER_POINT_001[mId];
+    const peakPnlUsdBe = Number.isFinite(usdPerPointBe)
+      ? (ord.peakMove * usdPerPointBe)
+      : ((ord.peakMove / Math.max(ordAtr, 1e-6)) * 1.0);
+    const hitUniversalBeTrigger = (slDist > 0 && ord.peakMove >= slDist * 0.60) || peakPnlUsdBe >= 1.0;
+    const beFloorDist = hitUniversalBeTrigger
+      ? Math.max(Number(ord.spread || 0) * 1.2, ordAtr * 0.05)
+      : autoBreakEvenFloor(ord.peakMove, ordAtr);
     const hitAutoBe = beFloorDist !== null && move <= beFloorDist;
     const trailFloorDist = slTrailEnabled ? trailFloor(ord.peakMove, ordAtr) : null;
     const hitTrail = slTrailEnabled && trailFloorDist !== null && move <= trailFloorDist;
