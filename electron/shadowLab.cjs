@@ -133,6 +133,7 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
 
   // 1) ตรวจปิดไม้เงาที่เปิดอยู่ของคู่นี้ (ซิงค์ 100% กับเทรดจริง: เช็คไส้ high/low ชน SL/TP + Auto Break-Even + Peak-Retrace + Color Flip + USD จริง) (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
   const lastCandle = candles[candles.length - 1] || {};
+  const lastCandleOpenMs = Date.parse(lastCandle.openTime || lastCandle.time || '') || 0;
   const barHigh = Math.max(price, Number(lastCandle.high || price));
   const barLow = Math.min(price, Number(lastCandle.low || price));
   const lastBarBody = Number(lastCandle.close || price) - Number(lastCandle.open || price);
@@ -144,7 +145,14 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     }
     const dir = ord.side === 'BUY' ? 1 : -1;
     const move = (price - ord.entryPrice) * dir;
-    const bestBarMove = ((dir > 0 ? barHigh : barLow) - ord.entryPrice) * dir;
+    // แก้บั๊ก SHADOW_AUTO_BE ปิดเร็วใน 12 วินาที (29 ธ.ค. 2026 รอบที่ 19 Thanaphon Phetsuwan สั่ง):
+    // ห้ามนับไส้ high/low ของแท่งเทียนที่เปิดก่อน ord.openedAt เป็น peakMove หรือชน SL/TP เพราะเป็นราคาในอดีตก่อนเปิดไม้ [RULE-17, RULE-28]
+    const isPostEntryCandle = lastCandleOpenMs > 0
+      ? lastCandleOpenMs >= Number(ord.openedAt || 0)
+      : (nowMs - Number(ord.openedAt || 0)) >= 60_000;
+    const effHigh = isPostEntryCandle ? barHigh : price;
+    const effLow = isPostEntryCandle ? barLow : price;
+    const bestBarMove = ((dir > 0 ? effHigh : effLow) - ord.entryPrice) * dir;
     ord.peakMove = Math.max(Number(ord.peakMove || 0), move, bestBarMove);
     const ordAtr = Math.max(Number(ord.atr || atr), 1e-6);
     // Universal Auto Break-Even (29 ธ.ค. 2026 รอบที่ 18 Thanaphon Phetsuwan สั่ง):
@@ -163,13 +171,22 @@ function stepShadowLab(ledger, { marketId, candles = [], livePrice = 0, spread =
     const hitTrail = slTrailEnabled && trailFloorDist !== null && move <= trailFloorDist;
     const hitPeakRetrace = !hitTrail && !hitAutoBe && peakRetraceEnabled && isPeakExit(ord.peakMove, move, startMoveFor(mId, ordAtr));
     const hitColorFlip = ord.planId === 'M5_FULL_BAR' && ((dir > 0 && lastBarBody < 0) || (dir < 0 && lastBarBody > 0));
-    // เช็คชน SL/TP จากทั้งราคาปัจจุบันและไส้แท่งเทียน (high/low) เพื่อไม่ให้ข้ามไม้ที่โดนไส้กวาด SL ระหว่างรอบ 15 วินาที (28 ธ.ค. 2026 รอบที่ 8) [RULE-28]
-    const hitSl = dir > 0 ? barLow <= ord.sl : barHigh >= ord.sl;
-    const hitTp = !hitSl && (dir > 0 ? barHigh >= ord.tp : barLow <= ord.tp);
+    // เช็คชน SL/TP จากทั้งราคาปัจจุบันและไส้แท่งเทียน (high/low) หลังเปิดไม้ เพื่อไม่ให้ข้ามไม้ที่โดนไส้กวาด SL ระหว่างรอบ 15 วินาที (28 ธ.ค. 2026 รอบที่ 8) [RULE-28]
+    const hitSl = dir > 0 ? effLow <= ord.sl : effHigh >= ord.sl;
+    const hitTp = !hitSl && (dir > 0 ? effHigh >= ord.tp : effLow <= ord.tp);
     const expired = nowMs - ord.openedAt > 30 * 60 * 1000;
 
     if (hitSl || hitTp || hitAutoBe || hitTrail || hitPeakRetrace || hitColorFlip || expired) {
-      const exitPrice = hitSl ? ord.sl : (hitTp ? ord.tp : price);
+      // แก้บั๊ก SHADOW_AUTO_BE ติดลบ -$1.02 (29 ธ.ค. 2026 รอบที่ 19): ใช้ราคาจุด SL กันทุน (entryPrice + dir * beFloorDist) เหมือน MT5 Server-side SL จริง [RULE-17, RULE-28]
+      const exitPrice = hitSl
+        ? ord.sl
+        : (hitTp
+          ? ord.tp
+          : (hitAutoBe
+            ? (ord.entryPrice + dir * beFloorDist)
+            : (hitTrail
+              ? (ord.entryPrice + dir * trailFloorDist)
+              : price)));
       const closeReason = hitSl ? 'SHADOW_SL_HIT' : (hitTp ? 'SHADOW_TP_HIT' : (hitAutoBe ? 'SHADOW_AUTO_BE' : (hitTrail ? 'SHADOW_SL_TRAIL' : (hitPeakRetrace ? 'SHADOW_PEAK_RETRACE' : (hitColorFlip ? 'SHADOW_COLOR_FLIP' : 'SHADOW_EXPIRED')))));
       const rawPoints = (exitPrice - ord.entryPrice) * dir - Number(ord.spread || 0);
       // คำนวณ PnL เป็น USD จริงที่ 0.01 lot ตามมูลค่าจริงของแต่ละคู่เงิน (แก้ปัญหาสูตรเดิม * 2.5 ปั่นคะแนน AUDUSD/GBPUSD เกินจริง) (28 ธ.ค. 2026 รอบที่ 8) [RULE-17, RULE-28]
